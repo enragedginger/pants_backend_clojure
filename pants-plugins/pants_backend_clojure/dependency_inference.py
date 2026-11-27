@@ -50,16 +50,17 @@ from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysisRequest,
     analyze_clojure_namespaces,
 )
-from pants_backend_clojure.target_types import (
-    ClojureSourceField,
-    ClojureTestSourceField,
-)
+from pants_backend_clojure.target_types import ClojureSourceField
 from pants_backend_clojure.utils.namespace_parser import namespace_to_paths
 
 
 @dataclass(frozen=True)
 class ClojureSourceDependenciesInferenceFieldSet(FieldSet):
-    """FieldSet for inferring dependencies of Clojure source files."""
+    """FieldSet for inferring dependencies of Clojure source and test files.
+
+    `clojure_test`'s source field subclasses ClojureSourceField, so this applies to test targets
+    too. A second, test-only field set would make every test target be inferred twice.
+    """
 
     required_fields = (ClojureSourceField, JvmDependenciesField, JvmResolveField)
 
@@ -69,28 +70,10 @@ class ClojureSourceDependenciesInferenceFieldSet(FieldSet):
     resolve: JvmResolveField
 
 
-@dataclass(frozen=True)
-class ClojureTestDependenciesInferenceFieldSet(FieldSet):
-    """FieldSet for inferring dependencies of Clojure test files."""
-
-    required_fields = (ClojureTestSourceField, JvmDependenciesField, JvmResolveField)
-
-    address: Address
-    source: ClojureTestSourceField
-    dependencies: JvmDependenciesField
-    resolve: JvmResolveField
-
-
 class InferClojureSourceDependencies(InferDependenciesRequest):
-    """Request to infer dependencies for Clojure source files."""
+    """Request to infer dependencies for Clojure source and test files."""
 
     infer_from = ClojureSourceDependenciesInferenceFieldSet
-
-
-class InferClojureTestDependencies(InferDependenciesRequest):
-    """Request to infer dependencies for Clojure test files."""
-
-    infer_from = ClojureTestDependenciesInferenceFieldSet
 
 
 @dataclass(frozen=True)
@@ -106,26 +89,20 @@ class ClojureMapping:
     ambiguous_modules: FrozenDict[tuple[str, str], tuple[Address, ...]]
 
 
-async def _infer_clojure_dependencies_impl(
-    field_set: ClojureSourceDependenciesInferenceFieldSet | ClojureTestDependenciesInferenceFieldSet,
+@rule(desc="Infer Clojure dependencies", level=LogLevel.DEBUG)
+async def infer_clojure_source_dependencies(
+    request: InferClojureSourceDependencies,
     jvm: JvmSubsystem,
     symbol_mapping: SymbolMapping,
     clojure_mapping: ClojureNamespaceMapping,
 ) -> InferredDependencies:
-    """Shared implementation for inferring dependencies of Clojure files.
+    """Infer dependencies for a Clojure source or test file from its :require and :import forms.
 
-    This function handles both source and test files, extracting required namespaces
-    and imported Java classes, then resolving them to target dependencies.
-
-    Args:
-        field_set: The field set for the target being analyzed (source or test)
-        jvm: JVM subsystem for resolve information
-        symbol_mapping: Mapping for resolving Java class dependencies
-        clojure_mapping: Mapping for resolving third-party Clojure namespace dependencies
-
-    Returns:
-        InferredDependencies containing all resolved dependencies
+    Required namespaces and imported Java classes are extracted with clj-kondo, then resolved
+    to target dependencies.
     """
+    field_set = request.field_set
+
     # Get explicitly provided dependencies for disambiguation and source file
     explicitly_provided_deps, source_files = await concurrently(
         determine_explicitly_provided_dependencies(
@@ -246,28 +223,6 @@ async def _infer_clojure_dependencies_impl(
     return InferredDependencies(sorted(dependencies))
 
 
-@rule(desc="Infer Clojure source dependencies", level=LogLevel.DEBUG)
-async def infer_clojure_source_dependencies(
-    request: InferClojureSourceDependencies,
-    jvm: JvmSubsystem,
-    symbol_mapping: SymbolMapping,
-    clojure_mapping: ClojureNamespaceMapping,
-) -> InferredDependencies:
-    """Infer dependencies for a Clojure source file by analyzing its :require and :import forms."""
-    return await _infer_clojure_dependencies_impl(request.field_set, jvm, symbol_mapping, clojure_mapping)
-
-
-@rule(desc="Infer Clojure test dependencies", level=LogLevel.DEBUG)
-async def infer_clojure_test_dependencies(
-    request: InferClojureTestDependencies,
-    jvm: JvmSubsystem,
-    symbol_mapping: SymbolMapping,
-    clojure_mapping: ClojureNamespaceMapping,
-) -> InferredDependencies:
-    """Infer dependencies for a Clojure test file by analyzing its :require and :import forms."""
-    return await _infer_clojure_dependencies_impl(request.field_set, jvm, symbol_mapping, clojure_mapping)
-
-
 @dataclass(frozen=True)
 class ClojureRuntimeDependencyInferenceFieldSet(FieldSet):
     """FieldSet for injecting the Clojure runtime dependency."""
@@ -340,9 +295,9 @@ class ClojureResourceDependencyInferenceFieldSet(FieldSet):
 class InferClojureResourceDependencyRequest(InferDependenciesRequest):
     """Infer dependency on sibling resources directory.
 
-    A `resources/` directory next to `src/` and `test/` should always be on the classpath
-    alongside the source code, as with deps.edn's {:paths ["src" "resources"]}. The layout may
-    be at the root of the repo or, Polylith-style, repeated in each brick.
+    A `resources/` directory next to `src/` and `test/` should always come along with the
+    source code, as with deps.edn's {:paths ["src" "resources"]}. The layout may be at the root
+    of the repo or, Polylith-style, repeated in each brick.
     """
 
     infer_from = ClojureResourceDependencyInferenceFieldSet
@@ -400,7 +355,6 @@ def rules():
     return [
         *collect_rules(),
         UnionRule(InferDependenciesRequest, InferClojureSourceDependencies),
-        UnionRule(InferDependenciesRequest, InferClojureTestDependencies),
         UnionRule(InferDependenciesRequest, InferClojureRuntimeDependencyRequest),
         UnionRule(InferDependenciesRequest, InferClojureResourceDependencyRequest),
     ]

@@ -23,13 +23,15 @@ from pants.engine.rules import QueryRule
 from pants.engine.target import (
     DependenciesRequest,
     ExplicitlyProvidedDependencies,
+    InferDependenciesRequest,
     InferredDependencies,
 )
+from pants.engine.unions import UnionMembership
 from pants.jvm import jdk_rules
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
 from pants.jvm.resolve import jvm_tool
-from pants.jvm.target_types import JvmArtifactTarget
+from pants.jvm.target_types import JvmArtifactTarget, JvmDependenciesField
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
 from pants_backend_clojure.dependency_inference import (
@@ -37,7 +39,6 @@ from pants_backend_clojure.dependency_inference import (
     ClojureSourceDependenciesInferenceFieldSet,
     InferClojureResourceDependencyRequest,
     InferClojureSourceDependencies,
-    InferClojureTestDependencies,
 )
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.goals.test import ClojureTestRequest
@@ -78,7 +79,6 @@ def rule_runner() -> RuleRunner:
             QueryRule(Addresses, [DependenciesRequest]),
             QueryRule(ExplicitlyProvidedDependencies, [DependenciesRequest]),
             QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
-            QueryRule(InferredDependencies, [InferClojureTestDependencies]),
             QueryRule(InferredDependencies, [InferClojureResourceDependencyRequest]),
             QueryRule(TestResult, [ClojureTestRequest.Batch]),
         ],
@@ -150,8 +150,6 @@ def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
         env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
 
-    from pants_backend_clojure.dependency_inference import ClojureSourceDependenciesInferenceFieldSet
-
     app_target = rule_runner.get_target(Address("", target_name="app", relative_file_path="app.clj"))
 
     with pytest.raises(Exception) as exc_info:
@@ -214,11 +212,9 @@ def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
     utils_target = rule_runner.get_target(Address("", target_name="utils", relative_file_path="my/utils.clj"))
 
     # Request inference for the test
-    from pants_backend_clojure.dependency_inference import ClojureTestDependenciesInferenceFieldSet
-
     inferred = rule_runner.request(
         InferredDependencies,
-        [InferClojureTestDependencies(ClojureTestDependenciesInferenceFieldSet.create(test_target))],
+        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
     )
 
     # Should infer dependency on utils
@@ -272,11 +268,9 @@ def test_infer_clojure_test_dependency(rule_runner: RuleRunner) -> None:
     calculator_target = rule_runner.get_target(Address("", target_name="calculator", relative_file_path="calculator.clj"))
 
     # Request inference for the test
-    from pants_backend_clojure.dependency_inference import ClojureTestDependenciesInferenceFieldSet
-
     inferred = rule_runner.request(
         InferredDependencies,
-        [InferClojureTestDependencies(ClojureTestDependenciesInferenceFieldSet.create(test_target))],
+        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
     )
 
     # Should infer dependency on calculator
@@ -628,11 +622,9 @@ def test_infer_cljc_source_dependency(rule_runner: RuleRunner) -> None:
     test_target = rule_runner.get_target(Address("", target_name="test", relative_file_path="my/utils_test.cljc"))
     utils_target = rule_runner.get_target(Address("", target_name="utils", relative_file_path="my/utils.cljc"))
 
-    from pants_backend_clojure.dependency_inference import ClojureTestDependenciesInferenceFieldSet
-
     inferred = rule_runner.request(
         InferredDependencies,
-        [InferClojureTestDependencies(ClojureTestDependenciesInferenceFieldSet.create(test_target))],
+        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
     )
 
     assert inferred == InferredDependencies([utils_target.address])
@@ -682,11 +674,9 @@ def test_infer_clj_test_depending_on_cljc_source(rule_runner: RuleRunner) -> Non
     test_target = rule_runner.get_target(Address("", target_name="test", relative_file_path="my/utils_test.clj"))
     utils_target = rule_runner.get_target(Address("", target_name="utils", relative_file_path="my/utils.cljc"))
 
-    from pants_backend_clojure.dependency_inference import ClojureTestDependenciesInferenceFieldSet
-
     inferred = rule_runner.request(
         InferredDependencies,
-        [InferClojureTestDependencies(ClojureTestDependenciesInferenceFieldSet.create(test_target))],
+        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
     )
 
     assert inferred == InferredDependencies([utils_target.address])
@@ -782,3 +772,66 @@ def test_jdk_imports_infer_nothing_and_stay_quiet(rule_runner: RuleRunner, caplo
         if record.levelno >= logging.WARNING and "Could not parse lockfile" not in record.getMessage()
     ]
     assert warnings == []
+
+
+# -----------------------------------------------------------------------------------------------
+# One inference request per target
+#
+# `clojure_test`'s source field subclasses `clojure_source`'s, so a request for "Clojure sources"
+# applies to tests as well. A second, test-only request used to exist alongside it, and every
+# test target was then analysed twice and warned twice.
+# -----------------------------------------------------------------------------------------------
+
+_AMBIGUOUS_UTILS_PROJECT = {
+    "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+    "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+    "BUILD": dedent(
+        """\
+        clojure_source(name='utils_a', source='my/utils.clj')
+        clojure_source(name='utils_b', source='my/utils.clj')
+        clojure_source(name='app', source='my/app.clj')
+        clojure_test(name='test', source='my/utils_test.clj')
+        """
+    ),
+    "my/utils.clj": "(ns my.utils)\n",
+    "my/app.clj": "(ns my.app (:require [my.utils :as utils]))\n",
+    "my/utils_test.clj": "(ns my.utils-test (:require [my.utils :as utils]))\n",
+}
+
+
+@pytest.mark.parametrize("target_name", ["app", "test"])
+def test_plugin_inference_requests_that_apply_to_a_target(rule_runner: RuleRunner, target_name: str) -> None:
+    """A source target and a test target get the same three requests, each once."""
+    rule_runner.write_files(_AMBIGUOUS_UTILS_PROJECT)
+    target = rule_runner.get_target(Address("", target_name=target_name))
+    union_membership = rule_runner.request(UnionMembership, [])
+
+    applicable = sorted(
+        request_type.__name__
+        for request_type in union_membership[InferDependenciesRequest]
+        if request_type.__module__.startswith("pants_backend_clojure.") and request_type.infer_from.is_applicable(target)
+    )
+
+    assert applicable == [
+        "InferClojureResourceDependencyRequest",
+        "InferClojureRuntimeDependencyRequest",
+        "InferClojureSourceDependencies",
+    ]
+
+
+@pytest.mark.parametrize("target_name", ["app", "test"])
+def test_ambiguous_require_warns_once(rule_runner: RuleRunner, caplog, target_name: str) -> None:
+    """Resolving a target's dependencies reports an ambiguous require once, for tests as for sources."""
+    rule_runner.write_files(_AMBIGUOUS_UTILS_PROJECT)
+    target = rule_runner.get_target(Address("", target_name=target_name))
+    caplog.clear()
+
+    dependencies = rule_runner.request(Addresses, [DependenciesRequest(target[JvmDependenciesField])])
+
+    # Two targets own my/utils.clj, so the require cannot be resolved to either.
+    assert Address("", target_name="utils_a") not in dependencies
+    assert Address("", target_name="utils_b") not in dependencies
+    ambiguity_warnings = [
+        record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING and "`my.utils`" in record.getMessage()
+    ]
+    assert len(ambiguity_warnings) == 1, ambiguity_warnings
