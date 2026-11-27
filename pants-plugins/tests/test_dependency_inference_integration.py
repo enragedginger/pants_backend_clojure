@@ -189,16 +189,7 @@ def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
     """Test that Clojure sources can infer dependencies on other Clojure sources."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -256,16 +247,7 @@ def test_infer_clojure_test_dependency(rule_runner: RuleRunner) -> None:
     """Test that Clojure tests can infer dependencies on Clojure sources."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -328,16 +310,7 @@ def test_infer_sibling_resources_from_src(rule_runner: RuleRunner) -> None:
     """Test that clojure_sources in src/ auto-depends on sibling resources/."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "mylib/src/BUILD": dedent(
                 """\
@@ -378,16 +351,7 @@ def test_infer_sibling_resources_from_test(rule_runner: RuleRunner) -> None:
     """Test that clojure_test in test/ auto-depends on sibling resources/."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "mylib/test/BUILD": dedent(
                 """\
@@ -433,16 +397,7 @@ def test_no_sibling_resources_no_error(rule_runner: RuleRunner) -> None:
     """Test that missing sibling resources/ directory doesn't cause errors."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "mylib/src/BUILD": dedent(
                 """\
@@ -475,16 +430,7 @@ def test_no_resources_inference_for_non_brick_paths(rule_runner: RuleRunner) -> 
     """Test that resources inference only triggers for src/ and test/ directories."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -519,16 +465,7 @@ def test_infer_cljc_source_dependency(rule_runner: RuleRunner) -> None:
     """Test that dependency inference works for .cljc files."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -582,16 +519,7 @@ def test_infer_clj_test_depending_on_cljc_source(rule_runner: RuleRunner) -> Non
     """Test that a .clj test can infer dependency on a .cljc source."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\

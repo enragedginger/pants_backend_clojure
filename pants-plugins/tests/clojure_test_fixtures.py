@@ -1,7 +1,13 @@
 """Shared test fixtures for Clojure backend tests.
 
-This module provides common lockfiles and constants used across tests.
+This module provides common lockfiles, constants and helpers used across tests.
 """
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+
+from pants.testutil.rule_runner import RuleRunner
 
 # Clojure version used for tests
 CLOJURE_VERSION = "1.12.3"
@@ -225,3 +231,19 @@ packaging = "jar"
 fingerprint = "94cd99b6ea639641f37af4860a643b6ed399ee5a8be5d717cff0b663c8d75077"
 serialized_bytes_length = 636643
 """
+
+
+def write_clojure_project(rule_runner: RuleRunner, files: Mapping[str, str]) -> None:
+    """Write `files` plus the third-party setup nearly every Clojure test needs.
+
+    Adds `3rdparty/jvm/BUILD` (the `3rdparty/jvm:org.clojure_clojure` artifact) and its lockfile
+    at `3rdparty/jvm/default.lock`, the path tests map the `jvm-default` resolve to. An entry in
+    `files` for either path replaces the default.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
+            **files,
+        }
+    )
