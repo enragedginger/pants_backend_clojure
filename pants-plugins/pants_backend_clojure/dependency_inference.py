@@ -44,10 +44,7 @@ from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureTestSourceField,
 )
-from pants_backend_clojure.utils.namespace_parser import (
-    is_jdk_class,
-    namespace_to_paths,
-)
+from pants_backend_clojure.utils.namespace_parser import namespace_to_paths
 
 
 @dataclass(frozen=True)
@@ -216,12 +213,12 @@ async def _infer_clojure_dependencies_impl(
 
     # Handle Java class imports using SymbolMapping
     for class_name in imported_classes:
-        # Skip JDK classes (implicit in classpath)
-        if is_jdk_class(class_name):
-            continue
-
         # Query symbol mapping for this class
-        # This handles both first-party Java sources and third-party artifacts
+        # This handles both first-party Java sources and third-party artifacts.
+        # JDK classes are looked up like any other, as in the Java backend. They normally have no
+        # owner; an artifact whose packages cover a JDK package (group `javax`, say) will own
+        # them. They must not be skipped by package prefix, because `javax.` is also home to
+        # third-party artifacts (servlet, inject, annotation, ...).
         symbol_matches = symbol_mapping.addresses_for_symbol(class_name, my_resolve)
 
         # Flatten matches from all namespaces and add to dependencies

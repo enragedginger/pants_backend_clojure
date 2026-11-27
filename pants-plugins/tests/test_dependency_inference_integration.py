@@ -7,6 +7,7 @@ following the same pattern as Pants' own JVM dependency inference tests.
 from __future__ import annotations
 
 import ast
+import logging
 import os
 from textwrap import dedent
 
@@ -31,6 +32,7 @@ from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
 from pants_backend_clojure.dependency_inference import (
+    ClojureSourceDependenciesInferenceFieldSet,
     InferClojureResourceDependencyRequest,
     InferClojureSourceDependencies,
     InferClojureTestDependencies,
@@ -543,3 +545,95 @@ def test_infer_clj_test_depending_on_cljc_source(rule_runner: RuleRunner) -> Non
     )
 
     assert inferred == InferredDependencies([utils_target.address])
+
+
+# -----------------------------------------------------------------------------------------------
+# Java class imports
+# -----------------------------------------------------------------------------------------------
+
+_SERVLET_API_ARTIFACT = dedent(
+    """\
+    jvm_artifact(
+        name="servlet-api",
+        group="javax.servlet",
+        artifact="javax.servlet-api",
+        version="4.0.1",
+    )
+    """
+)
+
+
+def _infer_source_dependencies(rule_runner: RuleRunner, address: Address) -> InferredDependencies:
+    return rule_runner.request(
+        InferredDependencies,
+        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(rule_runner.get_target(address)))],
+    )
+
+
+def test_infer_third_party_javax_import(rule_runner: RuleRunner) -> None:
+    """A `javax.` class from a third-party artifact is inferred.
+
+    `javax.` is not only the JDK: servlet, inject, annotation and others are ordinary artifacts.
+    Inference used to skip every `javax.` import as a JDK class, so this found nothing.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD + _SERVLET_API_ARTIFACT,
+            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "BUILD": "clojure_source(name='handler', source='my/handler.clj')",
+            "my/handler.clj": dedent(
+                """\
+                (ns my.handler
+                  (:import [javax.servlet.http HttpServletRequest]))
+
+                (defn path [^HttpServletRequest request]
+                  (.getRequestURI request))
+                """
+            ),
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("", target_name="handler"))
+
+    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name="servlet-api")])
+
+
+def test_jdk_imports_infer_nothing_and_stay_quiet(rule_runner: RuleRunner, caplog) -> None:
+    """JDK classes are looked up like any other class, find no owner, and cause no warnings.
+
+    Nothing filters them out by name: no artifact claims their packages, so the lookup is
+    empty. The servlet artifact is here to show that a `javax.` artifact in the resolve does not
+    attract the JDK's own `javax.` classes.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD + _SERVLET_API_ARTIFACT,
+            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "BUILD": "clojure_source(name='jdk_user', source='my/jdk_user.clj')",
+            "my/jdk_user.clj": dedent(
+                """\
+                (ns my.jdk-user
+                  (:import [java.util Date]
+                           [javax.net.ssl SSLContext]
+                           [sun.misc Unsafe]
+                           [jdk.jfr Event]))
+
+                (defn now [] (Date.))
+                """
+            ),
+        }
+    )
+    caplog.clear()
+
+    inferred = _infer_source_dependencies(rule_runner, Address("", target_name="jdk_user"))
+
+    assert inferred == InferredDependencies([])
+    # Compare by level number: Pants names the warning level "WARN", not "WARNING". The stub
+    # lockfile draws a warning of its own from the third-party namespace mapping, which has
+    # nothing to do with these imports.
+    warnings = [
+        record.getMessage()
+        for record in caplog.records
+        if record.levelno >= logging.WARNING and "Could not parse lockfile" not in record.getMessage()
+    ]
+    assert warnings == []

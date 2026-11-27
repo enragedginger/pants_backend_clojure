@@ -18,6 +18,3 @@ CLOJURE_TEST_EXTENSIONS = (".clj", ".cljc")
 
 # Test file patterns
 CLOJURE_TEST_PATTERNS = ("*_test.clj", "*_test.cljc", "test_*.clj", "test_*.cljc")
-
-# JDK package prefixes (for filtering Java stdlib imports)
-JDK_PACKAGE_PREFIXES = ("java.", "javax.", "sun.", "jdk.")
