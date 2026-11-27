@@ -9,6 +9,7 @@ from pants.build_graph.address import ResolveError
 from pants.core.target_types import (
     FilesGeneratingSourcesField,
     FileSourceField,
+    GenericTarget,
     ResourcesGeneratingSourcesField,
     ResourceSourceField,
 )
@@ -320,7 +321,7 @@ async def infer_clojure_resource_dependency(
 
     That is, `[<dir>/]src:lib` and `[<dir>/]test:tests` depend on `[<dir>/]resources:resources`,
     when such a target exists and holds resources or files (`resources`, `resource`, `files` or
-    `file`). This mirrors deps.edn's `{:paths ["src" "resources"]}`, at the root of the repo or
+    `file`), or is a generic `target` grouping them. This mirrors deps.edn's `{:paths ["src" "resources"]}`, at the root of the repo or
     in each brick of a Polylith-style layout. Resources go on the classpath; files do not, but
     the test goal copies them into the sandbox for tests that read them by path.
     """
@@ -345,8 +346,9 @@ async def infer_clojure_resource_dependency(
         return InferredDependencies([])
 
     # A target of another kind that merely happens to be named "resources" is not a dependency.
+    # A generic `target` is accepted: it has no sources of its own and can only group others.
     target = wrapped_target.target
-    if not any(target.has_field(field) for field in _SIBLING_RESOURCES_FIELDS):
+    if not (isinstance(target, GenericTarget) or any(target.has_field(field) for field in _SIBLING_RESOURCES_FIELDS)):
         return InferredDependencies([])
     return InferredDependencies([resources_address])
 

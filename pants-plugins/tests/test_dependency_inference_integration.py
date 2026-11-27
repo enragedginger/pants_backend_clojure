@@ -15,7 +15,7 @@ import pytest
 from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as test_goal_rules
-from pants.core.target_types import FilesGeneratorTarget, FileTarget, ResourcesGeneratorTarget, ResourceTarget
+from pants.core.target_types import FilesGeneratorTarget, FileTarget, GenericTarget, ResourcesGeneratorTarget, ResourceTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
 from pants.engine.internals.scheduler import ExecutionError
@@ -92,6 +92,7 @@ def rule_runner() -> RuleRunner:
             ResourceTarget,
             FilesGeneratorTarget,
             FileTarget,
+            GenericTarget,
         ],
     )
     rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -515,13 +516,15 @@ def test_sibling_directory_without_a_resources_target(rule_runner: RuleRunner, r
         pytest.param("resource(name='resources', source='config.edn')", id="resource"),
         pytest.param("files(name='resources', sources=['*.edn'])", id="files"),
         pytest.param("file(name='resources', source='config.edn')", id="file"),
+        pytest.param("resources(name='data', sources=['*.edn'])\ntarget(name='resources', dependencies=[':data'])", id="target"),
     ],
 )
-def test_infer_sibling_resources_of_other_asset_kinds(rule_runner: RuleRunner, resources_target: str) -> None:
-    """Besides a `resources` generator, the target may be a `resource`, `files` or `file` target.
+def test_infer_sibling_resources_of_other_kinds(rule_runner: RuleRunner, resources_target: str) -> None:
+    """Besides a `resources` generator, the target may be a `resource`, `files`, `file` or `target`.
 
     `files` are not put on the classpath, but the test goal copies them into the sandbox for
-    tests that read them by path, so a `files` target next to `src/` is a dependency too.
+    tests that read them by path, so a `files` target next to `src/` is a dependency too. A
+    generic `target` has no sources of its own; it groups resources and files under one name.
     """
     rule_runner.write_files(
         {
