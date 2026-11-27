@@ -18,6 +18,7 @@ from pants.core.goals.test import rules as test_goal_rules
 from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import (
     DependenciesRequest,
@@ -32,6 +33,7 @@ from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
 from pants_backend_clojure.dependency_inference import (
+    ClojureResourceDependencyInferenceFieldSet,
     ClojureSourceDependenciesInferenceFieldSet,
     InferClojureResourceDependencyRequest,
     InferClojureSourceDependencies,
@@ -434,6 +436,135 @@ def test_no_resources_inference_for_non_brick_paths(rule_runner: RuleRunner) -> 
 
     # Root-level target has no parent/src path, so no inference
     assert inferred == InferredDependencies([])
+
+
+def _infer_sibling_resources(rule_runner: RuleRunner, address: Address) -> InferredDependencies:
+    return rule_runner.request(
+        InferredDependencies,
+        [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(rule_runner.get_target(address)))],
+    )
+
+
+_STUB_3RDPARTY = {
+    "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+    "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+}
+
+
+@pytest.mark.parametrize("directory", ["src", "test"])
+def test_infer_sibling_resources_at_the_repo_root(rule_runner: RuleRunner, directory: str) -> None:
+    """A top-level `src/` or `test/` depends on a top-level `resources/`.
+
+    This is the plain deps.edn layout, `{:paths ["src" "resources"]}` at the root of the repo.
+    It used to infer nothing: only a nested `.../src` was recognised.
+    """
+    rule_runner.write_files(
+        {
+            **_STUB_3RDPARTY,
+            f"{directory}/BUILD": "clojure_source(name='lib', source='my/core.clj')",
+            f"{directory}/my/core.clj": "(ns my.core)\n",
+            "resources/BUILD": "resources(name='resources', sources=['**/*'])",
+            "resources/config.edn": "{}\n",
+        }
+    )
+
+    inferred = _infer_sibling_resources(rule_runner, Address(directory, target_name="lib"))
+
+    assert inferred == InferredDependencies([Address("resources", target_name="resources")])
+
+
+def test_no_sibling_resources_at_the_repo_root(rule_runner: RuleRunner) -> None:
+    """A top-level `src/` with no `resources/` directory infers nothing and raises nothing."""
+    rule_runner.write_files(
+        {
+            **_STUB_3RDPARTY,
+            "src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
+            "src/my/core.clj": "(ns my.core)\n",
+        }
+    )
+
+    assert _infer_sibling_resources(rule_runner, Address("src", target_name="lib")) == InferredDependencies([])
+
+
+@pytest.mark.parametrize(
+    "resources_dir_files",
+    [
+        pytest.param({"mylib/resources/config.edn": "{}\n"}, id="no BUILD file"),
+        pytest.param(
+            {
+                "mylib/resources/BUILD": "resources(name='data', sources=['**/*'])",
+                "mylib/resources/config.edn": "{}\n",
+            },
+            id="no target named resources",
+        ),
+    ],
+)
+def test_sibling_directory_without_a_resources_target(rule_runner: RuleRunner, resources_dir_files: dict[str, str]) -> None:
+    """A `resources/` directory that defines no `resources` target infers nothing and raises nothing."""
+    rule_runner.write_files(
+        {
+            **_STUB_3RDPARTY,
+            "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
+            "mylib/src/my/core.clj": "(ns my.core)\n",
+            **resources_dir_files,
+        }
+    )
+
+    assert _infer_sibling_resources(rule_runner, Address("mylib/src", target_name="lib")) == InferredDependencies([])
+
+
+def test_infer_sibling_single_resource_target(rule_runner: RuleRunner) -> None:
+    """A single-file `resource` target named `resources` counts, as a `resources` generator does."""
+    rule_runner.write_files(
+        {
+            **_STUB_3RDPARTY,
+            "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
+            "mylib/src/my/core.clj": "(ns my.core)\n",
+            "mylib/resources/BUILD": "resource(name='resources', source='config.edn')",
+            "mylib/resources/config.edn": "{}\n",
+        }
+    )
+
+    inferred = _infer_sibling_resources(rule_runner, Address("mylib/src", target_name="lib"))
+
+    assert inferred == InferredDependencies([Address("mylib/resources", target_name="resources")])
+
+
+def test_sibling_target_named_resources_must_be_a_resources_target(rule_runner: RuleRunner) -> None:
+    """A target that is merely named `resources` is not a dependency.
+
+    The rule exists to put resource files on the classpath; it must not tie a Clojure target to
+    whatever other kind of target happens to carry that name.
+    """
+    rule_runner.write_files(
+        {
+            **_STUB_3RDPARTY,
+            "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
+            "mylib/src/my/core.clj": "(ns my.core)\n",
+            "mylib/resources/BUILD": "clojure_source(name='resources', source='other.clj')",
+            "mylib/resources/other.clj": "(ns other)\n",
+        }
+    )
+
+    assert _infer_sibling_resources(rule_runner, Address("mylib/src", target_name="lib")) == InferredDependencies([])
+
+
+def test_broken_sibling_build_file_is_an_error(rule_runner: RuleRunner) -> None:
+    """A `resources/BUILD` that cannot be parsed must surface, not be read as "no resources"."""
+    rule_runner.write_files(
+        {
+            **_STUB_3RDPARTY,
+            "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
+            "mylib/src/my/core.clj": "(ns my.core)\n",
+            "mylib/resources/BUILD": "resources(name='resources', sources=['**/*']",
+            "mylib/resources/config.edn": "{}\n",
+        }
+    )
+
+    with pytest.raises(ExecutionError) as exc_info:
+        _infer_sibling_resources(rule_runner, Address("mylib/src", target_name="lib"))
+
+    assert "mylib/resources/BUILD" in str(exc_info.value)
 
 
 # ===== .cljc dependency inference tests =====

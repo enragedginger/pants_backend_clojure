@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
+from pants.build_graph.address import ResolveError
+from pants.core.target_types import ResourcesGeneratingSourcesField, ResourceSourceField
 from pants.core.util_rules.source_files import (
     SourceFilesRequest,
     determine_source_files,
@@ -13,6 +16,7 @@ from pants.engine.internals.graph import (
     OwnersRequest,
     determine_explicitly_provided_dependencies,
     find_owners,
+    resolve_target,
     resolve_targets,
 )
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
@@ -21,6 +25,7 @@ from pants.engine.target import (
     FieldSet,
     InferDependenciesRequest,
     InferredDependencies,
+    WrappedTargetRequest,
 )
 from pants.engine.unions import UnionRule
 from pants.jvm.dependency_inference.artifact_mapper import (
@@ -330,9 +335,9 @@ class ClojureResourceDependencyInferenceFieldSet(FieldSet):
 class InferClojureResourceDependencyRequest(InferDependenciesRequest):
     """Infer dependency on sibling resources directory.
 
-    In Polylith-style layouts, each brick has src/, test/, and resources/
-    directories. The resources/ directory should always be on the classpath
-    alongside source code — this mirrors deps.edn's {:paths ["src" "resources"]}.
+    A `resources/` directory next to `src/` and `test/` should always be on the classpath
+    alongside the source code, as with deps.edn's {:paths ["src" "resources"]}. The layout may
+    be at the root of the repo or, Polylith-style, repeated in each brick.
     """
 
     infer_from = ClojureResourceDependencyInferenceFieldSet
@@ -342,29 +347,38 @@ class InferClojureResourceDependencyRequest(InferDependenciesRequest):
 async def infer_clojure_resource_dependency(
     request: InferClojureResourceDependencyRequest,
 ) -> InferredDependencies:
-    """If a clojure_sources target is at .../src, look for targets in .../resources.
+    """A Clojure target defined in `src` or `test` depends on the `resources` target next door.
 
-    In Polylith-style layouts, each brick has src/, test/, and resources/
-    directories. This mirrors deps.edn's {:paths ["src" "resources"]}.
+    That is, `[<dir>/]src:lib` and `[<dir>/]test:tests` depend on `[<dir>/]resources:resources`,
+    when such a target exists and is a `resources` (or `resource`) target. This mirrors deps.edn's
+    `{:paths ["src" "resources"]}`, at the root of the repo or in each brick of a Polylith-style
+    layout.
     """
-    src_path = request.field_set.address.spec_path
-    if not src_path:
+    parent_dir, dir_name = os.path.split(request.field_set.address.spec_path)
+    if dir_name not in ("src", "test"):
         return InferredDependencies([])
 
-    # Compute sibling resources path: .../src -> .../resources
-    parts = src_path.rsplit("/", 1)
-    if not (len(parts) == 2 and parts[1] in ("src", "test")):
-        return InferredDependencies([])
-
-    # Look for a `resources` target in the sibling directory.
-    # Convention: the target is named "resources" in the BUILD file.
-    resources_address = Address(f"{parts[0]}/resources", target_name="resources")
+    # Convention: the target is named "resources", which is also the name a `resources()` target
+    # gets by default in a directory of that name.
+    resources_address = Address(os.path.join(parent_dir, "resources"), target_name="resources")
     try:
-        # Validate the target exists by resolving it
-        await resolve_targets(**implicitly({Addresses([resources_address]): Addresses}))
-        return InferredDependencies([resources_address])
-    except Exception:
+        wrapped_target = await resolve_target(
+            WrappedTargetRequest(
+                resources_address,
+                description_of_origin=f"the sibling resources directory of {request.field_set.address}",
+            ),
+            **implicitly(),
+        )
+    except ResolveError:
+        # Raised when the directory has no BUILD file, and when its BUILD files define no target
+        # of that name. Anything else, such as a BUILD file that does not parse, is a real error.
         return InferredDependencies([])
+
+    # A target of another kind that merely happens to be named "resources" is not a dependency.
+    target = wrapped_target.target
+    if not (target.has_field(ResourcesGeneratingSourcesField) or target.has_field(ResourceSourceField)):
+        return InferredDependencies([])
+    return InferredDependencies([resources_address])
 
 
 def rules():
