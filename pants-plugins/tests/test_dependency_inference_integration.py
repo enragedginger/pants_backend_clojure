@@ -180,9 +180,9 @@ def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
                     source='my/utils.clj',
                 )
 
-                clojure_test(
-                    name='test',
-                    source='my/utils_test.clj',
+                clojure_source(
+                    name='app',
+                    source='my/app.clj',
                     # Dependency on :utils should be inferred
                 )
                 """
@@ -195,27 +195,25 @@ def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
                   (+ a b))
                 """
             ),
-            "my/utils_test.clj": dedent(
+            "my/app.clj": dedent(
                 """\
-                (ns my.utils-test
-                  (:require [clojure.test :refer [deftest is]]
-                            [my.utils :as utils]))
+                (ns my.app
+                  (:require [my.utils :as utils]))
 
-                (deftest test-add
-                  (is (= 5 (utils/add 2 3))))
+                (defn five []
+                  (utils/add 2 3))
                 """
             ),
         }
     )
 
-    # Get the test target
-    test_target = rule_runner.get_target(Address("", target_name="test", relative_file_path="my/utils_test.clj"))
+    app_target = rule_runner.get_target(Address("", target_name="app", relative_file_path="my/app.clj"))
     utils_target = rule_runner.get_target(Address("", target_name="utils", relative_file_path="my/utils.clj"))
 
-    # Request inference for the test
+    # Request inference for the source that requires the other
     inferred = rule_runner.request(
         InferredDependencies,
-        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
+        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(app_target))],
     )
 
     # Should infer dependency on utils
@@ -313,8 +311,6 @@ def test_infer_sibling_resources_from_src(rule_runner: RuleRunner) -> None:
 
     source_target = rule_runner.get_target(Address("mylib/src", target_name="lib", relative_file_path="my/core.clj"))
 
-    from pants_backend_clojure.dependency_inference import ClojureResourceDependencyInferenceFieldSet
-
     inferred = rule_runner.request(
         InferredDependencies,
         [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(source_target))],
@@ -360,8 +356,6 @@ def test_infer_sibling_resources_from_test(rule_runner: RuleRunner) -> None:
 
     test_target = rule_runner.get_target(Address("mylib/test", target_name="tests", relative_file_path="my/core_test.clj"))
 
-    from pants_backend_clojure.dependency_inference import ClojureResourceDependencyInferenceFieldSet
-
     inferred = rule_runner.request(
         InferredDependencies,
         [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(test_target))],
@@ -392,8 +386,6 @@ def test_no_sibling_resources_no_error(rule_runner: RuleRunner) -> None:
 
     source_target = rule_runner.get_target(Address("mylib/src", target_name="lib", relative_file_path="my/core.clj"))
 
-    from pants_backend_clojure.dependency_inference import ClojureResourceDependencyInferenceFieldSet
-
     inferred = rule_runner.request(
         InferredDependencies,
         [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(source_target))],
@@ -423,8 +415,6 @@ def test_no_resources_inference_for_non_brick_paths(rule_runner: RuleRunner) -> 
     )
 
     source_target = rule_runner.get_target(Address("", target_name="lib", relative_file_path="core.clj"))
-
-    from pants_backend_clojure.dependency_inference import ClojureResourceDependencyInferenceFieldSet
 
     inferred = rule_runner.request(
         InferredDependencies,
@@ -737,10 +727,11 @@ def test_infer_third_party_javax_import(rule_runner: RuleRunner) -> None:
 
 
 def test_jdk_imports_infer_nothing_and_stay_quiet(rule_runner: RuleRunner, caplog) -> None:
-    """JDK classes are looked up like any other class, find no owner, and cause no warnings.
+    """JDK imports infer nothing and cause no warnings.
 
-    Nothing filters them out by name: no artifact claims their packages, so the lookup is
-    empty. The servlet artifact is here to show that a `javax.` artifact in the resolve does not
+    A control, true with or without a filter on JDK package names: it shows that looking JDK
+    classes up like any other class, as inference now does, adds no noise. No artifact claims
+    their packages, so the lookup is empty. The servlet artifact is here to show that a `javax.` artifact in the resolve does not
     attract the JDK's own `javax.` classes.
     """
     rule_runner.write_files(

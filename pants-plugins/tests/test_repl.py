@@ -572,25 +572,10 @@ def test_nrepl_start_code_reports_actual_bound_port() -> None:
     assert "started on port 0" not in code
 
 
-# NOTE: nREPL tests are skipped because they require fetching the nREPL artifact
-# from Maven repositories, which may not be accessible in the test environment.
-# The nREPL implementation is functional and can be tested manually with:
-#   pants repl --repl-shell=nrepl <target-spec>
-
-# @pytest.mark.skip(reason="Requires nREPL artifact from Maven Central")
-# def test_nrepl_request_includes_nrepl_server(rule_runner: RuleRunner) -> None:
-#     """Test that nREPL request includes nREPL server startup command."""
-#     # Test implementation available but skipped due to Maven repository dependency
-
-
-# NOTE: Rebel Readline tests are also skipped for the same Maven repository reasons.
-# The Rebel implementation is functional and can be tested manually with:
+# NOTE: No test requests the Rebel Readline REPL. Coursier hangs fetching
+# com.bhauman:rebel-readline in the test environment (the nREPL jar, also on Clojars, fetches
+# fine; see test_repl_nrepl_load_resolve_sources). Rebel can be tried by hand with:
 #   pants repl --repl-shell=rebel <target-spec>
-
-# @pytest.mark.skip(reason="Requires Rebel Readline artifact from Maven Central")
-# def test_rebel_repl_request_includes_rebel_main(rule_runner: RuleRunner) -> None:
-#     """Test that Rebel REPL request includes rebel-readline.main."""
-#     # Test implementation available but skipped due to Maven repository dependency
 
 
 def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -> None:

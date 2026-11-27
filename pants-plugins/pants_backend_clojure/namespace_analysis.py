@@ -192,8 +192,9 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
     if problem:
         raise ClojureNamespaceAnalysisError(
             f"clj-kondo {problem} (exit code {result.exit_code}) while analysing namespaces in "
-            f"{_summarise(request.snapshot.files)}. The run reads `.clj-kondo/config.edn`, so "
-            "check that file if the output below does not explain the failure.\n\n"
+            f"{_summarise(request.snapshot.files)}. If Pants can see `.clj-kondo/config.edn` (it is "
+            "ignored by default), the run reads it, so check that file if the output below does not "
+            "explain the failure.\n\n"
             f"stderr:\n{_excerpt(result.stderr)}\n\n"
             f"stdout:\n{_excerpt(result.stdout)}"
         )
