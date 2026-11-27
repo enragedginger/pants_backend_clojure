@@ -139,7 +139,11 @@ def test_already_formatted_code(rule_runner: RuleRunner) -> None:
 
 
 def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
-    """Test that skip_cljfmt field prevents formatting."""
+    """Test that skip_cljfmt field prevents formatting.
+
+    `pants fmt` formats exactly the targets its field set is applicable to, so a skipped target
+    must not be applicable, and an ordinary one must be.
+    """
     rule_runner.write_files(
         {
             "BUILD": dedent(
@@ -148,6 +152,10 @@ def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
                     name='skipped',
                     source='skipped.clj',
                     skip_cljfmt=True,
+                )
+                clojure_source(
+                    name='formatted',
+                    source='formatted.clj',
                 )
                 """
             ),
@@ -159,18 +167,15 @@ def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
                   (+    x    1))
                 """
             ),
+            "formatted.clj": "(ns example.formatted)\n",
         }
     )
 
-    tgt = Address("", target_name="skipped")
+    skipped = rule_runner.get_target(Address("", target_name="skipped"))
+    formatted = rule_runner.get_target(Address("", target_name="formatted"))
 
-    # When skip_cljfmt=True, the target shouldn't be included in formatting
-    # The field set should not be created or should be filtered out
-    # This test verifies that the skip field is respected
-    field_set = CljfmtRequest.field_set_type.create(rule_runner.get_target(tgt))
-
-    # Check that skip_cljfmt is set to True
-    assert field_set.skip_cljfmt.value is True
+    assert not CljfmtRequest.field_set_type.is_applicable(skipped)
+    assert CljfmtRequest.field_set_type.is_applicable(formatted)
 
 
 def test_format_multiple_files(rule_runner: RuleRunner) -> None:

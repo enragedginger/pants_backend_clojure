@@ -67,6 +67,10 @@ class CljfmtFieldSet(FieldSet):
     sources: ClojureSourceField
     skip_cljfmt: SkipCljfmtField
 
+    @classmethod
+    def opt_out(cls, tgt: Target) -> bool:
+        return tgt.get(SkipCljfmtField).value
+
 
 @dataclass(frozen=True)
 class CljKondoFieldSet(FieldSet):
@@ -77,6 +81,10 @@ class CljKondoFieldSet(FieldSet):
     sources: ClojureSourceField
     skip_clj_kondo: SkipCljKondoField
     resolve: JvmResolveField
+
+    @classmethod
+    def opt_out(cls, tgt: Target) -> bool:
+        return tgt.get(SkipCljKondoField).value
 
 
 @dataclass(frozen=True)
@@ -136,6 +144,8 @@ class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
         JvmJdkField,
         JvmMainClassNameField,
         JvmProvidesTypesField,
+        SkipCljfmtField,
+        SkipCljKondoField,
     )
     help = "Generate a `clojure_source` target for each file in the `sources` field."
 
@@ -224,6 +234,8 @@ class ClojureTestsGeneratorTarget(TargetFilesGenerator):
         JvmJdkField,
         JvmProvidesTypesField,
         JvmResolveField,
+        SkipCljfmtField,
+        SkipCljKondoField,
     )
     help = "Generate a `clojure_test` target for each file in the `sources` field."
 

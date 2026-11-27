@@ -18,6 +18,8 @@ from pants.jvm.target_types import (
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
 from pants_backend_clojure.target_types import (
+    CljfmtFieldSet,
+    CljKondoFieldSet,
     ClojureDeployJarTarget,
     ClojureMainNamespaceField,
     ClojureSourceField,
@@ -30,6 +32,8 @@ from pants_backend_clojure.target_types import (
     ClojureTestSourceField,
     ClojureTestTarget,
     ClojureTestTimeoutField,
+    SkipCljfmtField,
+    SkipCljKondoField,
 )
 from pants_backend_clojure.target_types import rules as target_types_rules
 
@@ -631,3 +635,71 @@ def test_clojure_deploy_jar_field_set_defaults_to_local(rule_runner: RuleRunner)
     target = rule_runner.get_target(Address("src", target_name="app"))
     field_set = ClojureDeployJarFieldSet.create(target)
     assert EnvironmentNameRequest.from_field_set(field_set).raw_value == LOCAL_ENVIRONMENT_MATCHER
+
+
+# -----------------------------------------------------------------------------------------------
+# Skip fields (`skip_cljfmt`, `skip_clj_kondo`)
+# -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("generator", "file_name"),
+    [
+        ("clojure_sources", "example.clj"),
+        ("clojure_tests", "example_test.clj"),
+    ],
+)
+def test_generators_pass_skip_fields_to_generated_targets(rule_runner: RuleRunner, generator: str, file_name: str) -> None:
+    """`skip_cljfmt` and `skip_clj_kondo` set on a generator must reach the targets it generates.
+
+    Almost every target comes from a generator, so this is how users set the skip fields.
+    """
+    rule_runner.write_files(
+        {
+            "src/clj/BUILD": f'{generator}(name="lib", skip_cljfmt=True, skip_clj_kondo=True)\n',
+            f"src/clj/{file_name}": "",
+        }
+    )
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+        ]
+    )
+
+    target = rule_runner.get_target(Address("src/clj", target_name="lib", relative_file_path=file_name))
+
+    assert target[SkipCljfmtField].value is True
+    assert target[SkipCljKondoField].value is True
+    assert not CljfmtFieldSet.is_applicable(target)
+    assert not CljKondoFieldSet.is_applicable(target)
+
+
+@pytest.mark.parametrize(
+    ("generator", "file_name"),
+    [
+        ("clojure_sources", "example.clj"),
+        ("clojure_tests", "example_test.clj"),
+    ],
+)
+def test_generated_targets_are_formatted_and_linted_by_default(rule_runner: RuleRunner, generator: str, file_name: str) -> None:
+    """Without the skip fields, generated source and test targets are formatted and linted."""
+    rule_runner.write_files(
+        {
+            "src/clj/BUILD": f'{generator}(name="lib")\n',
+            f"src/clj/{file_name}": "",
+        }
+    )
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+        ]
+    )
+
+    target = rule_runner.get_target(Address("src/clj", target_name="lib", relative_file_path=file_name))
+
+    assert target[SkipCljfmtField].value is False
+    assert target[SkipCljKondoField].value is False
+    assert CljfmtFieldSet.is_applicable(target)
+    assert CljKondoFieldSet.is_applicable(target)

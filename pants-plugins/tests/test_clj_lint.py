@@ -162,7 +162,11 @@ def test_lint_unresolved_symbol(rule_runner: RuleRunner) -> None:
 
 
 def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
-    """Test that skip_clj_kondo field prevents linting."""
+    """Test that skip_clj_kondo field prevents linting.
+
+    `pants lint` lints exactly the targets its field set is applicable to, so a skipped target
+    must not be applicable, and an ordinary one must be.
+    """
     rule_runner.write_files(
         {
             "BUILD": dedent(
@@ -171,6 +175,10 @@ def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
                     name='skipped',
                     source='skipped.clj',
                     skip_clj_kondo=True,
+                )
+                clojure_source(
+                    name='linted',
+                    source='linted.clj',
                 )
                 """
             ),
@@ -183,16 +191,15 @@ def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
                     x))
                 """
             ),
+            "linted.clj": "(ns example.linted)\n",
         }
     )
 
-    tgt = Address("", target_name="skipped")
+    skipped = rule_runner.get_target(Address("", target_name="skipped"))
+    linted = rule_runner.get_target(Address("", target_name="linted"))
 
-    # When skip_clj_kondo=True, the field set should have skip enabled
-    field_set = CljKondoRequest.field_set_type.create(rule_runner.get_target(tgt))
-
-    # Check that skip_clj_kondo is set to True
-    assert field_set.skip_clj_kondo.value is True
+    assert not CljKondoRequest.field_set_type.is_applicable(skipped)
+    assert CljKondoRequest.field_set_type.is_applicable(linted)
 
 
 def test_lint_multiple_files(rule_runner: RuleRunner) -> None:
