@@ -24,8 +24,6 @@ from pants.engine.target import (
 from pants.jvm.target_types import (
     JvmDependenciesField,
     JvmJdkField,
-    JvmMainClassNameField,
-    JvmProvidesTypesField,
     JvmResolveField,
     OutputPathField,
 )
@@ -107,8 +105,6 @@ class ClojureSourceTarget(Target):
         JvmDependenciesField,
         ClojureSourceField,
         JvmResolveField,
-        JvmMainClassNameField,
-        JvmProvidesTypesField,
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
@@ -142,8 +138,6 @@ class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
         JvmDependenciesField,
         JvmResolveField,
         JvmJdkField,
-        JvmMainClassNameField,
-        JvmProvidesTypesField,
         SkipCljfmtField,
         SkipCljKondoField,
     )
@@ -177,7 +171,6 @@ class ClojureTestTarget(Target):
         ClojureTestExtraEnvVarsField,
         JvmDependenciesField,
         JvmResolveField,
-        JvmProvidesTypesField,
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
@@ -232,7 +225,6 @@ class ClojureTestsGeneratorTarget(TargetFilesGenerator):
         ClojureTestExtraEnvVarsField,
         JvmDependenciesField,
         JvmJdkField,
-        JvmProvidesTypesField,
         JvmResolveField,
         SkipCljfmtField,
         SkipCljKondoField,

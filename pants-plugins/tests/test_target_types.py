@@ -7,6 +7,7 @@ from pants.build_graph.address import Address
 from pants.core.environments.rules import EnvironmentNameRequest
 from pants.core.environments.target_types import LOCAL_ENVIRONMENT_MATCHER
 from pants.engine.internals.graph import _TargetParametrizations, _TargetParametrizationsRequest
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import Target
 from pants.jvm import jvm_common
@@ -703,3 +704,48 @@ def test_generated_targets_are_formatted_and_linted_by_default(rule_runner: Rule
     assert target[SkipCljKondoField].value is False
     assert CljfmtFieldSet.is_applicable(target)
     assert CljKondoFieldSet.is_applicable(target)
+
+
+# -----------------------------------------------------------------------------------------------
+# JVM fields that Clojure source and test targets must not have
+# -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        'clojure_source(name="t", source="example.clj", {field})',
+        'clojure_sources(name="t", {field})',
+        'clojure_test(name="t", source="example_test.clj", {field})',
+        'clojure_tests(name="t", {field})',
+    ],
+    ids=["clojure_source", "clojure_sources", "clojure_test", "clojure_tests"],
+)
+@pytest.mark.parametrize(
+    "field",
+    [
+        # Pants core reads this on every target that has it and fails JVM dependency inference
+        # for the whole repo unless a first-party type mapping backs the claim. The plugin has
+        # no such mapping, so on a Clojure target the field could only ever break the build.
+        'experimental_provides_types=["example.Thing"]',
+        # The JVM `main()` class of a runnable source. Nothing reads it on a Clojure target;
+        # `clojure_deploy_jar` has its own `main` field, which is a namespace. Only the source
+        # targets ever had it, so the two test-target cases have always passed.
+        'main="example.Main"',
+    ],
+    ids=["experimental_provides_types", "main"],
+)
+def test_source_and_test_targets_reject_jvm_only_fields(rule_runner: RuleRunner, target: str, field: str) -> None:
+    rule_runner.write_files(
+        {
+            "src/clj/BUILD": target.format(field=field) + "\n",
+            "src/clj/example.clj": "",
+            "src/clj/example_test.clj": "",
+        }
+    )
+
+    with pytest.raises(ExecutionError) as exc_info:
+        rule_runner.get_target(Address("src/clj", target_name="t"))
+
+    field_name = field.partition("=")[0]
+    assert f"Unrecognized field `{field_name}=" in str(exc_info.value)
