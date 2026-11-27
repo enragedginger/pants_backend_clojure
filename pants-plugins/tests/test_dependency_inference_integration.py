@@ -15,7 +15,7 @@ import pytest
 from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as test_goal_rules
-from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
+from pants.core.target_types import FilesGeneratorTarget, FileTarget, ResourcesGeneratorTarget, ResourceTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
 from pants.engine.internals.scheduler import ExecutionError
@@ -90,6 +90,8 @@ def rule_runner() -> RuleRunner:
             JvmArtifactTarget,
             ResourcesGeneratorTarget,
             ResourceTarget,
+            FilesGeneratorTarget,
+            FileTarget,
         ],
     )
     rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -513,14 +515,26 @@ def test_sibling_directory_without_a_resources_target(rule_runner: RuleRunner, r
     assert _infer_sibling_resources(rule_runner, Address("mylib/src", target_name="lib")) == InferredDependencies([])
 
 
-def test_infer_sibling_single_resource_target(rule_runner: RuleRunner) -> None:
-    """A single-file `resource` target named `resources` counts, as a `resources` generator does."""
+@pytest.mark.parametrize(
+    "resources_target",
+    [
+        pytest.param("resource(name='resources', source='config.edn')", id="resource"),
+        pytest.param("files(name='resources', sources=['*.edn'])", id="files"),
+        pytest.param("file(name='resources', source='config.edn')", id="file"),
+    ],
+)
+def test_infer_sibling_resources_of_other_asset_kinds(rule_runner: RuleRunner, resources_target: str) -> None:
+    """Besides a `resources` generator, the target may be a `resource`, `files` or `file` target.
+
+    `files` are not put on the classpath, but the test goal copies them into the sandbox for
+    tests that read them by path, so a `files` target next to `src/` is a dependency too.
+    """
     rule_runner.write_files(
         {
             **_STUB_3RDPARTY,
             "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
             "mylib/src/my/core.clj": "(ns my.core)\n",
-            "mylib/resources/BUILD": "resource(name='resources', source='config.edn')",
+            "mylib/resources/BUILD": resources_target,
             "mylib/resources/config.edn": "{}\n",
         }
     )
@@ -530,10 +544,10 @@ def test_infer_sibling_single_resource_target(rule_runner: RuleRunner) -> None:
     assert inferred == InferredDependencies([Address("mylib/resources", target_name="resources")])
 
 
-def test_sibling_target_named_resources_must_be_a_resources_target(rule_runner: RuleRunner) -> None:
+def test_sibling_target_named_resources_must_hold_resources_or_files(rule_runner: RuleRunner) -> None:
     """A target that is merely named `resources` is not a dependency.
 
-    The rule exists to put resource files on the classpath; it must not tie a Clojure target to
+    The rule exists to bring in resource and data files; it must not tie a Clojure target to
     whatever other kind of target happens to carry that name.
     """
     rule_runner.write_files(

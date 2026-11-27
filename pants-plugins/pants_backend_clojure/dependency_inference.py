@@ -6,7 +6,12 @@ import os
 from dataclasses import dataclass
 
 from pants.build_graph.address import ResolveError
-from pants.core.target_types import ResourcesGeneratingSourcesField, ResourceSourceField
+from pants.core.target_types import (
+    FilesGeneratingSourcesField,
+    FileSourceField,
+    ResourcesGeneratingSourcesField,
+    ResourceSourceField,
+)
 from pants.core.util_rules.source_files import (
     SourceFilesRequest,
     determine_source_files,
@@ -343,6 +348,15 @@ class InferClojureResourceDependencyRequest(InferDependenciesRequest):
     infer_from = ClojureResourceDependencyInferenceFieldSet
 
 
+# The source fields of the target types a sibling `resources` target may be.
+_SIBLING_RESOURCES_FIELDS = (
+    ResourcesGeneratingSourcesField,
+    ResourceSourceField,
+    FilesGeneratingSourcesField,
+    FileSourceField,
+)
+
+
 @rule(desc="Infer dependency on sibling resources for Clojure targets.")
 async def infer_clojure_resource_dependency(
     request: InferClojureResourceDependencyRequest,
@@ -350,9 +364,10 @@ async def infer_clojure_resource_dependency(
     """A Clojure target defined in `src` or `test` depends on the `resources` target next door.
 
     That is, `[<dir>/]src:lib` and `[<dir>/]test:tests` depend on `[<dir>/]resources:resources`,
-    when such a target exists and is a `resources` (or `resource`) target. This mirrors deps.edn's
-    `{:paths ["src" "resources"]}`, at the root of the repo or in each brick of a Polylith-style
-    layout.
+    when such a target exists and holds resources or files (`resources`, `resource`, `files` or
+    `file`). This mirrors deps.edn's `{:paths ["src" "resources"]}`, at the root of the repo or
+    in each brick of a Polylith-style layout. Resources go on the classpath; files do not, but
+    the test goal copies them into the sandbox for tests that read them by path.
     """
     parent_dir, dir_name = os.path.split(request.field_set.address.spec_path)
     if dir_name not in ("src", "test"):
@@ -376,7 +391,7 @@ async def infer_clojure_resource_dependency(
 
     # A target of another kind that merely happens to be named "resources" is not a dependency.
     target = wrapped_target.target
-    if not (target.has_field(ResourcesGeneratingSourcesField) or target.has_field(ResourceSourceField)):
+    if not any(target.has_field(field) for field in _SIBLING_RESOURCES_FIELDS):
         return InferredDependencies([])
     return InferredDependencies([resources_address])
 
