@@ -1,21 +1,28 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
-from pants.core.goals.repl import ReplRequest
+from pants.core.goals.repl import ReplImplementation, ReplRequest
+from pants.core.target_types import GenericTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.jvm.target_types import JvmArtifactTarget
+from pants.engine.target import Target
+from pants.jvm.jdk_rules import JdkRequest
+from pants.jvm.target_types import JvmArtifactTarget, JvmJdkField
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.goals.repl import (
     ClojureNRepl,
     ClojureRebelRepl,
     ClojureRepl,
     _build_nrepl_start_code,
+    _jdk_requests_for,
+    _newest_jdk,
     _prepare_repl_for_workspace,
 )
 from pants_backend_clojure.goals.repl import rules as repl_rules
@@ -922,3 +929,130 @@ def test_repl_rebel_load_resolve_sources(rule_runner: RuleRunner) -> None:
     repl = ClojureRebelRepl(targets=(tgt,))
     # Note: This will fail to fetch Rebel Readline from Maven, but we can skip it
     # since the integration test environment doesn't have network access
+
+
+# -----------------------------------------------------------------------------------------------
+# Which JDK the REPL runs on
+#
+# The JDK comes from the targets the user asked for. With `load_resolve_sources` on (the
+# default) every Clojure target in the resolve is loaded too, and those must not decide it.
+# -----------------------------------------------------------------------------------------------
+
+_ALL_REPLS = [ClojureRepl, ClojureNRepl, ClojureRebelRepl]
+
+# No such JDK exists, so preparing it fails. That makes the JDK a REPL request settles on
+# observable without downloading a second real JDK.
+_NO_SUCH_JDK = "nosuchvendor:99"
+
+
+def _two_project_repl(
+    rule_runner: RuleRunner, *, jdk_of_a: str | None, jdk_of_z: str | None, extra_args: Iterable[str] = ()
+) -> dict[str, Target]:
+    """Write projects `a` and `z` in one resolve, each with an optional `jdk`; return their targets."""
+
+    def project(name: str, jdk: str | None) -> dict[str, str]:
+        jdk_field = f"jdk='{jdk}', " if jdk else ""
+        dependencies = "dependencies=['3rdparty/jvm:org.clojure_clojure']"
+        return {
+            f"{name}/BUILD": f"clojure_source(name='lib', source='{name}.clj', {jdk_field}{dependencies})",
+            f"{name}/{name}.clj": f"(ns {name})\n",
+        }
+
+    write_clojure_project(rule_runner, {**project("a", jdk_of_a), **project("z", jdk_of_z)})
+    rule_runner.set_options(
+        [f"--jvm-resolves={repr(JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default", *extra_args],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    return {name: rule_runner.get_target(Address(name, target_name="lib")) for name in ("a", "z")}
+
+
+def test_repl_jdk_ignores_targets_that_were_not_requested(rule_runner: RuleRunner) -> None:
+    """A target loaded only because it shares the resolve does not choose the JDK.
+
+    `a` sorts before the requested `z` and names a JDK that does not exist. The REPL for `z`
+    must start on `z`'s JDK (the default, as `z` names none), so the request succeeds.
+    """
+    targets = _two_project_repl(rule_runner, jdk_of_a=_NO_SUCH_JDK, jdk_of_z=None)
+
+    request = rule_runner.request(ReplRequest, [ClojureRepl(targets=(targets["z"],))])
+
+    assert "clojure.main" in request.args
+    # `a` really was loaded alongside `z`: its source root is on the classpath.
+    classpath_entries = request.args[request.args.index("-cp") + 1].split(":")
+    assert {"a", "z"} <= set(classpath_entries)
+
+
+@pytest.mark.parametrize("repl_type", _ALL_REPLS)
+def test_repl_jdk_comes_from_the_requested_target(rule_runner: RuleRunner, repl_type: type[ReplImplementation]) -> None:
+    """The requested target's `jdk` is the one prepared, for every shell.
+
+    The requested `z` names a JDK that does not exist, while `a`, which sorts first and is
+    loaded with it, names none. Preparing the REPL must therefore fail on `z`'s JDK. The
+    failure comes before the nREPL or Rebel jars are fetched, so all three shells can be
+    checked here.
+    """
+    targets = _two_project_repl(rule_runner, jdk_of_a=None, jdk_of_z=_NO_SUCH_JDK)
+
+    with pytest.raises(ExecutionError) as exc_info:
+        rule_runner.request(ReplRequest, [repl_type(targets=(targets["z"],))])
+
+    assert _NO_SUCH_JDK in str(exc_info.value)
+
+
+def test_repl_jdk_comes_from_the_requested_target_in_hermetic_mode(rule_runner: RuleRunner) -> None:
+    """The same holds with `load_resolve_sources` off, where only the requested targets are loaded."""
+    targets = _two_project_repl(rule_runner, jdk_of_a=None, jdk_of_z=_NO_SUCH_JDK, extra_args=["--no-clojure-repl-load-resolve-sources"])
+
+    with pytest.raises(ExecutionError) as exc_info:
+        rule_runner.request(ReplRequest, [ClojureRepl(targets=(targets["z"],))])
+
+    assert _NO_SUCH_JDK in str(exc_info.value)
+
+
+def _jvm_target(name: str, jdk: str | None) -> Target:
+    return ClojureSourceTarget({"source": f"{name}.clj", **({"jdk": jdk} if jdk else {})}, Address(name, target_name="lib"))
+
+
+def test_jdk_requests_for_targets_are_distinct_and_in_order() -> None:
+    targets = [
+        _jvm_target("a", None),
+        _jvm_target("b", "temurin:21"),
+        _jvm_target("c", None),
+        _jvm_target("d", "temurin:21"),
+        _jvm_target("e", "system"),
+    ]
+
+    assert _jdk_requests_for(targets) == (JdkRequest.SOURCE_DEFAULT, JdkRequest("temurin:21"), JdkRequest.SYSTEM)
+
+
+def test_jdk_requests_for_no_jvm_targets_is_the_default() -> None:
+    not_a_jvm_target = GenericTarget({}, Address("misc", target_name="group"))
+    assert not not_a_jvm_target.has_field(JvmJdkField)
+
+    assert _jdk_requests_for([]) == (JdkRequest.SOURCE_DEFAULT,)
+    assert _jdk_requests_for([not_a_jvm_target]) == (JdkRequest.SOURCE_DEFAULT,)
+
+
+def test_jdk_request_for_a_jvm_target_without_a_jdk_is_the_default() -> None:
+    """Any target with a `jdk` field counts, a `jvm_artifact` included; leaving it unset means the default."""
+    artifact = JvmArtifactTarget({"group": "g", "artifact": "a", "version": "1"}, Address("3rdparty", target_name="a"))
+    assert artifact.has_field(JvmJdkField)
+
+    assert _jdk_requests_for([artifact, _jvm_target("b", "temurin:21")]) == (JdkRequest.SOURCE_DEFAULT, JdkRequest("temurin:21"))
+
+
+def test_newest_jdk_wins_when_requested_targets_disagree() -> None:
+    """Requested targets that name different JDKs get the one with the highest major version.
+
+    That is what Pants' Scala REPL does. A target that names no JDK counts as the default JDK,
+    whatever version that turns out to be.
+    """
+    jdk_11, jdk_21, jdk_17 = (SimpleNamespace(jre_major_version=version) for version in (11, 21, 17))
+
+    assert _newest_jdk([jdk_11, jdk_21, jdk_17]) is jdk_21  # type: ignore[list-item]
+    assert _newest_jdk([jdk_17]) is jdk_17  # type: ignore[list-item]
+
+    # Two vendors' builds of one version: the first requested wins.
+    other_17 = SimpleNamespace(jre_major_version=17)
+    assert _newest_jdk([jdk_11, jdk_17, other_17]) is jdk_17  # type: ignore[list-item]
+    assert _newest_jdk([other_17, jdk_17]) is other_17  # type: ignore[list-item]

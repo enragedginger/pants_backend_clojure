@@ -11,7 +11,7 @@ from pants.engine.fs import MergeDigests
 from pants.engine.internals.graph import find_all_targets, transitive_targets
 from pants.engine.intrinsics import merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import AllTargets, TransitiveTargets, TransitiveTargetsRequest
+from pants.engine.target import AllTargets, Target, TransitiveTargets, TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
 from pants.jvm.classpath import Classpath
 from pants.jvm.classpath import classpath as classpath_get
@@ -239,6 +239,21 @@ async def _gather_source_roots(addresses: Addresses) -> set[str]:
     return source_roots
 
 
+def _jdk_requests_for(targets: Iterable[Target]) -> tuple[JdkRequest, ...]:
+    """The distinct JDKs the given targets name, in order of first appearance.
+
+    A target that sets no `jdk` names the default JDK. With no JVM target at all, the answer is
+    the default JDK as well.
+    """
+    requests = dict.fromkeys(JdkRequest.from_field(tgt[JvmJdkField]) for tgt in targets if tgt.has_field(JvmJdkField))
+    return tuple(requests) or (JdkRequest.SOURCE_DEFAULT,)
+
+
+def _newest_jdk(jdks: Iterable[JdkEnvironment]) -> JdkEnvironment:
+    """The JDK with the highest major version; the first of them if several share it."""
+    return max(jdks, key=lambda jdk: jdk.jre_major_version)
+
+
 @dataclass(frozen=True)
 class _ReplSetup:
     """Common setup data for all REPL types.
@@ -264,7 +279,7 @@ async def _prepare_repl_setup(
     This function handles:
     1. Address resolution (with load_resolve_sources logic)
     2. Gathering classpath, transitive targets, and source roots
-    3. Extracting JDK version and environment
+    3. Choosing the JDK, from the requested targets
 
     Args:
         addresses: Initial addresses to create REPL for
@@ -276,13 +291,18 @@ async def _prepare_repl_setup(
     """
     # Determine addresses to load
     addresses_to_load = addresses
+    # The targets the user asked for, as opposed to everything that is loaded along with them.
+    requested_targets: tuple[Target, ...] | None = None
 
     # If load_resolve_sources is enabled, expand to all targets in the resolve
     if load_resolve_sources and addresses:
         # Get transitive targets to determine the resolve
         initial_transitive = await transitive_targets(TransitiveTargetsRequest(addresses), **implicitly())
+        requested_targets = initial_transitive.roots
 
-        # Find the resolve from the first root target
+        # Find the resolve from the first root target. Requested targets from two resolves do
+        # not get this far in one piece: building their classpath below fails, with a Pants
+        # error that names both resolves.
         resolve_name = None
         for tgt in initial_transitive.roots:
             if tgt.has_field(JvmResolveField):
@@ -303,15 +323,17 @@ async def _prepare_repl_setup(
         _gather_source_roots(addresses_to_load),
     )
 
-    # Extract JDK version from first target that has it, or use default
-    jdk_request = JdkRequest.SOURCE_DEFAULT
-    for tgt in trans_targets.roots:
-        if tgt.has_field(JvmJdkField):
-            jdk_request = JdkRequest.from_field(tgt[JvmJdkField])
-            break
-
-    # Get JDK environment
-    jdk = await prepare_jdk_environment(**implicitly({jdk_request: JdkRequest}))
+    # The JDK comes from the requested targets only. With load_resolve_sources, the roots of
+    # `trans_targets` are the requested targets plus every Clojure target in the resolve, in
+    # address order, and the alphabetically first of those has no say in which JDK the user
+    # wants.
+    if requested_targets is None:
+        requested_targets = trans_targets.roots
+    # If the requested targets name different JDKs, use the newest, as Pants' Scala REPL does.
+    jdks = await concurrently(
+        prepare_jdk_environment(**implicitly({jdk_request: JdkRequest})) for jdk_request in _jdk_requests_for(requested_targets)
+    )
+    jdk = _newest_jdk(jdks)
 
     return _ReplSetup(
         addresses_to_load=addresses_to_load,
