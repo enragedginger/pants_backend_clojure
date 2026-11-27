@@ -4,6 +4,3 @@ target-version = "py314"
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]
-
-[tool.ruff.lint.per-file-ignores]
-"pants-plugins/tests/**" = ["F841"]

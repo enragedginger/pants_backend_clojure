@@ -5,7 +5,6 @@ from textwrap import dedent
 import pytest
 from pants.core.goals.lint import LintResult
 from pants.core.util_rules import config_files, external_tool, source_files
-from pants.core.util_rules.source_files import SourceFiles, SourceFilesRequest
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
 from pants.jvm import classpath, jvm_common, non_jvm_dependencies
@@ -40,7 +39,6 @@ def rule_runner() -> RuleRunner:
             *source_files.rules(),
             *target_types_rules(),
             QueryRule(LintResult, [CljKondoRequest.Batch]),
-            QueryRule(SourceFiles, [SourceFilesRequest]),
         ],
         target_types=[
             ClojureSourceTarget,
@@ -68,10 +66,6 @@ def run_clj_kondo(
         env_inherit={"PATH", "PYENV_ROOT", "HOME"},
     )
     field_sets = [CljKondoRequest.field_set_type.create(rule_runner.get_target(address)) for address in targets]
-    input_sources = rule_runner.request(
-        SourceFiles,
-        [SourceFilesRequest(field_set.sources for field_set in field_sets)],
-    )
     lint_result = rule_runner.request(
         LintResult,
         [

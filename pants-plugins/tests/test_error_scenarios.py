@@ -186,7 +186,7 @@ def test_check_with_circular_namespace_reference(rule_runner: RuleRunner) -> Non
 
     # Pants detects the cycle when building the dependency graph
     with pytest.raises(Exception) as exc_info:
-        results = rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])
+        rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])
 
     # Should raise a CycleException or ExecutionError wrapping it
     assert "cycle" in str(exc_info.value).lower()

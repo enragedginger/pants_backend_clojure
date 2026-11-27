@@ -853,82 +853,41 @@ def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunne
 
 def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
     """Test that nREPL also respects --clojure-repl-load-resolve-sources flag."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "project_a/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_a/a.clj": dedent(
-                """\
-                (ns project-a)
 
-                (defn a-fn [] "a")
-                """
-            ),
-        },
-    )
+    def project(name: str) -> dict[str, str]:
+        return {
+            f"{name}/BUILD": "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])",
+            f"{name}/{name}.clj": f"(ns {name})\n",
+        }
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
+    write_clojure_project(rule_runner, {**project("project_a"), **project("project_b")})
+    # nREPL is published on Clojars, which is not among Pants' default Coursier repositories, so
+    # the test has to name it (as a repo using the plugin does in pants.toml).
+    coursier_repos = [
+        "https://repo.clojars.org/",
+        "https://maven-central.storage-download.googleapis.com/maven2",
+        "https://repo1.maven.org/maven2",
     ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
-
-    # This test verifies the rule executes without errors
-    # Actual nREPL functionality would require Maven artifacts
-    repl = ClojureNRepl(targets=(tgt,))
-    # Note: This will fail to fetch nREPL from Maven, but we can skip it
-    # since the integration test environment doesn't have network access
-
-
-def test_repl_rebel_load_resolve_sources(rule_runner: RuleRunner) -> None:
-    """Test that Rebel REPL also respects --clojure-repl-load-resolve-sources flag."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "project_a/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_a/a.clj": dedent(
-                """\
-                (ns project-a)
-
-                (defn a-fn [] "a")
-                """
-            ),
-        },
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+            f"--coursier-repos={repr(coursier_repos)}",
+        ],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
+    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="project_a.clj"))
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
 
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
-
-    # This test verifies the rule executes without errors
-    # Actual Rebel functionality would require Maven artifacts
-    repl = ClojureRebelRepl(targets=(tgt,))
-    # Note: This will fail to fetch Rebel Readline from Maven, but we can skip it
-    # since the integration test environment doesn't have network access
+    # Starts an nREPL server through clojure.main, with the nREPL jar on the classpath.
+    assert request.args[-3:-1] == ("clojure.main", "-e")
+    assert "nrepl.server/start-server" in request.args[-1]
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    assert any("nrepl" in entry and entry.endswith(".jar") for entry in classpath)
+    assert request.run_in_workspace is True
+    # load_resolve_sources is on by default: project_b comes along with the requested project_a.
+    assert {"project_a", "project_b"} <= set(classpath)
 
 
 # -----------------------------------------------------------------------------------------------
