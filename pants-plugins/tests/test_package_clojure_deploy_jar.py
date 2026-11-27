@@ -7,18 +7,12 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
-from pants.engine.fs import DigestContents
+from pants.core.util_rules import external_tool
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve import coursier_fetch, jvm_tool
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
+from pants.jvm.resolve import jvm_tool
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.goals.package import (
     ClojureDeployJarFieldSet,
 )
@@ -32,9 +26,15 @@ from pants_backend_clojure.target_types import (
     ClojureProvidedDependenciesField,
     ClojureSourceTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
 from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, CLOJURE_VERSION, LOCKFILE_WITH_JSR305
+from tests.clojure_test_fixtures import (
+    CLOJURE_3RDPARTY_BUILD,
+    CLOJURE_LOCKFILE,
+    CLOJURE_VERSION,
+    JVM_BASE_RULES,
+    LOCKFILE_WITH_JSR305,
+    open_built_jar,
+)
 
 _JVM_RESOLVES = {
     "java17": "locks/jvm/java17.lock.jsonc",
@@ -47,26 +47,14 @@ def rule_runner() -> RuleRunner:
         preserve_tmpdirs=True,
         target_types=[ClojureSourceTarget, ClojureDeployJarTarget, JvmArtifactTarget],
         rules=[
+            *JVM_BASE_RULES,
             *package_rules(),
             *tools_build_rules(),
             *tools_build_uberjar_rules(),
             *namespace_analysis_rules(),
             *provided_dependencies_rules(),
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch.rules(),
-            *coursier_setup_rules(),
             *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
             *jvm_tool.rules(),
-            *lockfile.rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
         ],
     )
@@ -135,9 +123,6 @@ def test_package_deploy_jar_includes_source_files(rule_runner: RuleRunner) -> No
     Source files should be included in the uberjar so they're available at runtime
     for debugging, stack traces with source info, and dynamic code loading.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -178,11 +163,7 @@ def test_package_deploy_jar_includes_source_files(rule_runner: RuleRunner) -> No
     assert len(result.artifacts) == 1
 
     # Read the JAR contents
-    jar_digest = result.digest
-    digest_contents = rule_runner.request(DigestContents, [jar_digest])
-    jar_content = next(fc for fc in digest_contents if fc.path.endswith(".jar"))
-
-    with zipfile.ZipFile(io.BytesIO(jar_content.content), "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = jar.namelist()
 
         # Should have BOTH compiled classes AND source files
@@ -262,9 +243,6 @@ def test_clojure_deploy_jar_target_has_required_fields() -> None:
 
 def test_package_deploy_jar_with_custom_gen_class_name(rule_runner: RuleRunner) -> None:
     """Test that (:gen-class :name X) generates X.class in JAR."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -306,18 +284,7 @@ def test_package_deploy_jar_with_custom_gen_class_name(rule_runner: RuleRunner) 
     assert len(result.artifacts) == 1
 
     # Extract and verify JAR contents
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_path = result.artifacts[0].relpath
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = set(jar.namelist())
 
         # Verify namespace init class is present
@@ -333,9 +300,6 @@ def test_package_deploy_jar_with_custom_gen_class_name(rule_runner: RuleRunner) 
 
 def test_package_deploy_jar_multiple_gen_class_names(rule_runner: RuleRunner) -> None:
     """Test that multiple (:gen-class :name) declarations all get included."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -389,18 +353,7 @@ def test_package_deploy_jar_multiple_gen_class_names(rule_runner: RuleRunner) ->
     # Build and verify both custom classes are present
     result = rule_runner.request(BuiltPackage, [field_set])
 
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_path = result.artifacts[0].relpath
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = set(jar.namelist())
         assert "com/example/Main.class" in entries, f"Main gen-class not found. Entries: {sorted(entries)}"
         assert "com/example/Helper.class" in entries, f"Helper gen-class not found. Entries: {sorted(entries)}"
@@ -408,9 +361,6 @@ def test_package_deploy_jar_multiple_gen_class_names(rule_runner: RuleRunner) ->
 
 def test_package_deploy_jar_gen_class_without_name(rule_runner: RuleRunner) -> None:
     """Test that standard (:gen-class) without :name works correctly."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -447,18 +397,7 @@ def test_package_deploy_jar_gen_class_without_name(rule_runner: RuleRunner) -> N
     field_set = ClojureDeployJarFieldSet.create(target)
     result = rule_runner.request(BuiltPackage, [field_set])
 
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_path = result.artifacts[0].relpath
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = set(jar.namelist())
 
         # Standard gen-class generates namespace-named class
@@ -471,9 +410,6 @@ def test_package_deploy_jar_gen_class_without_name(rule_runner: RuleRunner) -> N
 
 def test_package_deploy_jar_gen_class_name_after_other_options(rule_runner: RuleRunner) -> None:
     """Test that :name is detected even when it appears after other gen-class options."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -520,18 +456,7 @@ def test_package_deploy_jar_gen_class_name_after_other_options(rule_runner: Rule
     field_set = ClojureDeployJarFieldSet.create(target)
     result = rule_runner.request(BuiltPackage, [field_set])
 
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_path = result.artifacts[0].relpath
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = set(jar.namelist())
 
         # Custom gen-class with :name after other options should be detected
@@ -547,9 +472,6 @@ def test_package_deploy_jar_with_defrecord_deftype(rule_runner: RuleRunner) -> N
     These generate classes in subdirectories (e.g., my/app/core/MyRecord.class)
     rather than using the $ convention for inner classes.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -593,18 +515,7 @@ def test_package_deploy_jar_with_defrecord_deftype(rule_runner: RuleRunner) -> N
     field_set = ClojureDeployJarFieldSet.create(target)
     result = rule_runner.request(BuiltPackage, [field_set])
 
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_path = result.artifacts[0].relpath
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = set(jar.namelist())
 
         # Namespace init class
@@ -792,8 +703,6 @@ def test_provided_field_can_be_parsed(rule_runner: RuleRunner) -> None:
 
 def test_provided_dependencies_excluded_from_jar(rule_runner: RuleRunner) -> None:
     """Test that provided dependencies are excluded from the final JAR."""
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -872,21 +781,7 @@ def test_provided_dependencies_excluded_from_jar(rule_runner: RuleRunner) -> Non
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
-
-    # Parse the JAR and check what classes are included
-    import io
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # The main app classes should be present
@@ -906,9 +801,6 @@ def test_provided_jvm_artifact_excluded_from_jar(rule_runner: RuleRunner) -> Non
     This test specifically verifies that the JAR filename matching logic correctly
     handles Pants/Coursier's naming convention: {group}_{artifact}_{version}.jar
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -963,19 +855,7 @@ def test_provided_jvm_artifact_excluded_from_jar(rule_runner: RuleRunner) -> Non
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
-
-    # Parse the JAR and check what classes are included
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # The main app classes should be present
@@ -996,9 +876,6 @@ def test_transitive_maven_deps_included_in_jar(rule_runner: RuleRunner) -> None:
 
     This test is the positive counterpart to test_provided_maven_transitives_excluded_from_jar.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1040,19 +917,7 @@ def test_transitive_maven_deps_included_in_jar(rule_runner: RuleRunner) -> None:
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
-
-    # Parse the JAR and check what classes are included
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # The main app classes should be present
@@ -1084,9 +949,6 @@ def test_provided_maven_transitives_excluded_from_jar(rule_runner: RuleRunner) -
     caused a deadlock because both the tool classpath and user classpath tried to
     resolve org.clojure:clojure. Now we rely solely on the user's classpath.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     # Test Maven transitive exclusion by having clojure_source depend on clojure directly
     # This used to cause a Pants scheduler hang, but should now work correctly
@@ -1136,19 +998,7 @@ def test_provided_maven_transitives_excluded_from_jar(rule_runner: RuleRunner) -
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
-
-    # Parse the JAR and check what classes are included
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # The main app classes should be present
@@ -1178,9 +1028,6 @@ def test_provided_deps_available_for_compilation_excluded_from_jar(rule_runner: 
     1. AOT compilation succeeds (can resolve the annotation class)
     2. The JAR does not contain the annotation classes
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1240,19 +1087,7 @@ def test_provided_deps_available_for_compilation_excluded_from_jar(rule_runner: 
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
-
-    # Parse the JAR and check what classes are included
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # The main app classes should be present
@@ -1265,9 +1100,6 @@ def test_provided_deps_available_for_compilation_excluded_from_jar(rule_runner: 
 
 def test_aot_classes_included_then_jar_overrides(rule_runner: RuleRunner) -> None:
     """Verify that both project classes and dependency classes are in the final JAR."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1309,18 +1141,7 @@ def test_aot_classes_included_then_jar_overrides(rule_runner: RuleRunner) -> Non
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # Project classes should be present (from AOT, first pass)
@@ -1339,9 +1160,6 @@ def test_transitive_first_party_classes_included(rule_runner: RuleRunner) -> Non
 
     When app depends on lib, the compiled classes from lib must be included.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1402,18 +1220,7 @@ def test_transitive_first_party_classes_included(rule_runner: RuleRunner) -> Non
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # Main app classes should be present
@@ -1439,9 +1246,6 @@ def test_deeply_nested_transitive_deps_included(rule_runner: RuleRunner) -> None
     Tests a chain: app -> lib-a -> lib-b -> lib-c
     All intermediate library classes must be in the final JAR.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1534,18 +1338,7 @@ def test_deeply_nested_transitive_deps_included(rule_runner: RuleRunner) -> None
     assert len(result.artifacts) == 1
 
     # Read the JAR and check its contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # All namespaces in the chain must have their classes present
@@ -1573,9 +1366,6 @@ def test_no_duplicate_entries_in_jar(rule_runner: RuleRunner) -> None:
     The pre-scan approach identifies classes in dependency JARs before writing
     any AOT classes, allowing us to skip AOT classes that would be overwritten.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1617,19 +1407,7 @@ def test_no_duplicate_entries_in_jar(rule_runner: RuleRunner) -> None:
     assert len(result.artifacts) == 1
 
     # Read the JAR
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    # Parse the JAR and check for duplicate entries
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = jar.namelist()
         unique_entries = set(entries)
 
@@ -1656,9 +1434,6 @@ def test_no_duplicate_entries_in_jar(rule_runner: RuleRunner) -> None:
 
 def test_third_party_classes_not_from_aot(rule_runner: RuleRunner) -> None:
     """Verify that third-party dependency classes are included in the JAR."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1698,18 +1473,7 @@ def test_third_party_classes_not_from_aot(rule_runner: RuleRunner) -> None:
     result = rule_runner.request(BuiltPackage, [field_set])
     assert len(result.artifacts) == 1
 
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # Third-party Clojure classes should be present (from JAR, not AOT)
@@ -1728,9 +1492,6 @@ def test_hyphenated_namespace_classes_included(rule_runner: RuleRunner) -> None:
     - Namespace: my-lib.core
     - Class file: my_lib/core.class
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1787,18 +1548,7 @@ def test_hyphenated_namespace_classes_included(rule_runner: RuleRunner) -> None:
     result = rule_runner.request(BuiltPackage, [field_set])
     assert len(result.artifacts) == 1
 
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # my-lib.core should produce my_lib/core*.class files
@@ -1816,9 +1566,6 @@ def test_hyphenated_main_namespace(rule_runner: RuleRunner) -> None:
     class name should use underscores (my_app.core). This test ensures the
     main class name is correctly munged.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1857,18 +1604,7 @@ def test_hyphenated_main_namespace(rule_runner: RuleRunner) -> None:
     result = rule_runner.request(BuiltPackage, [field_set])
     assert len(result.artifacts) == 1
 
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
         manifest = jar.read("META-INF/MANIFEST.MF").decode("utf-8")
 
@@ -1887,9 +1623,6 @@ def test_hyphenated_main_namespace(rule_runner: RuleRunner) -> None:
 
 def test_package_deploy_jar_clojure_main_source_only(rule_runner: RuleRunner) -> None:
     """Test that main='clojure.main' creates a source-only JAR."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1931,18 +1664,7 @@ def test_package_deploy_jar_clojure_main_source_only(rule_runner: RuleRunner) ->
     assert len(result.artifacts) == 1
 
     # Extract and examine JAR contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = jar.namelist()
 
         # Should have first-party source files
@@ -2007,9 +1729,6 @@ def test_package_deploy_jar_clojure_main_no_gen_class_required(rule_runner: Rule
 
 def test_package_deploy_jar_clojure_main_includes_cljc(rule_runner: RuleRunner) -> None:
     """Test that clojure.main mode includes .cljc files."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -2063,18 +1782,7 @@ def test_package_deploy_jar_clojure_main_includes_cljc(rule_runner: RuleRunner) 
     assert len(result.artifacts) == 1
 
     # Extract and examine JAR contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = jar.namelist()
 
         # Should have both .clj and .cljc files
@@ -2084,9 +1792,6 @@ def test_package_deploy_jar_clojure_main_includes_cljc(rule_runner: RuleRunner) 
 
 def test_package_deploy_jar_clojure_main_with_transitive_deps(rule_runner: RuleRunner) -> None:
     """Test that clojure.main mode includes transitive first-party dependencies as source."""
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -2145,18 +1850,7 @@ def test_package_deploy_jar_clojure_main_with_transitive_deps(rule_runner: RuleR
     assert len(result.artifacts) == 1
 
     # Extract and examine JAR contents
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = jar.namelist()
 
         # Should have main app source
@@ -2178,9 +1872,6 @@ def test_transitive_macro_generated_classes_included(rule_runner: RuleRunner) ->
     Scenario: app -> mid-lib -> deep-lib (with defrecord/defprotocol)
     All generated classes must be in the final JAR.
     """
-    import io
-    import zipfile
-
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -2263,18 +1954,7 @@ def test_transitive_macro_generated_classes_included(rule_runner: RuleRunner) ->
     result = rule_runner.request(BuiltPackage, [field_set])
     assert len(result.artifacts) == 1
 
-    jar_path = result.artifacts[0].relpath
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None
-
-    jar_buffer = io.BytesIO(jar_content)
-    with zipfile.ZipFile(jar_buffer, "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
     # Verify the defrecord from deep library is included

@@ -5,12 +5,51 @@ This module provides common lockfiles, constants and helpers used across tests.
 
 from __future__ import annotations
 
+import io
+import zipfile
 from collections.abc import Mapping
 
+from pants.core.goals.package import BuiltPackage
+from pants.core.util_rules import config_files, source_files, stripped_source_files, system_binaries
+from pants.engine.fs import DigestContents
+from pants.engine.rules import Rule
+from pants.engine.unions import UnionRule
+from pants.jvm import classpath, jvm_common, non_jvm_dependencies
+from pants.jvm.goals import lockfile
+from pants.jvm.resolve import coursier_fetch, coursier_setup
+from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure import compile_clj
+from pants_backend_clojure.target_types import rules as target_types_rules
 
 # Clojure version used for tests
 CLOJURE_VERSION = "1.12.3"
+
+# The `[jvm].resolves` value most tests use: one resolve, whose lockfile is at the path
+# `write_clojure_project` writes CLOJURE_LOCKFILE to.
+JVM_RESOLVES = {
+    "jvm-default": "3rdparty/jvm/default.lock",
+}
+
+# Rules a RuleRunner needs in order to resolve and build a classpath for Clojure targets. A test
+# file that needs all of them starts its rule list from these and adds the rules of the goal
+# under test and its own QueryRules; anything not listed here is deliberately left to the test
+# file. A test file that needs only some of them lists its own rules instead.
+JVM_BASE_RULES: tuple[Rule | UnionRule, ...] = (
+    *classpath.rules(),
+    *compile_clj.rules(),
+    *config_files.rules(),
+    *coursier_fetch.rules(),
+    *coursier_setup.rules(),
+    *jdk_util_rules(),
+    *jvm_common.rules(),
+    *lockfile.rules(),
+    *non_jvm_dependencies.rules(),
+    *source_files.rules(),
+    *stripped_source_files.rules(),
+    *system_binaries.rules(),
+    *target_types_rules(),
+)
 
 # Lockfile with Clojure 1.12.3 and correct fingerprints
 CLOJURE_LOCKFILE = """\
@@ -247,3 +286,19 @@ def write_clojure_project(rule_runner: RuleRunner, files: Mapping[str, str]) -> 
             **files,
         }
     )
+
+
+def open_built_jar(rule_runner: RuleRunner, built_package: BuiltPackage) -> zipfile.ZipFile:
+    """Open the jar a package rule built, for reading its entries.
+
+    The jar is the package's first artifact. Use as a context manager:
+
+        with open_built_jar(rule_runner, result) as jar:
+            entries = jar.namelist()
+            manifest = jar.read("META-INF/MANIFEST.MF").decode()
+    """
+    jar_path = built_package.artifacts[0].relpath
+    digest_contents = rule_runner.request(DigestContents, [built_package.digest])
+    jar_content = next((fc.content for fc in digest_contents if fc.path == jar_path), None)
+    assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
+    return zipfile.ZipFile(io.BytesIO(jar_content), "r")

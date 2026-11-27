@@ -8,26 +8,20 @@ from textwrap import dedent
 
 import pytest
 from pants.build_graph.address import Address
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.core.util_rules import external_tool, source_files
 from pants.core.util_rules.stripped_source_files import StrippedSourceFiles
 from pants.engine.addresses import Addresses
 from pants.engine.fs import EMPTY_DIGEST, DigestContents
 from pants.engine.rules import QueryRule
 from pants.engine.target import Targets
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
 from pants.jvm.classpath import Classpath
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve import coursier_fetch, jvm_tool
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
+from pants.jvm.resolve import jvm_tool
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
 from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
 from pants_backend_clojure.target_types import ClojureSourceField, ClojureSourceTarget
-from pants_backend_clojure.target_types import rules as target_types_rules
 from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarRequest,
     ToolsBuildUberjarResult,
@@ -36,7 +30,7 @@ from pants_backend_clojure.tools_build_uberjar import (
 from pants_backend_clojure.tools_build_uberjar import (
     rules as tools_build_uberjar_rules,
 )
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES
 
 _JVM_RESOLVES = {
     "java17": "locks/jvm/java17.lock.jsonc",
@@ -49,25 +43,13 @@ def rule_runner() -> RuleRunner:
         preserve_tmpdirs=True,
         target_types=[ClojureSourceTarget, JvmArtifactTarget],
         rules=[
+            *JVM_BASE_RULES,
             *tools_build_uberjar_rules(),
             *tools_build_rules(),
             *namespace_analysis_rules(),
             *provided_dependencies_rules(),
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch.rules(),
-            *coursier_setup_rules(),
             *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
             *jvm_tool.rules(),
-            *lockfile.rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             QueryRule(ToolsBuildUberjarResult, [ToolsBuildUberjarRequest]),
             QueryRule(Classpath, [Addresses]),
             QueryRule(Targets, [Addresses]),

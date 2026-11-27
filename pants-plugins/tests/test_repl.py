@@ -6,17 +6,11 @@ from types import SimpleNamespace
 import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
 from pants.core.goals.repl import ReplRequest
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.goals.repl import (
     ClojureNRepl,
     ClojureRebelRepl,
@@ -32,8 +26,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, write_clojure_project
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
 
 
 @pytest.fixture
@@ -41,22 +34,10 @@ def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
         preserve_tmpdirs=True,
         rules=[
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
+            *JVM_BASE_RULES,
             *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
             *namespace_analysis_rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             *repl_rules(),
-            *lockfile.rules(),
             QueryRule(ReplRequest, [ClojureRepl]),
             QueryRule(ReplRequest, [ClojureNRepl]),
             QueryRule(ReplRequest, [ClojureRebelRepl]),
@@ -71,11 +52,6 @@ def rule_runner() -> RuleRunner:
         ],
     )
     return rule_runner
-
-
-_JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-}
 
 
 def test_repl_request_includes_clojure_main(rule_runner: RuleRunner) -> None:
@@ -105,7 +81,7 @@ def test_repl_request_includes_clojure_main(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -150,7 +126,7 @@ def test_repl_request_includes_source_files(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -195,7 +171,7 @@ def test_repl_request_includes_dependencies(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -262,7 +238,7 @@ def test_repl_request_with_test_sources(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -322,7 +298,7 @@ def test_repl_request_with_multiple_targets(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -372,7 +348,7 @@ def test_repl_uses_workspace_for_live_reloading(rule_runner: RuleRunner) -> None
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -415,7 +391,7 @@ def test_repl_argv_includes_jdk_paths(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -459,7 +435,7 @@ def test_repl_environment_includes_chroot_prefix(rule_runner: RuleRunner) -> Non
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -503,7 +479,7 @@ def test_repl_classpath_includes_source_roots(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -660,7 +636,7 @@ def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
         # Note: NOT setting --no-clojure-repl-load-resolve-sources
         # Default should be True
@@ -745,7 +721,7 @@ def test_repl_load_resolve_sources_disabled_hermetic_mode(rule_runner: RuleRunne
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
         "--no-clojure-repl-load-resolve-sources",  # Disable resolve-wide loading
     ]
@@ -894,7 +870,7 @@ def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -934,7 +910,7 @@ def test_repl_rebel_load_resolve_sources(rule_runner: RuleRunner) -> None:
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)

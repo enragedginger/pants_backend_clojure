@@ -10,25 +10,18 @@ from textwrap import dedent
 
 import pytest
 from pants.core.goals.check import CheckResults
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
 from pants.jvm.classpath import Classpath
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.goals import check as check_goal
 from pants_backend_clojure.goals.check import ClojureCheckFieldSet, ClojureCheckRequest
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import (
     ClojureSourceTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
-from tests.clojure_test_fixtures import write_clojure_project
+from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
 
 
 @pytest.fixture
@@ -37,22 +30,10 @@ def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
         preserve_tmpdirs=True,
         rules=[
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
+            *JVM_BASE_RULES,
             *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
             *namespace_analysis_rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             *check_goal.rules(),
-            *lockfile.rules(),
             QueryRule(CheckResults, [ClojureCheckRequest]),
             QueryRule(Classpath, [Addresses]),
         ],
@@ -62,11 +43,6 @@ def rule_runner() -> RuleRunner:
         ],
     )
     return rule_runner
-
-
-_JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-}
 
 
 def test_check_does_not_hang_with_clojure_dependency(rule_runner: RuleRunner) -> None:
@@ -86,7 +62,7 @@ def test_check_does_not_hang_with_clojure_dependency(rule_runner: RuleRunner) ->
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -120,7 +96,7 @@ def test_check_does_not_hang_with_target_creation_only(rule_runner: RuleRunner) 
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -146,7 +122,7 @@ def test_check_does_not_hang_with_classpath_resolution(rule_runner: RuleRunner) 
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -173,7 +149,7 @@ def test_check_does_not_hang_without_artifact_dependency(rule_runner: RuleRunner
     )
 
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)

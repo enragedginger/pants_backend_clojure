@@ -8,18 +8,11 @@ from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as test_goal_rules
 from pants.core.target_types import FilesGeneratorTarget, FileTarget
-from pants.core.util_rules import config_files, source_files, stripped_source_files, system_binaries
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
 from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as test_runner_rules
 from pants_backend_clojure.target_types import (
@@ -28,8 +21,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
-from tests.clojure_test_fixtures import write_clojure_project
+from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
 
 
 @pytest.fixture
@@ -37,23 +29,11 @@ def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
         preserve_tmpdirs=True,
         rules=[
+            *JVM_BASE_RULES,
             *artifact_mapper.rules(),
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             *test_runner_rules(),
             *test_goal_rules(),
             *package_rules(),
-            *lockfile.rules(),
             QueryRule(TestResult, [ClojureTestRequest.Batch]),
         ],
         target_types=[
@@ -70,11 +50,6 @@ def rule_runner() -> RuleRunner:
     return rule_runner
 
 
-_JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-}
-
-
 def run_clojure_test(
     rule_runner: RuleRunner,
     target_name: str,
@@ -84,7 +59,7 @@ def run_clojure_test(
     extra_args: list[str] | None = None,
 ) -> TestResult:
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
         *(extra_args or []),
     ]

@@ -4,17 +4,11 @@ from textwrap import dedent
 
 import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.core.util_rules import external_tool
 from pants.engine.rules import QueryRule
 from pants.engine.target import AllTargets
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.goals.generate_deps import (
     GenerateDepsEdn,
     LockFileEntry,
@@ -32,8 +26,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, write_clojure_project
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, write_clojure_project
 
 
 @pytest.fixture
@@ -41,22 +34,10 @@ def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
         preserve_tmpdirs=True,
         rules=[
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
+            *JVM_BASE_RULES,
             *external_tool.rules(),
             *generate_deps_edn_rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
-            *lockfile.rules(),
             *namespace_analysis_rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             # Additional rule imports needed for integration tests
             QueryRule(AllTargets, []),
         ],
