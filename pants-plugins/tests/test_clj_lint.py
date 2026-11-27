@@ -529,3 +529,37 @@ def test_lint_invalid_arity(rule_runner: RuleRunner) -> None:
     output = lint_result.stdout + lint_result.stderr
     # clj-kondo reports: "called with X args but expects Y"
     assert ("args" in output.lower() and "expects" in output.lower()) or "arity" in output.lower()
+
+
+def test_clj_kondo_args_are_passed_as_options(rule_runner: RuleRunner) -> None:
+    """`[clj-kondo].args` must reach clj-kondo as options, and the files must still be linted.
+
+    Regression test. The args used to be placed between `--lint` and the file paths, which left
+    `--lint` with no paths: clj-kondo then printed its usage text and exited 0, so `pants lint`
+    passed without linting anything.
+    """
+    rule_runner.write_files(
+        {
+            "BUILD": "clojure_source(name='example', source='example.clj')",
+            "example.clj": dedent(
+                """\
+                (ns example)
+
+                (defn foo [x]
+                  (let [y 10]
+                    x))
+                """
+            ),
+        }
+    )
+    tgt = Address("", target_name="example")
+
+    # Without args, the unused binding (a warning, and the file's only finding) fails the lint.
+    assert run_clj_kondo(rule_runner, [tgt]).exit_code != 0
+
+    lint_result = run_clj_kondo(rule_runner, [tgt], extra_args=["--clj-kondo-args=--fail-level error"])
+
+    # The file was linted: the warning is reported.
+    assert "unused binding y" in lint_result.stdout
+    # The option took effect: a warning no longer fails the lint.
+    assert lint_result.exit_code == 0
