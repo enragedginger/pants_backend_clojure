@@ -269,7 +269,7 @@ class ClojureTestSubsystem(Subsystem):
         help=softwrap(
             """
             List of JVM options to pass to the JVM that runs the tests of a file, such as
-            `-Djdk.attach.allowAttachSelf` or `-Xmx2g`.
+            `-Djdk.attach.allowAttachSelf` or `-Xss4m`.
 
             Options set here will be added to those set in `[jvm].global_options`. Please
             check the documentation for the `jvm` subsystem to see what values are accepted here.
@@ -359,15 +359,16 @@ def _no_namespace_message(path: str) -> str:
     )
 
 
-def _no_tests_message(path: str, namespace: str) -> str:
-    name = path.rpartition("/")[2]
+def _no_tests_message(path: str, namespace: str, in_overrides: str) -> str:
+    """What to say of a test file that ran no tests. `in_overrides` is what `overrides` knows the
+    file by: its path from the BUILD file of its target."""
     return (
         f"{namespace} ran no tests: no `deftest` of it was run, and nothing was asserted. A test file that tests "
         "nothing would pass for the wrong reason, so this is a failure.\n\n"
         f"If {path} holds helpers and no tests, it should not belong to a `clojure_tests` or `clojure_test` target "
-        "(by default a `clojure_tests` target takes every `test_*.clj` as well as every `*_test.clj`). If it is right "
-        "that it runs no tests, set `allow_no_tests=True` on its target; for one file of a `clojure_tests` target, "
-        f'that is `overrides={{"{name}": {{"allow_no_tests": True}}}}`.\n'
+        "(by default a `clojure_tests` target takes the files named `test_*` as well as those named `*_test`). If it "
+        "is right that it runs no tests, as with tests that a fixture leaves out here, set `allow_no_tests=True` on "
+        f'its target; for one file of a `clojure_tests` target, that is `overrides={{"{in_overrides}": {{"allow_no_tests": True}}}}`.\n'
     )
 
 
@@ -468,6 +469,9 @@ async def setup_clojure_test_for_target(
     if request.is_debug:
         extra_jvm_args.extend(jvm.debug_args)
 
+    address = request.field_set.address
+    no_tests_message = _no_tests_message(request.path, request.namespace, address.relative_file_path or request.path.rpartition("/")[2])
+
     process = JvmProcess(
         jdk=jdk,
         classpath_entries=[".", *classpath.args()],
@@ -477,7 +481,7 @@ async def setup_clojure_test_for_target(
             _RUNNER,
             request.namespace,
             f"{reports_dir}/{_report_file_name(request.namespace)}",
-            *(() if request.field_set.allow_no_tests.value else (_no_tests_message(request.path, request.namespace),)),
+            *(() if request.field_set.allow_no_tests.value else (no_tests_message,)),
         ],
         input_digest=input_digest,
         extra_env=extra_env,
@@ -485,7 +489,8 @@ async def setup_clojure_test_for_target(
         # does not load, a fixture that throws) to a file in the temporary directory of the
         # machine, and prints one line with the name of that file: a file nobody sees in the
         # output of a test, and that is gone with the container it was written in. Told so, it
-        # prints it. It comes before the user's options, which can say otherwise.
+        # prints it. It comes before `[clojure-test-runner].jvm_options`, which can say otherwise
+        # (and after `[jvm].global_options`, which cannot).
         extra_jvm_options=("-Dclojure.main.report=stderr", *clojure_test.jvm_options),
         extra_nailgun_keys=(),
         output_directories=(reports_dir,),

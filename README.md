@@ -186,8 +186,10 @@ clojure_tests(
 
 A test file that runs no tests fails. A file whose tests are all commented out, or a file of
 helpers that a `clojure_tests` target took for tests, would otherwise pass without testing
-anything. Leave a helper file out of the test target; where a test file is right to run
-nothing, say so:
+anything. Leave a helper file out of the test target, and give it to a `clojure_sources` target
+for the tests to depend on. Where a test file is right to run nothing (its tests are for
+ClojureScript, or a fixture leaves them out when there is no database to run them against),
+say so:
 
 ```python
 clojure_tests(

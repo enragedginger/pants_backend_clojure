@@ -39,6 +39,10 @@ _NOTHING_RUNS = [
         f"(ns app.some-test\n  {_REQUIRES})\n\n(use-fixtures :each (fn [run] nil))\n\n(deftest one\n  (is true))\n",
         id="a fixture that never runs the test",
     ),
+    pytest.param(
+        f"(ns app.some-test\n  {_REQUIRES})\n\n(use-fixtures :once (fn [run] nil))\n\n(deftest one\n  (is true))\n",
+        id="a fixture that never runs any of the tests",
+    ),
 ]
 
 
@@ -108,3 +112,21 @@ def test_file_that_runs_something_is_not_one_that_runs_no_tests(rule_runner: Rul
     assert result.exit_code == 0
     assert ran in result.stdout_bytes.decode()
     assert result.stderr_bytes == b""
+
+
+def test_message_names_the_file_as_overrides_would_have_it(rule_runner: RuleRunner) -> None:  # noqa: F811
+    """A file is named in `overrides` by its path from the BUILD file, which need not be its name."""
+    write_clojure_project(
+        rule_runner,
+        {
+            "app/BUILD": f"clojure_tests(name='tests', sources=['**/*_test.clj'], dependencies=['{_CLOJURE}'])\n",
+            "app/deeper/down_test.clj": "(ns app.deeper.down-test)\n",
+        },
+    )
+    rule_runner.set_options(_OPTIONS, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    tgt = rule_runner.get_target(Address("app", target_name="tests", relative_file_path="deeper/down_test.clj"))
+
+    result = rule_runner.request(TestResult, [ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(tgt),), None)])
+
+    assert result.exit_code == 1
+    assert '`overrides={"deeper/down_test.clj": {"allow_no_tests": True}}`' in result.stderr_bytes.decode()
