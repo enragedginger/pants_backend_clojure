@@ -107,6 +107,14 @@ java -jar my-app-source-only.jar -m my.actual.namespace
 - Slower startup (10-30+ seconds for compilation at runtime)
 - Must remember the `-m namespace` invocation
 
+A source-only JAR is put together by the same tools.build step as a compiled one, without the
+compile. So what several dependencies have a file for is merged in the same way: service
+registrations under `META-INF/services`, `data_readers.clj`, notices, and licence files that
+have an extension (`LICENSE.txt`; a bare `LICENSE` is left out of every JAR this backend builds). Classes
+for newer JVMs under `META-INF/versions` are kept and the manifest is marked `Multi-Release`.
+`provided` leaves things out by the same rule in both modes. The manifest has
+`Main-Class: clojure.main` and `X-Source-Only: true`.
+
 ## How It Works
 
 ### tools.build Integration

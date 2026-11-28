@@ -1,9 +1,7 @@
 from __future__ import annotations
 
-import io
 import logging
 import re
-import zipfile
 from dataclasses import dataclass
 
 from pants.core.environments.target_types import EnvironmentField
@@ -20,10 +18,9 @@ from pants.engine.fs import (
     EMPTY_DIGEST,
     CreateDigest,
     FileContent,
-    MergeDigests,
 )
 from pants.engine.internals.graph import transitive_targets
-from pants.engine.intrinsics import create_digest, get_digest_contents, merge_digests
+from pants.engine.intrinsics import create_digest, get_digest_contents
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
@@ -52,6 +49,7 @@ from pants_backend_clojure.target_types import (
 )
 from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarRequest,
+    ToolsBuildUberjarResult,
     build_uberjar_with_tools_build,
 )
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
@@ -110,6 +108,28 @@ class ClojureDeployJarFieldSet(PackageFieldSet):
     environment: EnvironmentField
 
 
+# This helper must stay above the rule that awaits it. Pants reads a rule's awaited calls when
+# the rule is declared; a helper defined further down is not there yet, and is then taken for a
+# rule of its own that nothing provides ("No source of dependency ...").
+async def _built_package(result: ToolsBuildUberjarResult, output_filename: str) -> BuiltPackage:
+    """The jar tools.build wrote, under the name the target asks for."""
+    if result.jar_path == output_filename:
+        final_digest = result.digest
+    else:
+        # Read the JAR contents and write with new name
+        jar_contents = await get_digest_contents(result.digest)
+        if not jar_contents:
+            raise Exception("tools.build produced no output")
+        final_digest = await create_digest(
+            CreateDigest([FileContent(output_filename, jar_contents[0].content)]),
+        )
+
+    return BuiltPackage(
+        digest=final_digest,
+        artifacts=(BuiltPackageArtifact(relpath=output_filename),),
+    )
+
+
 @rule(desc="Package Clojure deploy jar", level=LogLevel.DEBUG)
 async def package_clojure_deploy_jar(
     field_set: ClojureDeployJarFieldSet,
@@ -118,9 +138,9 @@ async def package_clojure_deploy_jar(
 ) -> BuiltPackage:
     """Package a Clojure application into an executable JAR.
 
-    This rule handles two modes:
-    1. Source-only JAR (main="clojure.main"): Packages source files without AOT compilation
-    2. AOT-compiled JAR: Delegates to tools.build for AOT compilation and uberjar creation
+    This rule handles two modes, both built by tools.build:
+    1. Source-only JAR (main="clojure.main"): sources and dependencies, nothing compiled
+    2. AOT-compiled JAR: the main namespace is compiled first
 
     tools.build handles the complexity of AOT compilation correctly, including:
     - Protocol classes
@@ -164,21 +184,21 @@ async def package_clojure_deploy_jar(
     # Source-only JAR path (main="clojure.main")
     # =========================================================================
     if skip_aot:
-        # Build runtime address set for JAR packaging (excludes provided)
+        # Nothing is compiled. The jar is the kept sources and the kept dependencies' JARs, put
+        # together by the same tools.build `uber` call as a compiled jar, which merges what
+        # several JARs have a file for (META-INF/services, data_readers, notices) and drops
+        # what must not be carried over (signatures).
         runtime_source_addresses = Addresses(
-            [tgt.address for tgt in clojure_source_targets if tgt.address not in provided_deps.addresses] + extra_classpath_addresses
+            [tgt.address for tgt in clojure_source_targets if tgt.address not in provided_deps.addresses]
+            + [address for address in extra_classpath_addresses if address not in provided_deps.addresses]
         )
-
-        # Get classpath
         runtime_classpath = await classpath_get(**implicitly({runtime_source_addresses: Addresses}))
 
-        # Get first-party source files with stripped roots
         first_party_source_fields = [
             tgt[ClojureSourceField] if tgt.has_field(ClojureSourceField) else tgt[ClojureTestSourceField]
             for tgt in clojure_source_targets
             if tgt.address not in provided_deps.addresses
         ]
-
         if first_party_source_fields:
             first_party_sources = await determine_source_files(
                 SourceFilesRequest(
@@ -191,72 +211,22 @@ async def package_clojure_deploy_jar(
         else:
             source_digest = EMPTY_DIGEST
 
-        # Build set of artifact prefixes to exclude based on coordinates
-        excluded_artifact_prefixes = set()
-        for group, artifact in provided_deps.coordinates:
-            excluded_artifact_prefixes.add(f"{group}_{artifact}_")
-
-        # Get dependency JAR contents
-        merged_classpath = await merge_digests(MergeDigests(runtime_classpath.digests()))
-        classpath_contents, source_contents = await concurrently(
-            get_digest_contents(merged_classpath),
-            get_digest_contents(source_digest),
+        source_only_result = await build_uberjar_with_tools_build(
+            ToolsBuildUberjarRequest(
+                main_namespace="clojure.main",
+                main_class="clojure.main",
+                compile_classpath=runtime_classpath,
+                runtime_classpath=runtime_classpath,
+                source_digest=source_digest,
+                provided_source_digest=EMPTY_DIGEST,
+                provided_namespaces=(),
+                provided_jar_prefixes=tuple(f"{group}_{artifact}_" for group, artifact in provided_deps.coordinates),
+                jdk=field_set.jdk,
+                aot=False,
+            ),
+            **implicitly(),
         )
-
-        # Create the JAR in memory
-        jar_buffer = io.BytesIO()
-        with zipfile.ZipFile(jar_buffer, "w", zipfile.ZIP_DEFLATED) as jar:
-            # Write manifest (source-only mode)
-            manifest_content = """\
-Manifest-Version: 1.0
-Main-Class: clojure.main
-Created-By: Pants Build System
-X-Source-Only: true
-"""
-            jar.writestr("META-INF/MANIFEST.MF", manifest_content, compress_type=zipfile.ZIP_STORED)
-            added_entries = {"META-INF/MANIFEST.MF"}
-
-            # Add first-party source files
-            for file_content in source_contents:
-                arcname = file_content.path
-                if arcname not in added_entries:
-                    jar.writestr(arcname, file_content.content)
-                    added_entries.add(arcname)
-
-            # Extract and add contents from dependency JARs
-            for file_content in classpath_contents:
-                if file_content.path.endswith(".jar"):
-                    # Check if this JAR is from a provided dependency
-                    jar_filename = file_content.path.rsplit("/", 1)[-1]
-                    if any(jar_filename.startswith(prefix) for prefix in excluded_artifact_prefixes):
-                        continue
-
-                    try:
-                        jar_bytes = io.BytesIO(file_content.content)
-                        with zipfile.ZipFile(jar_bytes, "r") as dep_jar:
-                            for item in dep_jar.namelist():
-                                # Skip META-INF and LICENSE files
-                                if item.startswith("META-INF/"):
-                                    continue
-                                if item.upper().startswith("LICENSE"):
-                                    continue
-                                if item not in added_entries:
-                                    data = dep_jar.read(item)
-                                    jar.writestr(item, data)
-                                    added_entries.add(item)
-                    except Exception:
-                        pass
-
-        # Create output
-        jar_bytes_data = jar_buffer.getvalue()
-        output_digest = await create_digest(
-            CreateDigest([FileContent(output_filename, jar_bytes_data)]),
-        )
-
-        return BuiltPackage(
-            digest=output_digest,
-            artifacts=(BuiltPackageArtifact(relpath=output_filename),),
-        )
+        return await _built_package(source_only_result, output_filename)
 
     # =========================================================================
     # AOT-compiled JAR path (delegate to tools.build)
@@ -434,24 +404,7 @@ X-Source-Only: true
         **implicitly(),
     )
 
-    # Rename output JAR to desired filename
-    if result.jar_path == output_filename:
-        # No rename needed
-        final_digest = result.digest
-    else:
-        # Read the JAR contents and write with new name
-        jar_contents = await get_digest_contents(result.digest)
-        if jar_contents:
-            final_digest = await create_digest(
-                CreateDigest([FileContent(output_filename, jar_contents[0].content)]),
-            )
-        else:
-            raise Exception("tools.build produced no output")
-
-    return BuiltPackage(
-        digest=final_digest,
-        artifacts=(BuiltPackageArtifact(relpath=output_filename),),
-    )
+    return await _built_package(result, output_filename)
 
 
 def rules():

@@ -18,7 +18,7 @@ import json
 import logging
 from dataclasses import dataclass
 
-from pants.engine.fs import AddPrefix, CreateDigest, Digest, FileContent, MergeDigests
+from pants.engine.fs import EMPTY_DIGEST, AddPrefix, CreateDigest, Digest, FileContent, MergeDigests
 from pants.engine.intrinsics import add_prefix, create_digest, execute_process, merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.jvm.classpath import Classpath
@@ -40,6 +40,7 @@ def generate_build_script(
     provided_jar_namespaces: tuple[str, ...] = (),
     class_dir: str = "classes",
     uber_file: str = "app.jar",
+    aot: bool = True,
 ) -> str:
     """Generate a tools.build script that uses Pants-provided classpaths.
 
@@ -60,6 +61,8 @@ def generate_build_script(
         provided_jar_prefixes: JAR filename prefixes to exclude (e.g., ("org.clojure_clojure_",))
         provided_jar_namespaces: Namespaces found in the JARs that are left out. The classes of
             one of these are left out too, unless something the jar keeps provides it as well.
+        aot: Whether to compile. Without it the jar holds the sources and the dependencies'
+            JARs and nothing compiled here: a source-only jar, started through `clojure.main`.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
     """
@@ -68,6 +71,8 @@ def generate_build_script(
     # namespace's path cannot tell `a.b` from `a.b-c` or `a.b.c`.
     provided_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_namespaces)
     provided_jar_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_jar_namespaces)
+    # A source-only jar says what it is in its manifest. A compiled one has tools.build's own.
+    extra_manifest = "" if aot else '"Created-By" "Pants Build System" "X-Source-Only" "true"'
 
     # Always exclude LICENSE files and META-INF/license (avoids file/dir conflicts)
     exclusion_vec = '#"^LICENSE" #"(?i)^META-INF/license"'
@@ -91,6 +96,8 @@ def generate_build_script(
 (def provided-jar-prefixes [{jar_prefixes_vec}])
 (def provided-namespaces [{provided_namespaces_vec}])
 (def provided-jar-namespaces [{provided_jar_namespaces_vec}])
+(def aot? {"true" if aot else "false"})
+(def extra-manifest {{{extra_manifest}}})
 
 ;; ---------------------------------------------------------------------------
 ;; Leaving the classes of provided namespaces out
@@ -346,7 +353,8 @@ def generate_build_script(
           ;; uber uses :libs map where each lib has :paths
           uber-basis {{:libs (build-libs-map uber-jars)}}]
 
-      (println "compile-libs:" (count compile-jars) "JARs")
+      (when aot?
+        (println "compile-libs:" (count compile-jars) "JARs"))
       (println "uber-libs:" (count all-uber-jars) "JARs," (- (count all-uber-jars) (count uber-jars)) "excluded")
 
       ;; Clean previous output
@@ -359,6 +367,7 @@ def generate_build_script(
       (b/copy-dir {{:src-dirs ["src"]
                     :target-dir class-dir}})
 
+      (when aot?
       ;; AOT compile main namespace (Clojure transitively compiles all required namespaces)
       ;; Note: compile-clj forks a subprocess, so we must provide :java-cmd
       ;; Note: provided-src is on the compile classpath but not in :src-dirs. That keeps its
@@ -373,14 +382,16 @@ def generate_build_script(
       ;; The compile also wrote the classes of the provided namespaces it loaded.
       (when (or (seq provided-namespaces) (seq provided-jar-namespaces))
         (println "Class files of provided namespaces left out:"
-                 (delete-provided-classes! class-dir "src" "provided-src" uber-jars)))
+                 (delete-provided-classes! class-dir "src" "provided-src" uber-jars))))
 
-      ;; Build uberjar with runtime classpath (excludes provided deps)
+      ;; Build uberjar with runtime classpath (excludes provided deps). `uber` also merges
+      ;; what several JARs have a file for: META-INF/services, data_readers, notices.
       (println "Building uberjar" (str uber-file "..."))
       (b/uber {{:basis uber-basis
                 :class-dir class-dir
                 :uber-file uber-file
                 :main main-class
+                :manifest extra-manifest
                 ;; LICENSE files only. These patterns are applied to the contents of the
                 ;; dependency JARs too, so nothing about namespaces belongs here.
                 :exclude exclusion-patterns}})
@@ -418,6 +429,7 @@ class ToolsBuildUberjarRequest:
     provided_jar_prefixes: tuple[str, ...]  # JAR filename prefixes to exclude (e.g., "org.clojure_clojure_")
     jdk: JvmJdkField | None = None
     provided_jar_namespaces: tuple[str, ...] = ()  # Namespaces found in the JARs that are left out
+    aot: bool = True  # False for a source-only jar: nothing is compiled
 
 
 @dataclass(frozen=True)
@@ -469,6 +481,7 @@ async def build_uberjar_with_tools_build(
         provided_jar_prefixes=request.provided_jar_prefixes,
         class_dir="classes",
         uber_file="app.jar",
+        aot=request.aot,
     )
 
     # 3. Create working directory structure
@@ -489,9 +502,12 @@ async def build_uberjar_with_tools_build(
     # Put provided sources under provided-src/ (on classpath for compilation, not packaged)
     provided_src_digest = await add_prefix(AddPrefix(request.provided_source_digest, "provided-src"))
 
-    # Put compile-time JARs under compile-libs/
-    compile_jars_digest = await merge_digests(MergeDigests(request.compile_classpath.digests()))
-    compile_libs_digest = await add_prefix(AddPrefix(compile_jars_digest, "compile-libs"))
+    # Put compile-time JARs under compile-libs/. A source-only jar compiles nothing.
+    if request.aot:
+        compile_jars_digest = await merge_digests(MergeDigests(request.compile_classpath.digests()))
+        compile_libs_digest = await add_prefix(AddPrefix(compile_jars_digest, "compile-libs"))
+    else:
+        compile_libs_digest = EMPTY_DIGEST
 
     # Put runtime JARs under uber-libs/
     runtime_jars_digest = await merge_digests(MergeDigests(request.runtime_classpath.digests()))
@@ -552,12 +568,16 @@ async def build_uberjar_with_tools_build(
         stderr = result.stderr.decode("utf-8")
         raise Exception(
             f"tools.build failed for {request.main_namespace}.\n\n"
-            f"Common causes:\n"
-            f"  - Syntax errors in namespace code\n"
-            f"  - Missing dependencies\n"
-            f"  - Missing (:gen-class) in main namespace\n"
-            f"  - Circular namespace dependencies\n\n"
-            f"Stdout:\n{stdout}\n\n"
+            + (
+                "Common causes:\n"
+                "  - Syntax errors in namespace code\n"
+                "  - Missing dependencies\n"
+                "  - Missing (:gen-class) in main namespace\n"
+                "  - Circular namespace dependencies\n\n"
+                if request.aot
+                else ""
+            )
+            + f"Stdout:\n{stdout}\n\n"
             f"Stderr:\n{stderr}\n"
         )
 

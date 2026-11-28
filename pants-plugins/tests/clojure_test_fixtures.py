@@ -10,21 +10,32 @@ import io
 import zipfile
 from collections.abc import Iterable, Mapping
 
+from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import config_files, source_files, stripped_source_files, system_binaries
-from pants.engine.fs import DigestContents, FileDigest
-from pants.engine.rules import Rule
+from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.engine.fs import Digest, DigestContents, FileDigest, MergeDigests
+from pants.engine.process import FallibleProcessResult, Process
+from pants.engine.rules import QueryRule, Rule
 from pants.engine.unions import UnionRule
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
+from pants.jvm import classpath, jdk_rules, jvm_common, non_jvm_dependencies
+from pants.jvm.dependency_inference import artifact_mapper
+from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
 from pants.jvm.goals import lockfile
-from pants.jvm.resolve import coursier_fetch, coursier_setup
+from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess
+from pants.jvm.resolve import coursier_fetch, coursier_setup, jvm_tool
 from pants.jvm.resolve.coordinate import Coordinate, Coordinates
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, CoursierResolvedLockfile
 from pants.jvm.resolve.lockfile_metadata import JVMLockfileMetadataV1
+from pants.jvm.target_types import JvmArtifactTarget
 from pants.jvm.util_rules import rules as jdk_util_rules
-from pants.testutil.rule_runner import RuleRunner
+from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants.util.ordered_set import FrozenOrderedSet
 from pants_backend_clojure import compile_clj
+from pants_backend_clojure.target_types import (
+    ClojureDeployJarTarget,
+    ClojureSourcesGeneratorTarget,
+    ClojureSourceTarget,
+)
 from pants_backend_clojure.target_types import rules as target_types_rules
 
 # Clojure version used for tests
@@ -603,3 +614,90 @@ def local_jar_artifacts(
     files[f"{directory}/BUILD"] = "".join(build_lines)
     files[lockfile] = _lockfile(entries, requirements)
     return files
+
+
+def deploy_jar_rule_runner() -> RuleRunner:
+    """A RuleRunner that builds `clojure_deploy_jar` targets as a user's Pants would.
+
+    Dependency inference is registered, so Clojure targets depend on the Clojure runtime and on
+    what they require without saying so. The one resolve is `java17`, locked at
+    `locks/jvm/java17.lock.jsonc`. It can also run a built jar: see `run_built_jar`.
+    """
+    # Imported here so that the many test files that never build a jar do not load every goal.
+    from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
+    from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
+    from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
+    from pants_backend_clojure.goals.package import rules as package_rules
+    from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
+    from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
+    from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
+    from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
+
+    rule_runner = RuleRunner(
+        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureDeployJarTarget, JvmArtifactTarget],
+        rules=[
+            *JVM_BASE_RULES,
+            *package_rules(),
+            *tools_build_rules(),
+            *tools_build_uberjar_rules(),
+            *namespace_analysis_rules(),
+            *provided_dependencies_rules(),
+            *dependency_inference_rules(),
+            *clojure_symbol_mapping_rules(),
+            *external_tool.rules(),
+            *jvm_tool.rules(),
+            *jdk_rules.rules(),
+            *artifact_mapper.rules(),
+            *jvm_symbol_mapper.rules(),
+            QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
+            QueryRule(JdkEnvironment, [JdkRequest]),
+            QueryRule(Process, [JvmProcess]),
+            QueryRule(FallibleProcessResult, [Process]),
+            QueryRule(Digest, [MergeDigests]),
+        ],
+    )
+    rule_runner.set_options(
+        ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17"],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    return rule_runner
+
+
+def package_deploy_jar(rule_runner: RuleRunner, address: Address) -> BuiltPackage:
+    """Build the `clojure_deploy_jar` at `address`. For a runner from `deploy_jar_rule_runner`."""
+    from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
+
+    return rule_runner.request(BuiltPackage, [ClojureDeployJarFieldSet.create(rule_runner.get_target(address))])
+
+
+def built_jar_entries(rule_runner: RuleRunner, built: BuiltPackage) -> set[str]:
+    with open_built_jar(rule_runner, built) as jar:
+        return set(jar.namelist())
+
+
+def run_built_jar(
+    rule_runner: RuleRunner, built: BuiltPackage, argv: str | list[str], supplied_at_runtime: Mapping[str, str] | None = None
+) -> FallibleProcessResult:
+    """Run `java -cp <jar>:provided <argv>`, with `supplied_at_runtime` as the files in `provided/`.
+
+    `argv` is the main class, or the main class and its arguments. The `provided/` directory
+    stands for what the place the jar is deployed to supplies: the things the jar was told to
+    leave out. For a runner from `deploy_jar_rule_runner`.
+    """
+    supplied = rule_runner.make_snapshot({f"provided/{path}": content for path, content in (supplied_at_runtime or {}).items()})
+    digest = rule_runner.request(Digest, [MergeDigests([built.digest, supplied.digest])])
+    jdk = rule_runner.request(JdkEnvironment, [JdkRequest.SOURCE_DEFAULT])
+    process = rule_runner.request(
+        Process,
+        [
+            JvmProcess(
+                jdk=jdk,
+                classpath_entries=[built.artifacts[0].relpath, "provided"],
+                argv=[argv] if isinstance(argv, str) else argv,
+                input_digest=digest,
+                description="Run the built jar",
+                use_nailgun=False,
+            )
+        ],
+    )
+    return rule_runner.request(FallibleProcessResult, [process])
