@@ -470,7 +470,12 @@ async def setup_clojure_test_for_target(
         ],
         input_digest=input_digest,
         extra_env=extra_env,
-        extra_jvm_options=clojure_test.args,
+        # `clojure.main` writes what it has to say of an exception it ends on (a namespace that
+        # does not load, a fixture that throws) to a file in the temporary directory of the
+        # machine, and prints one line with the name of that file: a file nobody sees in the
+        # output of a test, and that is gone with the container it was written in. Told so, it
+        # prints it. It comes before the user's options, which can say otherwise.
+        extra_jvm_options=("-Dclojure.main.report=stderr", *clojure_test.args),
         extra_nailgun_keys=(),
         output_directories=(reports_dir,),
         output_files=(),

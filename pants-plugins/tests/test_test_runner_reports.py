@@ -71,7 +71,7 @@ _ONCE_FIXTURE_THROWS = f"""\
 (ns app.once-fixture-test
   {_REQUIRES})
 
-(use-fixtures :once (fn [run] (throw (ex-info "no database" {{}})) (run)))
+(use-fixtures :once (fn [run] (throw (ex-info "no database" {{:host "db.internal"}})) (run)))
 
 (deftest never-runs
   (is true))
@@ -241,39 +241,51 @@ def test_failing_run_prints_what_clojure_test_prints(rule_runner: RuleRunner) ->
     assert result.exit_code == 1
 
 
-_FULL_REPORT = "\n\nFull report at:\n<a temporary file>\n"
-
-
 @pytest.mark.parametrize(
-    "path, source, stderr",
+    "path, source, in_short, in_full",
     [
         pytest.param(
             "app/once_fixture_test.clj",
             _ONCE_FIXTURE_THROWS,
-            "Execution error (ExceptionInfo) at app.once-fixture-test/evalN$fn (once_fixture_test.clj:4).\nno database" + _FULL_REPORT,
+            "Execution error (ExceptionInfo) at app.once-fixture-test/evalN$fn (once_fixture_test.clj:4).\nno database\n",
+            ':data {:host "db.internal"}',
             id="a :once fixture that throws",
         ),
         pytest.param(
             "app/each_fixture_test.clj",
             _EACH_FIXTURE_THROWS,
-            "Execution error (ExceptionInfo) at app.each-fixture-test/evalN$fn (each_fixture_test.clj:4).\nno connection" + _FULL_REPORT,
+            "Execution error (ExceptionInfo) at app.each-fixture-test/evalN$fn (each_fixture_test.clj:4).\nno connection\n",
+            '[clojure.test$test_vars invokeStatic "test.clj" 731]',
             id="an :each fixture that throws",
         ),
         pytest.param(
             "app/broken_test.clj",
             _DOES_NOT_LOAD,
-            "Syntax error compiling at (app/broken_test.clj:5:12).\nUnable to resolve symbol: no-such-function in this context"
-            + _FULL_REPORT,
+            "Syntax error compiling at (app/broken_test.clj:5:12).\nUnable to resolve symbol: no-such-function in this context\n",
+            ':clojure.error/source "app/broken_test.clj"',
             id="a namespace that does not load",
         ),
     ],
 )
-def test_run_that_clojure_test_does_not_finish_prints_and_exits_as_before(
-    rule_runner: RuleRunner, path: str, source: str, stderr: str
+def test_run_that_clojure_test_does_not_finish_prints_why_in_full_and_exits_as_before(
+    rule_runner: RuleRunner, path: str, source: str, in_short: str, in_full: str
 ) -> None:
+    """`clojure.main` ends on the exception. What it knows of it is printed, and not put in a file.
+
+    Left to itself it writes that to a file in the temporary directory of the machine and prints
+    one line with the file's name: nothing that the output of a test shows, and nothing that
+    outlives a container. Printed, it is the whole of it as data, and then in short at the end.
+    """
     result = _run(rule_runner, path, source)
 
-    assert _steady(result.stderr_bytes.decode()) == stderr
+    stderr = result.stderr_bytes.decode()
+    assert "Full report at:" not in stderr
+    full, separator, short = stderr.rpartition("}}\n\n")
+    assert separator
+    assert full.startswith("{:clojure.main/message\n")
+    assert ":clojure.main/trace" in full
+    assert in_full in full
+    assert _steady(short) == in_short + "\n"
     assert _steady(result.stdout_bytes.decode()) == (
         "" if "broken" in path else f"\nTesting {path[:-4].replace('/', '.').replace('_', '-')}\n"
     )
