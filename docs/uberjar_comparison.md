@@ -266,7 +266,7 @@ All three tools support "provided" dependencies (available at compile time, excl
 |------|-----------|
 | Leiningen | Profile with `^{:pom-scope :provided}` metadata |
 | tools.build | Separate basis with alias that excludes deps |
-| pants-clojure | `provided` field with coordinate-based matching |
+| pants-clojure | `provided` field naming targets: artifacts, Clojure, Java, resources |
 
 Our implementation:
 
@@ -281,7 +281,7 @@ clojure_deploy_jar(
 
 - Provided deps are available during AOT compilation
 - Provided deps, and what only they depend on, are left out of the JAR (see [provided_dependencies.md](provided_dependencies.md))
-- Matching is based on Maven coordinates (groupId:artifactId), version ignored
+- A provided artifact is found in the lockfile by groupId:artifactId, and exactly that entry's JAR is left out
 
 ## Direct Linking
 

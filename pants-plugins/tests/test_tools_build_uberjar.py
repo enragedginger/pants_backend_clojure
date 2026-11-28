@@ -105,7 +105,7 @@ def test_build_script_names_the_jars_in_the_order_given() -> None:
     )
 
     assert '(def compile-jars ["compile-libs/b.jar" "compile-libs/a.jar"])' in script
-    assert '(def all-uber-jars ["uber-libs/z.jar" "uber-libs/a.jar" "uber-libs/m.jar"])' in script
+    assert '(def uber-jars ["uber-libs/z.jar" "uber-libs/a.jar" "uber-libs/m.jar"])' in script
     assert "listFiles" not in script
 
 
@@ -216,7 +216,6 @@ def test_build_simple_uberjar(rule_runner: RuleRunner) -> None:
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
         provided_namespaces=(),
-        provided_jar_prefixes=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
@@ -330,7 +329,6 @@ def test_build_uberjar_with_transitive_deps(rule_runner: RuleRunner) -> None:
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
         provided_namespaces=(),
-        provided_jar_prefixes=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
@@ -397,7 +395,6 @@ def test_build_uberjar_with_hyphenated_namespace(rule_runner: RuleRunner) -> Non
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
         provided_namespaces=(),
-        provided_jar_prefixes=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
