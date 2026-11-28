@@ -49,6 +49,17 @@ class SkipCljKondoField(BoolField):
     help = "If true, don't run clj-kondo on this target's code."
 
 
+class SkipClojureCheckField(BoolField):
+    alias = "skip_clojure_check"
+    default = False
+    help = (
+        "If true, don't load this target's code when running `pants check`.\n\n"
+        "`check` loads each file, which runs its top-level forms. Set this on a file that must not "
+        "be run that way: a script that starts a server, waits for input or exits when it is loaded. "
+        "(A namespace that a checked file requires is still loaded, through that file.)"
+    )
+
+
 @dataclass(frozen=True)
 class ClojureFieldSet(FieldSet):
     required_fields = (ClojureSourceField,)
@@ -108,6 +119,7 @@ class ClojureSourceTarget(Target):
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "A single Clojure source file containing application or library code."
 
@@ -140,6 +152,7 @@ class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "Generate a `clojure_source` target for each file in the `sources` field."
 
@@ -174,6 +187,7 @@ class ClojureTestTarget(Target):
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "A single Clojure test file using clojure.test."
 
@@ -228,6 +242,7 @@ class ClojureTestsGeneratorTarget(TargetFilesGenerator):
         JvmResolveField,
         SkipCljfmtField,
         SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "Generate a `clojure_test` target for each file in the `sources` field."
 

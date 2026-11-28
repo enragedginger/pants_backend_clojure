@@ -17,6 +17,7 @@ from pants.jvm.target_types import (
     JvmResolveField,
 )
 from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure.goals.check import ClojureCheckFieldSet
 from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
 from pants_backend_clojure.target_types import (
     CljfmtFieldSet,
@@ -35,6 +36,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestTimeoutField,
     SkipCljfmtField,
     SkipCljKondoField,
+    SkipClojureCheckField,
 )
 from pants_backend_clojure.target_types import rules as target_types_rules
 
@@ -639,7 +641,7 @@ def test_clojure_deploy_jar_field_set_defaults_to_local(rule_runner: RuleRunner)
 
 
 # -----------------------------------------------------------------------------------------------
-# Skip fields (`skip_cljfmt`, `skip_clj_kondo`)
+# Skip fields (`skip_cljfmt`, `skip_clj_kondo`, `skip_clojure_check`)
 # -----------------------------------------------------------------------------------------------
 
 
@@ -704,6 +706,37 @@ def test_generated_targets_are_formatted_and_linted_by_default(rule_runner: Rule
     assert target[SkipCljKondoField].value is False
     assert CljfmtFieldSet.is_applicable(target)
     assert CljKondoFieldSet.is_applicable(target)
+
+
+@pytest.mark.parametrize(
+    ("build", "address"),
+    [
+        ('clojure_source(name="lib", source="example.clj"{field})', Address("src/clj", target_name="lib")),
+        ('clojure_test(name="lib", source="example_test.clj"{field})', Address("src/clj", target_name="lib")),
+        ('clojure_sources(name="lib"{field})', Address("src/clj", target_name="lib", relative_file_path="example.clj")),
+        ('clojure_tests(name="lib"{field})', Address("src/clj", target_name="lib", relative_file_path="example_test.clj")),
+    ],
+    ids=["clojure_source", "clojure_test", "clojure_sources", "clojure_tests"],
+)
+def test_skip_clojure_check_takes_a_target_out_of_check(rule_runner: RuleRunner, build: str, address: Address) -> None:
+    """`skip_clojure_check=True` keeps `pants check` from loading the file; without it, it is checked.
+
+    On a generator the field must reach the targets it generates, which is where `check` looks.
+    """
+    files = {"src/clj/example.clj": "", "src/clj/example_test.clj": ""}
+    options = [f"--jvm-resolves={repr(_JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default"]
+
+    rule_runner.write_files({**files, "src/clj/BUILD": build.format(field="") + "\n"})
+    rule_runner.set_options(options)
+    target = rule_runner.get_target(address)
+    assert target[SkipClojureCheckField].value is False
+    assert ClojureCheckFieldSet.is_applicable(target)
+
+    rule_runner.write_files({**files, "src/clj/BUILD": build.format(field=", skip_clojure_check=True") + "\n"})
+    rule_runner.set_options(options)
+    target = rule_runner.get_target(address)
+    assert target[SkipClojureCheckField].value is True
+    assert not ClojureCheckFieldSet.is_applicable(target)
 
 
 # -----------------------------------------------------------------------------------------------

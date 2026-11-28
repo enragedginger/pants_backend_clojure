@@ -12,7 +12,7 @@ from pants.engine.addresses import Addresses
 from pants.engine.fs import CreateDigest, FileContent, MergeDigests
 from pants.engine.intrinsics import create_digest, execute_process, merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import FieldSet
+from pants.engine.target import FieldSet, Target
 from pants.engine.unions import UnionRule
 from pants.jvm.classpath import classpath
 from pants.jvm.jdk_rules import JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
@@ -25,7 +25,7 @@ from pants_backend_clojure.namespace_analysis import (
     analyze_clojure_namespaces,
 )
 from pants_backend_clojure.subsystems.clojure_check import ClojureCheckSubsystem
-from pants_backend_clojure.target_types import ClojureSourceField
+from pants_backend_clojure.target_types import ClojureSourceField, SkipClojureCheckField
 
 
 @dataclass(frozen=True)
@@ -37,6 +37,10 @@ class ClojureCheckFieldSet(FieldSet):
     sources: ClojureSourceField
     resolve: JvmResolveField
     jdk_version: JvmJdkField
+
+    @classmethod
+    def opt_out(cls, tgt: Target) -> bool:
+        return tgt.get(SkipClojureCheckField).value
 
 
 class ClojureCheckRequest(CheckRequest):
