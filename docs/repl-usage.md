@@ -146,9 +146,12 @@ resolve named `java17` runs on whatever JDK its targets ask for. The JDK is chos
 A REPL takes it from the targets it was given on the command line, and not from the others
 that `load_resolve_sources` adds. If the given targets name different JDKs, the newest is used.
 
+In this repository `projects/example/project-a/src:java17` sets no `jdk`, and `[jvm].jdk` is
+`temurin:11`:
+
 ```clojure
 user=> (System/getProperty "java.specification.version")
-"17"
+"11"
 ```
 
 ## Configuration Options
@@ -224,8 +227,9 @@ pants dependencies --transitive projects/example/project-a/src:java17
 ### "Could not locate ... on classpath" for a namespace whose file is there
 
 **Cause**: The file is not where its namespace says, counted from a source root that Pants
-knows of. Pants warns of this when it is so ("declare a namespace that cannot be loaded from
-the source root Pants has").
+knows of. Pants warns of this ("a namespace that cannot be loaded from the source root Pants
+has for the file") when it works out the dependencies of Clojure code, once after each
+change; `generate-deps-edn` alone does not get that far.
 
 **Solution**: Tell Pants its source roots: see "Source roots" in the README. `pants roots`
 lists the ones it has found.

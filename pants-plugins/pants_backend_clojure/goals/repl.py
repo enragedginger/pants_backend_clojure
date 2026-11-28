@@ -10,7 +10,7 @@ from pants.engine.fs import MergeDigests
 from pants.engine.internals.graph import find_all_targets, transitive_targets
 from pants.engine.intrinsics import merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import AllTargets, Target, TransitiveTargets, TransitiveTargetsRequest
+from pants.engine.target import AllTargets, Target, TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
 from pants.jvm.classpath import Classpath
 from pants.jvm.classpath import classpath as classpath_get
@@ -236,9 +236,7 @@ class _ReplSetup:
     including address resolution, classpath gathering, and JDK configuration.
     """
 
-    addresses_to_load: Addresses
     classpath: Classpath
-    transitive_targets: TransitiveTargets
     source_roots: set[str]
     jdk: JdkEnvironment
 
@@ -310,9 +308,7 @@ async def _prepare_repl_setup(
     jdk = _newest_jdk(jdks)
 
     return _ReplSetup(
-        addresses_to_load=addresses_to_load,
         classpath=classpath,
-        transitive_targets=trans_targets,
         source_roots=source_roots,
         jdk=jdk,
     )

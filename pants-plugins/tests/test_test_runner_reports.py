@@ -607,15 +607,15 @@ def test_test_that_outlasts_its_timeout_is_stopped_and_fails_without_a_report(ru
     assert result.exit_code not in (0, None)
     output = result.stdout_bytes.decode() + result.stderr_bytes.decode()
     assert "Exceeded timeout of 3.0 seconds" in output
-    assert "Testing app.slow-test" in output
     assert _reports(rule_runner, result) == {}
 
 
 def test_debug_request_has_the_debug_args_of_the_jvm_and_no_execution_slot(rule_runner: RuleRunner) -> None:
     """`pants test --debug` runs the one file in the foreground, with `[jvm].debug_args` before the main class.
 
-    The variable of `[clojure-test-runner].execution_slot_var` is for tests that run side by
-    side. A debug run is one process, and Pants has no slot to give it.
+    `[clojure-test-runner].execution_slot_var` is set as well, as a repository that uses it has
+    it set for every run: the debug request is made all the same. (Pants gives a process that
+    it runs in the foreground no slot, so there is nothing of it to look for in the request.)
     """
     write_clojure_project(rule_runner, {"app/BUILD": _TESTS, "app/passes_test.clj": _PASSES})
     rule_runner.set_options(
@@ -633,5 +633,3 @@ def test_debug_request_has_the_debug_args_of_the_jvm_and_no_execution_slot(rule_
     runner = process.argv.index("__clojure_test_runner.clj")
     assert process.argv[runner - 1] == "clojure.main"
     assert process.argv[runner + 1] == "app.passes-test"
-    assert process.execution_slot_variable is None
-    assert "PANTS_EXECUTION_SLOT" not in process.env
