@@ -11,98 +11,26 @@ from textwrap import dedent
 
 import pytest
 from pants.build_graph.address import Address
-from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import external_tool
-from pants.engine.fs import Digest, MergeDigests
-from pants.engine.process import FallibleProcessResult, Process
-from pants.engine.rules import QueryRule
-from pants.jvm import jdk_rules
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess
-from pants.jvm.resolve import jvm_tool
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
-from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
-from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
-from pants_backend_clojure.goals.package import rules as package_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
-from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
-from pants_backend_clojure.target_types import ClojureDeployJarTarget, ClojureSourcesGeneratorTarget, ClojureSourceTarget
-from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, local_jar_artifacts, open_built_jar
+from pants.testutil.rule_runner import RuleRunner
+from tests.clojure_test_fixtures import (
+    CLOJURE_3RDPARTY_BUILD,
+    CLOJURE_LOCKFILE,
+    deploy_jar_rule_runner,
+    local_jar_artifacts,
+    open_built_jar,
+)
+from tests.clojure_test_fixtures import built_jar_entries as entries_of
+from tests.clojure_test_fixtures import package_deploy_jar as package
+from tests.clojure_test_fixtures import run_built_jar as run_jar
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureDeployJarTarget, JvmArtifactTarget],
-        rules=[
-            *JVM_BASE_RULES,
-            *package_rules(),
-            *tools_build_rules(),
-            *tools_build_uberjar_rules(),
-            *namespace_analysis_rules(),
-            *provided_dependencies_rules(),
-            *dependency_inference_rules(),
-            *clojure_symbol_mapping_rules(),
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *jdk_rules.rules(),
-            *artifact_mapper.rules(),
-            *jvm_symbol_mapper.rules(),
-            QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
-            QueryRule(JdkEnvironment, [JdkRequest]),
-            QueryRule(Process, [JvmProcess]),
-            QueryRule(FallibleProcessResult, [Process]),
-            QueryRule(Digest, [MergeDigests]),
-        ],
-    )
-    rule_runner.set_options(
-        ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-    return rule_runner
-
-
-def package(rule_runner: RuleRunner, address: Address) -> BuiltPackage:
-    return rule_runner.request(BuiltPackage, [ClojureDeployJarFieldSet.create(rule_runner.get_target(address))])
-
-
-def run_jar(rule_runner: RuleRunner, built: BuiltPackage, main_class: str, provided_at_runtime: dict[str, str]) -> FallibleProcessResult:
-    """Run `java -cp <jar>:provided <main class>`, with `provided_at_runtime` as the files in `provided/`.
-
-    That directory stands for what the place the jar is deployed to supplies: the things the
-    jar was told to leave out.
-    """
-    supplied = rule_runner.make_snapshot({f"provided/{path}": content for path, content in provided_at_runtime.items()})
-    digest = rule_runner.request(Digest, [MergeDigests([built.digest, supplied.digest])])
-    jdk = rule_runner.request(JdkEnvironment, [JdkRequest.SOURCE_DEFAULT])
-    process = rule_runner.request(
-        Process,
-        [
-            JvmProcess(
-                jdk=jdk,
-                classpath_entries=[built.artifacts[0].relpath, "provided"],
-                argv=[main_class],
-                input_digest=digest,
-                description="Run the built jar",
-                use_nailgun=False,
-            )
-        ],
-    )
-    return rule_runner.request(FallibleProcessResult, [process])
+    return deploy_jar_rule_runner()
 
 
 _API = "(ns platform.api (:require [platform.internal :as internal]))\n\n(defn greeting [] (internal/words))\n"
 _INTERNAL = '(ns platform.internal)\n\n(defn words [] "hello from the platform")\n'
-
-
-def entries_of(rule_runner: RuleRunner, built: BuiltPackage) -> set[str]:
-    with open_built_jar(rule_runner, built) as jar:
-        return set(jar.namelist())
 
 
 def test_provided_first_party_target_leaves_clojure_in_the_jar_and_the_jar_starts(rule_runner: RuleRunner) -> None:
