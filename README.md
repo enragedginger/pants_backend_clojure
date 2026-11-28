@@ -53,7 +53,7 @@ Anyhow, back to your regularly scheduled AI generated readme doc:
 - **Testing**: Run tests with `clojure.test` via `pants test`
 - **Linting**: Static analysis with [clj-kondo](https://github.com/clj-kondo/clj-kondo)
 - **Formatting**: Code formatting with [cljfmt](https://github.com/weavejester/cljfmt)
-- **Packaging**: Build uberjars with AOT compilation and direct linking
+- **Packaging**: Build uberjars with AOT compilation, and with direct linking if you ask for it
 - **JVM Integration**: Works with Pants' JVM support for mixed Clojure/Java projects
 - **Provided Dependencies**: Maven-style provided scope for excluding runtime dependencies
 - **IDE Integration**: Generate `deps.edn` from your Pants project for use with Cursive, Calva, or any Clojure-aware IDE
@@ -241,6 +241,9 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
 (defn -main [& args]
   (println "Hello, World!"))
 ```
+
+The JAR is compiled without direct linking. Set `direct_linking=True` on the target to compile
+with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what that changes.
 
 ## Goals
 

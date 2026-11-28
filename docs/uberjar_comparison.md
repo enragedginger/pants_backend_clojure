@@ -285,19 +285,15 @@ clojure_deploy_jar(
 
 ## Direct Linking
 
-We enable Clojure's direct linking during AOT compilation:
+None of the three turns direct linking on by default. In Leiningen it is a JVM option
+(`-Dclojure.compiler.direct-linking=true`, which the `lein new app` template puts in its
+`:uberjar` profile), in tools.build a `:compile-opts {:direct-linking true}` on `compile-clj`.
+Here it is a field on the target, `direct_linking=True`, which passes that same option to
+`compile-clj`.
 
-```clojure
-(binding [*compiler-options* {:direct-linking true}]
-  (compile 'my.app.core))
-```
-
-This matches tools.build best practices and provides:
-- Faster startup times
-- Reduced var dereferencing overhead
-- Smaller class files
-
-**Trade-off**: Runtime var redefinition won't affect already-compiled call sites. Use `^:redef` metadata for vars that need runtime redefinition.
+It makes compiled calls static: faster, with smaller classes. **Trade-off**: runtime var
+redefinition no longer affects compiled call sites, except for vars marked `^:redef` or
+`^:dynamic`. See [Direct Linking](./aot_compilation.md#direct-linking).
 
 ## Summary
 

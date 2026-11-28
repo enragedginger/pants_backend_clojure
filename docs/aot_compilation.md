@@ -90,17 +90,45 @@ none of this is reached.
 
 ## Direct Linking
 
-Compilation uses `:direct-linking true` for optimal performance. This:
-- Eliminates var dereferencing overhead at call sites
-- Produces faster startup times
-- Creates smaller class files
+A deploy JAR is compiled **without** direct linking unless you ask for it:
 
-**Trade-off**: With direct linking, runtime var redefinition won't affect already-compiled call sites. If you need dynamic redefinition (e.g., for REPL development patterns in production), mark vars with `^:redef`:
+```python
+clojure_deploy_jar(
+    name="my-app",
+    main="my.app.core",
+    dependencies=[":lib"],
+    direct_linking=True,
+)
+```
+
+With `direct_linking=True` the compile runs with Clojure's `:direct-linking true`. A compiled
+call from one function to another becomes a static call, which is faster and makes smaller
+classes.
+
+**Trade-off**: giving a var a new function at run time (`with-redefs`, `alter-var-root`, an
+instrumentation library) no longer changes what compiled callers call. Vars marked `^:redef`
+or `^:dynamic` are the exception:
 
 ```clojure
 (defn ^:redef my-configurable-fn []
   ...)
 ```
+
+It applies to every namespace compiled into the JAR: your own, and those of libraries that
+ship as source and are compiled along with them. A library that relies on redefining its vars
+can therefore break, which is why the default is off, as it is in Clojure, tools.build and
+Leiningen.
+
+**With `provided`**: a direct-linked call names the class of the function it calls. If that
+function is in a `provided` Clojure namespace, the class is not in the JAR, and the place the
+JAR runs has to supply the namespace compiled, from the same source. Supplied as source, it
+is loaded, but the JAR's compiled code does not find its classes and stops with
+`NoClassDefFoundError`. Pants warns when a JAR is built with `direct_linking=True` and
+`provided` Clojure code that was compiled from source. Without direct linking a provided
+namespace can be supplied either way.
+
+On a source-only JAR (`main="clojure.main"`) nothing is compiled, so the field has no effect,
+and Pants warns if it is set.
 
 ## Source-Only Mode
 
