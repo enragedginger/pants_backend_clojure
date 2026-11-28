@@ -172,6 +172,9 @@ def _raise_unless_linted(result: FallibleProcessResult, description: str) -> Non
     if result.exit_code not in _LINTED:
         raise Exception(
             f"clj-kondo failed (exit code {result.exit_code}) when asked to: {description}\n\n"
+            "This is clj-kondo itself failing, not something it found in the code. One known cause is a file in "
+            "the repository's `.clj-kondo/` directory that it cannot read as configuration, such as a `config.edn` "
+            "that is not valid EDN.\n\n"
             f"Stdout:\n{result.stdout.decode(errors='replace')}\n\nStderr:\n{result.stderr.decode(errors='replace')}"
         )
 
@@ -309,6 +312,10 @@ async def partition_clj_kondo_by_resolve(
     Each resolve has its own third-party dependencies, so files are linted resolve by resolve.
     The cache is built here, once for a resolve, and handed to every batch of it.
     """
+    # A request that makes its own partitions also has to see to its own `skip` option.
+    if clj_kondo.skip:
+        return Partitions()
+
     resolves_to_field_sets: dict[str, list[CljKondoFieldSet]] = defaultdict(list)
     for field_set in request.field_sets:
         resolves_to_field_sets[field_set.resolve.normalized_value(jvm)].append(field_set)

@@ -5,6 +5,7 @@ from textwrap import dedent
 import pytest
 from pants.core.goals.fmt import FmtResult
 from pants.core.util_rules import config_files, external_tool, source_files
+from pants.core.util_rules.partitions import Partitions
 from pants.core.util_rules.source_files import SourceFiles, SourceFilesRequest
 from pants.engine.addresses import Address
 from pants.engine.fs import Digest, DigestContents
@@ -30,6 +31,7 @@ def rule_runner() -> RuleRunner:
             *fmt_rules(),
             *source_files.rules(),
             *target_types_rules(),
+            QueryRule(Partitions, [CljfmtRequest.PartitionRequest]),
             QueryRule(FmtResult, [CljfmtRequest.Batch]),
             QueryRule(SourceFiles, [SourceFilesRequest]),
             QueryRule(DigestContents, [Digest]),
@@ -180,8 +182,12 @@ def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
     assert CljfmtRequest.field_set_type.is_applicable(formatted)
 
 
+def _formatted(rule_runner: RuleRunner, fmt_result: FmtResult) -> dict[str, str]:
+    return {file.path: file.content.decode() for file in rule_runner.request(DigestContents, [fmt_result.output.digest])}
+
+
 def test_format_multiple_files(rule_runner: RuleRunner) -> None:
-    """Test that cljfmt can format multiple files at once."""
+    """Every file of a batch is formatted, each to its own content."""
     rule_runner.write_files(
         {
             "BUILD": dedent(
@@ -190,62 +196,21 @@ def test_format_multiple_files(rule_runner: RuleRunner) -> None:
                 clojure_source(name='file2', source='file2.clj')
                 """
             ),
-            "file1.clj": dedent(
-                """\
-                (ns example.file1)
-                (defn foo  [x]  x)
-                """
-            ),
-            "file2.clj": dedent(
-                """\
-                (ns example.file2)
-                (defn bar  [y]  y)
-                """
-            ),
+            "file1.clj": "(ns example.file1)\n\n(defn foo [x]\n( inc x ))\n",
+            "file2.clj": "(ns example.file2)\n\n(defn bar [y]\n      ( dec y ))\n",
         }
     )
 
-    targets = [
-        Address("", target_name="file1"),
-        Address("", target_name="file2"),
-    ]
-    fmt_result = run_cljfmt(rule_runner, targets)
+    fmt_result = run_cljfmt(rule_runner, [Address("", target_name="file1"), Address("", target_name="file2")])
 
-    # Should successfully format multiple files
-    assert fmt_result.output is not None
-
-
-def test_cljfmt_with_config_file(rule_runner: RuleRunner) -> None:
-    """Test that cljfmt respects configuration files."""
-    rule_runner.write_files(
-        {
-            ".cljfmt.edn": dedent(
-                """\
-                {:indents {my-macro [[:block 1]]}}
-                """
-            ),
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example.config)
-
-                (defn foo [x]
-                  (+ x 1))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    fmt_result = run_cljfmt(rule_runner, [tgt])
-
-    # The formatter should run successfully with the config file present
-    # Even if it doesn't change anything, it should complete without error
-    assert fmt_result.output is not None
+    assert _formatted(rule_runner, fmt_result) == {
+        "file1.clj": "(ns example.file1)\n\n(defn foo [x]\n  (inc x))\n",
+        "file2.clj": "(ns example.file2)\n\n(defn bar [y]\n  (dec y))\n",
+    }
 
 
 def test_cljfmt_with_cljc_files(rule_runner: RuleRunner) -> None:
-    """Test that cljfmt formats .cljc files."""
+    """A `.cljc` file is formatted, its reader conditional left as written."""
     rule_runner.write_files(
         {
             "BUILD": "clojure_source(name='example', source='example.cljc')",
@@ -253,8 +218,8 @@ def test_cljfmt_with_cljc_files(rule_runner: RuleRunner) -> None:
                 """\
                 (ns example.cljc)
 
-                (defn portable  [x]
-                  (+   x   1))
+                (defn portable [x]
+                ( inc x ))
 
                 #?(:clj (defn jvm-only [] :jvm)
                    :cljs (defn js-only [] :js))
@@ -263,11 +228,21 @@ def test_cljfmt_with_cljc_files(rule_runner: RuleRunner) -> None:
         }
     )
 
-    tgt = Address("", target_name="example")
-    fmt_result = run_cljfmt(rule_runner, [tgt])
+    fmt_result = run_cljfmt(rule_runner, [Address("", target_name="example")])
 
-    # Should successfully format .cljc files
-    assert fmt_result.output is not None
+    assert _formatted(rule_runner, fmt_result) == {
+        "example.cljc": dedent(
+            """\
+            (ns example.cljc)
+
+            (defn portable [x]
+              (inc x))
+
+            #?(:clj (defn jvm-only [] :jvm)
+               :cljs (defn js-only [] :js))
+            """
+        )
+    }
 
 
 def test_empty_file(rule_runner: RuleRunner) -> None:
@@ -286,16 +261,20 @@ def test_empty_file(rule_runner: RuleRunner) -> None:
     assert not fmt_result.did_change
 
 
-def test_cljfmt_respects_skip_option(rule_runner: RuleRunner) -> None:
-    """Test that --cljfmt-skip option is available."""
-    # This test just verifies the subsystem option exists
-    # Actual skipping behavior is tested at the Pants fmt goal level
-    rule_runner.set_options(
-        ["--backend-packages=pants_backend_clojure", "--cljfmt-skip"],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
-    )
-    # If we get here without error, the option exists
-    assert True
+@pytest.mark.parametrize(("option", "partitions"), [("--cljfmt-skip", 0), ("--no-cljfmt-skip", 1)])
+def test_cljfmt_skip_option_leaves_nothing_to_format(rule_runner: RuleRunner, option: str, partitions: int) -> None:
+    """Pants makes the partitions for cljfmt, and makes none when `[cljfmt].skip` is set.
+
+    What is this backend's own is having asked for that: the request says its partitions are
+    Pants' to make, and names the subsystem whose `skip` option is the one consulted.
+    """
+    rule_runner.write_files({"BUILD": "clojure_source(name='example', source='example.clj')", "example.clj": "(ns example)\n"})
+    rule_runner.set_options(["--backend-packages=pants_backend_clojure", option], env_inherit={"PATH", "PYENV_ROOT", "HOME"})
+    field_set = CljfmtRequest.field_set_type.create(rule_runner.get_target(Address("", target_name="example")))
+
+    made = rule_runner.request(Partitions, [CljfmtRequest.PartitionRequest((field_set,))])
+
+    assert len(list(made)) == partitions
 
 
 # -----------------------------------------------------------------------------------------------
