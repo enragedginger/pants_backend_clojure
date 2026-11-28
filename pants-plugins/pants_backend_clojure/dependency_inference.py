@@ -44,8 +44,8 @@ from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.ordered_set import OrderedSet
 
-from pants_backend_clojure import first_party_namespaces
-from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceMapping
+from pants_backend_clojure import clojure_symbol_mapping, first_party_namespaces
+from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceProvidersRequest, map_third_party_clojure_namespaces
 from pants_backend_clojure.first_party_namespaces import (
     FirstPartyClojureNamespacesRequest,
     map_first_party_clojure_namespaces,
@@ -97,7 +97,6 @@ async def infer_clojure_source_dependencies(
     request: InferClojureSourceDependencies,
     jvm: JvmSubsystem,
     symbol_mapping: SymbolMapping,
-    clojure_mapping: ClojureNamespaceMapping,
 ) -> InferredDependencies:
     """Infer dependencies for a Clojure source or test file from what it requires and names.
 
@@ -108,16 +107,17 @@ async def infer_clojure_source_dependencies(
 
     my_resolve = field_set.resolve.normalized_value(jvm)
 
-    # Get explicitly provided dependencies for disambiguation, the source file, and the map of
-    # namespaces this resolve's first-party files provide. There is no looking in another
-    # resolve's map: such a dependency could not be built.
-    explicitly_provided_deps, source_files, first_party = await concurrently(
+    # Get explicitly provided dependencies for disambiguation, the source file, and the maps of
+    # namespaces this resolve's first-party files and third-party artifacts provide. There is no
+    # looking in another resolve's maps: such a dependency could not be built.
+    explicitly_provided_deps, source_files, first_party, third_party = await concurrently(
         determine_explicitly_provided_dependencies(
             ExplicitlyProvidedDependenciesRequest(field_set.dependencies),
             **implicitly(),
         ),
         determine_source_files(SourceFilesRequest([field_set.source])),
         map_first_party_clojure_namespaces(FirstPartyClojureNamespacesRequest(my_resolve), **implicitly()),
+        map_third_party_clojure_namespaces(ClojureNamespaceProvidersRequest(my_resolve), **implicitly()),
     )
 
     if not source_files.files:
@@ -153,7 +153,7 @@ async def infer_clojure_source_dependencies(
             # A file may require its own namespace; that is not a dependency.
             candidates = tuple(address for address in providers if address != field_set.address)
         else:
-            candidates = clojure_mapping.addresses_for_namespace(namespace, my_resolve)
+            candidates = third_party.addresses_for_namespace(namespace)
         if not candidates:
             continue
 
@@ -330,6 +330,7 @@ def rules():
     return [
         *collect_rules(),
         *first_party_namespaces.rules(),
+        *clojure_symbol_mapping.rules(),
         UnionRule(InferDependenciesRequest, InferClojureSourceDependencies),
         UnionRule(InferDependenciesRequest, InferClojureRuntimeDependencyRequest),
         UnionRule(InferDependenciesRequest, InferClojureResourceDependencyRequest),

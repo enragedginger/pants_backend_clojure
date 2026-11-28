@@ -2,26 +2,13 @@
 
 from __future__ import annotations
 
-import io
-import zipfile
-
 import pytest
-from pants_backend_clojure.utils.jar_analyzer import analyze_jar_for_namespaces, namespace_for_jar_entry
-
-
-def jar_of(entries: dict[str, str] | list[str]) -> io.BytesIO:
-    """Build a jar in memory. `entries` is entry path -> content, or just entry paths."""
-    files = entries if isinstance(entries, dict) else dict.fromkeys(entries, "")
-    buffer = io.BytesIO()
-    with zipfile.ZipFile(buffer, "w") as jar:
-        for name, content in files.items():
-            jar.writestr(name, content)
-    buffer.seek(0)
-    return buffer
+from pants_backend_clojure.utils.jar_analyzer import namespace_for_jar_entry, namespaces_for_jar_entries
 
 
 def namespaces_in(entries: dict[str, str] | list[str]) -> tuple[str, ...]:
-    return analyze_jar_for_namespaces(jar_of(entries)).namespaces
+    """The namespaces of a jar with these entries. Given as path -> content, the content is ignored."""
+    return namespaces_for_jar_entries(list(entries))
 
 
 # ===== Which entries provide a namespace =====
@@ -98,7 +85,11 @@ def test_source_jar() -> None:
 
 
 def test_ns_form_with_metadata_before_the_name() -> None:
-    """The clojure-contrib style, which a search of the source text for `(ns name` misses."""
+    """The clojure-contrib style, which a search of the source text for `(ns name` misses.
+
+    The text of an entry is not looked at any more, so this and the next two tests give the
+    content only to show what a real jar would hold there.
+    """
     source = (
         '(ns ^{:author "Stuart Sierra"\n      :doc "JavaScript Object Notation (JSON) parser/generator."}\n'
         "  clojure.data.json\n  (:refer-clojure :exclude (read)))\n"
@@ -166,14 +157,3 @@ def test_jar_without_clojure() -> None:
 
 def test_empty_jar() -> None:
     assert namespaces_in([]) == ()
-
-
-def test_file_that_is_not_a_jar() -> None:
-    assert analyze_jar_for_namespaces(io.BytesIO(b"this is not a zip file")).namespaces == ()
-
-
-def test_jar_on_disk(tmp_path) -> None:
-    path = tmp_path / "lib.jar"
-    path.write_bytes(jar_of(["lib/core.clj"]).getvalue())
-
-    assert analyze_jar_for_namespaces(path).namespaces == ("lib.core",)
