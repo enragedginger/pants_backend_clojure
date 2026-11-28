@@ -14,6 +14,7 @@ tools.deps for dependency resolution. We simply:
 
 from __future__ import annotations
 
+import json
 import logging
 from dataclasses import dataclass
 
@@ -53,25 +54,19 @@ def generate_build_script(
         main_ns: The main namespace to compile (e.g., my.app.core)
         main_class: The main class for the manifest (e.g., my.app.core or com.example.MyApp)
         java_cmd: Path to the Java executable (tools.build forks a subprocess for AOT)
-        provided_namespaces: Namespaces to exclude from the final JAR (e.g., ("api.interface",))
+        provided_namespaces: Namespaces whose classes are left out of the final JAR, by name
+            (e.g., ("api.interface",)). Dashes or underscores, either is taken.
         provided_jar_prefixes: JAR filename prefixes to exclude (e.g., ("org.clojure_clojure_",))
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
     """
-    # Convert provided namespaces to regex patterns for exclusion
-    # api.interface -> "^api/interface.*" (matches all related class files)
-    exclusion_patterns = []
-    for ns in provided_namespaces:
-        # Convert namespace to path format (dots -> slashes)
-        ns_path = ns.replace(".", "/").replace("-", "_")
-        # Create regex pattern to match all class files for this namespace
-        # This matches: api/interface.class, api/interface$fn.class, api/interface__init.class, etc.
-        exclusion_patterns.append(f'"^{ns_path}.*\\\\.class"')
+    # The provided namespaces go into the script by name. Which class files belong to them is
+    # worked out there, after compilation, from what the compiler wrote: a pattern on the
+    # namespace's path cannot tell `a.b` from `a.b-c` or `a.b.c`.
+    provided_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_namespaces)
 
     # Always exclude LICENSE files and META-INF/license (avoids file/dir conflicts)
-    exclusion_patterns.append('#"^LICENSE"')
-    exclusion_patterns.append('#"(?i)^META-INF/license"')
-    exclusion_vec = " ".join(exclusion_patterns) if exclusion_patterns else '#"^LICENSE"'
+    exclusion_vec = '#"^LICENSE" #"(?i)^META-INF/license"'
 
     # Format JAR prefixes as a Clojure vector of strings
     jar_prefixes_vec = " ".join(f'"{p}"' for p in provided_jar_prefixes) if provided_jar_prefixes else ""
@@ -90,6 +85,177 @@ def generate_build_script(
 (def java-cmd "{java_cmd}")
 (def exclusion-patterns [{exclusion_vec}])
 (def provided-jar-prefixes [{jar_prefixes_vec}])
+(def provided-namespaces [{provided_namespaces_vec}])
+
+;; ---------------------------------------------------------------------------
+;; Leaving the classes of provided namespaces out
+;;
+;; Compiling the main namespace compiles everything it loads, provided namespaces
+;; included, into the class directory. Their classes are deleted again before the
+;; jar is made. Which classes are theirs is decided by attribution: every class
+;; file is given to the namespace it belongs to, and goes if that namespace is
+;; provided.
+;;
+;; The compiler writes these for a namespace, and names them in more than one way:
+;;   a/b_c__init.class        the loader: the resource path (`-` to `_`, `.` to `/`)
+;;   a/b_c$f.class            fns, reify: the name munged (`?` to `_QMARK_`, ...)
+;;   a/b_c/Rec.class          records, types, protocols, interfaces: a directory
+;;   a/b_c/proxy$...          proxies: directories under that one
+;;   a/b_c.class              :gen-class without :name
+;; The namespaces present are those with a loader class. A class file belongs to
+;; the namespace with the longest path it starts with, where what follows is
+;; `__init.class`, `$`, `/` or `.class`. So `a/b_c$f.class` is not `a.b`'s, and
+;; `a/b/c$f.class` is `a.b.c`'s where that namespace exists.
+;;
+;; A class named by `:gen-class :name`, `gen-class` or `gen-interface` can be
+;; anywhere. Those names are read from the source files, and such a class belongs
+;; to the namespace whose file names it, wherever it lies.
+;;
+;; A file that a provided namespace brings in with `load` is provided too: every
+;; source file among the provided sources counts, by its path.
+;;
+;; Not covered: a class named by a `gen-class` or `gen-interface` that is not a
+;; top-level form (inside `do` or `when`, or what a macro expands to), or that
+;; comes after a form the reader cannot read; and the named classes of provided
+;; namespaces that come from a JAR, whose source is not read. Such a class is
+;; judged by its path alone.
+;; ---------------------------------------------------------------------------
+
+(defn resource-path
+  "The path a namespace is loaded from, without extension: my-app.core -> my_app/core."
+  [ns-name]
+  (-> (str ns-name) (str/replace "-" "_") (str/replace "." "/")))
+
+(defn fn-class-path
+  "The path the compiler gives a namespace's fn classes: odd/what? -> odd/what_QMARK_."
+  [ns-path]
+  (-> ns-path (str/replace "/" ".") clojure.lang.Compiler/munge (str/replace "." "/")))
+
+(defn class-files
+  "The class files under dir, as paths relative to it."
+  [dir]
+  (let [root (.toPath (io/file dir))]
+    (->> (file-seq (io/file dir))
+         (filter #(and (.isFile %) (str/ends-with? (.getName %) ".class")))
+         (map #(str/replace (str (.relativize root (.toPath %))) java.io.File/separator "/")))))
+
+(defn namespaces-present
+  "The paths of the namespaces compiled into the class files: those with a loader class."
+  [files]
+  (for [file files :when (str/ends-with? file "__init.class")]
+    (subs file 0 (- (count file) (count "__init.class")))))
+
+(defn ns-paths-with-fn-paths
+  "Each namespace path with the path of its fn classes, worked out once."
+  [ns-paths]
+  (mapv (fn [ns-path] {{:path ns-path :fn-path (fn-class-path ns-path)}}) ns-paths))
+
+(defn belongs-to?
+  "Whether a class file is one the compiler writes for this namespace."
+  [file {{:keys [path fn-path]}}]
+  (or (= file (str path "__init.class"))
+      (= file (str path ".class"))
+      (str/starts-with? file (str path "/"))
+      (str/starts-with? file (str path "$"))
+      (str/starts-with? file (str fn-path "$"))))
+
+(def lenient-resolver
+  "Reads `::alias/name` and the like without knowing the file's aliases."
+  (reify clojure.lang.LispReader$Resolver
+    (currentNS [_] 'user)
+    (resolveClass [_ sym] sym)
+    (resolveAlias [_ sym] sym)
+    (resolveVar [_ sym] sym)))
+
+(defn read-forms
+  "The top-level forms of a source file as Clojure reads them, up to the first it cannot read."
+  [file]
+  (with-open [reader (java.io.PushbackReader. (io/reader file))]
+    (binding [*default-data-reader-fn* (fn [_ value] value)
+              *reader-resolver* lenient-resolver
+              *read-eval* false]
+      (let [end (Object.)]
+        (loop [forms []]
+          (let [form (try
+                       (read {{:read-cond :allow :features #{{:clj}} :eof end}} reader)
+                       (catch Exception _ end))]
+            (if (identical? end form)
+              forms
+              (recur (conj forms form)))))))))
+
+(defn named-class
+  "The :name among the options of a gen-class or gen-interface, if there is one."
+  [options]
+  (when (even? (count options))
+    (:name (apply hash-map options))))
+
+(defn named-classes-of-file
+  "Map of class file -> namespace path, for the classes this source file names itself."
+  [file]
+  (let [forms (read-forms file)
+        ns-form (first (filter #(and (seq? %) (= 'ns (first %))) forms))
+        from-ns (for [clause (rest ns-form)
+                      :when (and (seq? clause) (= :gen-class (first clause)))]
+                  (named-class (rest clause)))
+        from-body (for [form forms
+                        :when (and (seq? form)
+                                   (contains? #{{'gen-class 'gen-interface 'clojure.core/gen-class 'clojure.core/gen-interface}}
+                                              (first form)))]
+                    (named-class (rest form)))]
+    (when (symbol? (second ns-form))
+      (into {{}}
+            (for [class-name (concat from-ns from-body) :when class-name]
+              [(str (str/replace (str class-name) "." "/") ".class") (resource-path (second ns-form))])))))
+
+(defn named-classes
+  "Map of class file -> namespace path, for every class a first-party source file names."
+  [src-dirs]
+  (into {{}}
+        (for [dir src-dirs
+              file (file-seq (io/file dir))
+              :when (and (.isFile file) (re-find #"\\.cljc?$" (.getName file)))]
+          (named-classes-of-file file))))
+
+(defn owner
+  "The path of the namespace a class file belongs to, or nil if it cannot be told."
+  [file namespaces named]
+  (or (named file)
+      (->> namespaces
+           (filter #(belongs-to? file %))
+           (map :path)
+           (sort-by count)
+           last)))
+
+(defn source-paths
+  "The path, without extension, of every Clojure source file under dir."
+  [dir]
+  (let [root (.toPath (io/file dir))]
+    (for [file (file-seq (io/file dir))
+          :when (and (.isFile file) (re-find #"\\.cljc?$" (.getName file)))]
+      (-> (str (.relativize root (.toPath file)))
+          (str/replace java.io.File/separator "/")
+          (str/replace #"\\.cljc?$" "")))))
+
+(defn delete-provided-classes!
+  "Delete from dir the class files that belong to a provided namespace. Returns how many.
+  kept-src-dir and provided-src-dir hold the first-party sources, kept and provided."
+  [dir kept-src-dir provided-src-dir]
+  (let [provided (into (set (map resource-path provided-namespaces)) (source-paths provided-src-dir))
+        provided-namespaces (ns-paths-with-fn-paths provided)
+        files (vec (class-files dir))
+        ;; A provided namespace counts as present even if its loader class is not there.
+        namespaces (ns-paths-with-fn-paths (into provided (namespaces-present files)))
+        named (named-classes [kept-src-dir provided-src-dir])
+        ;; Few files are anywhere near a provided namespace; only those need an owner found.
+        near-provided? (fn [file] (or (contains? named file) (some #(belongs-to? file %) provided-namespaces)))
+        doomed (vec (filter #(and (near-provided? %) (contains? provided (owner % namespaces named))) files))]
+    (doseq [file doomed]
+      (io/delete-file (io/file dir file)))
+    ;; Directories left empty would become entries of the jar.
+    (doseq [directory (reverse (sort (filter #(.isDirectory %) (file-seq (io/file dir)))))]
+      (when (empty? (.list directory))
+        (.delete directory)))
+    (count doomed)))
 
 (defn list-jars
   "List all JAR files in a directory, returning relative paths."
@@ -132,8 +298,8 @@ def generate_build_script(
           all-uber-jars (list-jars "uber-libs")
           ;; Filter out provided JARs from uber-libs
           uber-jars (filter-provided-jars all-uber-jars provided-jar-prefixes)
-          ;; Include provided-src in compile classpath so transitive deps resolve,
-          ;; but only compile src-dirs (not provided-src)
+          ;; provided-src is on the compile classpath so that the provided namespaces can be
+          ;; loaded. Loading one compiles it too; its classes are deleted again below.
           compile-cp (vec (concat ["src" "provided-src"] [class-dir] compile-jars))
           ;; Construct basis maps with required structure
           ;; compile-clj uses :classpath-roots
@@ -156,8 +322,8 @@ def generate_build_script(
 
       ;; AOT compile main namespace (Clojure transitively compiles all required namespaces)
       ;; Note: compile-clj forks a subprocess, so we must provide :java-cmd
-      ;; Note: provided-src is on compile classpath but NOT in src-dirs,
-      ;; so its namespaces won't be compiled (only resolved during require)
+      ;; Note: provided-src is on the compile classpath but not in :src-dirs. That keeps its
+      ;; source files out of the jar; the namespaces in it are still compiled when loaded.
       (println "Compiling" (str main-ns "..."))
       (b/compile-clj {{:basis compile-basis
                        :src-dirs ["src"]
@@ -165,14 +331,19 @@ def generate_build_script(
                        :ns-compile [main-ns]
                        :java-cmd java-cmd}})
 
+      ;; The compile also wrote the classes of the provided namespaces it loaded.
+      (when (seq provided-namespaces)
+        (println "Provided namespaces:" (count provided-namespaces)
+                 "- class files left out:" (delete-provided-classes! class-dir "src" "provided-src")))
+
       ;; Build uberjar with runtime classpath (excludes provided deps)
       (println "Building uberjar" (str uber-file "..."))
-      (println "Exclusion patterns:" (count exclusion-patterns) "patterns")
       (b/uber {{:basis uber-basis
                 :class-dir class-dir
                 :uber-file uber-file
                 :main main-class
-                ;; Exclude provided namespace classes and LICENSE files
+                ;; LICENSE files only. These patterns are applied to the contents of the
+                ;; dependency JARs too, so nothing about namespaces belongs here.
                 :exclude exclusion-patterns}})
 
       ;; Clean up classes directory
