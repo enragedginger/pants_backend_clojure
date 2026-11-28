@@ -692,3 +692,139 @@ def test_unusable_clj_kondo_result_raises(rule_runner: RuleRunner, exit_code: in
     assert "example.clj" in message
     assert f"exit code {exit_code}" in message
     assert "canned stderr" in message
+
+
+# -----------------------------------------------------------------------------------------------
+# `.cljc` files: only what the JVM reads
+#
+# clj-kondo reads a `.cljc` file once as Clojure and once as ClojureScript, and marks what it
+# reports with `lang`. This backend builds for the JVM, so the ClojureScript reading is left out.
+# -----------------------------------------------------------------------------------------------
+
+
+def test_cljc_requires_of_the_cljs_branch_are_left_out(rule_runner: RuleRunner) -> None:
+    analysis = analyze_files(
+        rule_runner,
+        {
+            "split.cljc": "(ns split (:require #?(:clj [jvm.only :as j] :cljs [cljs.only :as c]) [both.langs :as b]))\n",
+            "clj_branch.cljc": "(ns clj-branch #?(:clj (:require [jvm.only :as j])))\n",
+            "cljs_branch.cljc": "(ns cljs-branch #?(:cljs (:require [cljs.only :as c])))\n",
+            "default_branch.cljc": "(ns default-branch (:require #?(:default [default.only :as d])))\n",
+            "body.cljc": "(ns body)\n#?(:cljs (require '[cljs.body :as cb]) :clj (require '[jvm.body :as jb]))\n",
+        },
+    )
+
+    assert analysis.requires == FrozenDict(
+        {
+            "split.cljc": ("both.langs", "jvm.only"),
+            "clj_branch.cljc": ("jvm.only",),
+            "default_branch.cljc": ("default.only",),
+            "body.cljc": ("jvm.body",),
+        }
+    )
+
+
+def test_cljc_require_macros_is_not_a_jvm_require(rule_runner: RuleRunner) -> None:
+    """`:require-macros` is ClojureScript's; on the JVM a macro namespace is an ordinary require.
+
+    The second file is the usual way to ship macros with a `.cljc` namespace: it requires its
+    own macros, for ClojureScript only.
+    """
+    analysis = analyze_files(
+        rule_runner,
+        {
+            "uses_macros.cljc": "(ns uses-macros #?(:cljs (:require-macros [macro.ns :as m])))\n",
+            "my/macros.cljc": "(ns my.macros #?(:cljs (:require-macros [my.macros])))\n(defmacro twice [x] `(do ~x ~x))\n",
+        },
+    )
+
+    assert analysis.requires == FrozenDict({})
+    assert analysis.namespaces == FrozenDict({"uses_macros.cljc": "uses-macros", "my/macros.cljc": "my.macros"})
+
+
+def test_cljc_unconditional_require_and_import_are_reported_once(rule_runner: RuleRunner) -> None:
+    analysis = analyze_files(
+        rule_runner,
+        {"uncond.cljc": "(ns uncond (:require [clojure.string :as str]) (:import (java.util Date)))\n"},
+    )
+
+    assert analysis.requires == FrozenDict({"uncond.cljc": ("clojure.string",)})
+    assert analysis.imports == FrozenDict({"uncond.cljc": ("java.util.Date",)})
+    assert analysis.namespace_definitions == FrozenDict({"uncond.cljc": ("uncond",)})
+
+
+def test_cljc_imports_of_the_cljs_branch_are_left_out(rule_runner: RuleRunner) -> None:
+    """Google Closure imports look like Java classes to clj-kondo."""
+    analysis = analyze_files(
+        rule_runner,
+        {"imports.cljc": "(ns imports #?(:clj (:import (java.util Date)) :cljs (:import [goog.date DateTime] (goog Uri))))\n"},
+    )
+
+    assert analysis.imports == FrozenDict({"imports.cljc": ("java.util.Date",)})
+
+
+def test_cljc_namespace_named_per_language(rule_runner: RuleRunner) -> None:
+    """A file may name its namespace differently per language; the JVM's name is the one it has."""
+    analysis = analyze_files(
+        rule_runner,
+        {
+            "diff_ns.cljc": "(ns #?(:clj diff-ns.jvm :cljs diff-ns.js))\n",
+            "cljs_only.cljc": "#?(:cljs (ns cljs-only.core))\n",
+        },
+    )
+
+    assert analysis.namespaces == FrozenDict({"diff_ns.cljc": "diff-ns.jvm"})
+    assert analysis.namespace_definitions == FrozenDict({"diff_ns.cljc": ("diff-ns.jvm",)})
+
+
+@pytest.mark.parametrize("features", ["[:cljs]", "[:clj]"])
+def test_user_config_cannot_turn_the_clojure_reading_off(rule_runner_with_user_config: RuleRunner, features: str) -> None:
+    """`:cljc {:features ...}` in the user's config chooses which languages clj-kondo reads `.cljc` as.
+
+    With `[:cljs]` it reports nothing for Clojure, which would leave every `.cljc` file with no
+    namespace and no requires. The rule asks for the Clojure reading itself, whatever the config says.
+    (This is the test that needs the inline `:cljc {:features ^:replace [:clj]}`; the tests
+    above pass with it alone or with the filter on `lang` alone.)
+    """
+    files = {
+        ".clj-kondo/config.edn": f"{{:cljc {{:features {features}}}}}",
+        "split.cljc": "(ns split (:require #?(:clj [jvm.only :as j] :cljs [cljs.only :as c]) [both.langs :as b]))\n",
+    }
+
+    analysis = analyze_files(rule_runner_with_user_config, files, sources=["split.cljc"])
+
+    assert analysis.namespaces == FrozenDict({"split.cljc": "split"})
+    assert analysis.requires == FrozenDict({"split.cljc": ("both.langs", "jvm.only")})
+
+
+def test_entries_marked_cljs_are_left_out(rule_runner: RuleRunner) -> None:
+    """Without `lang` (a `.clj` file) or with `clj`, an entry counts; with `cljs` it does not."""
+    stdout = json.dumps(
+        {
+            "analysis": {
+                "namespace-definitions": [
+                    {"filename": "a.clj", "name": "a"},
+                    {"filename": "b.cljc", "name": "b.jvm", "lang": "clj"},
+                    {"filename": "b.cljc", "name": "b.js", "lang": "cljs"},
+                ],
+                "namespace-usages": [
+                    {"filename": "a.clj", "from": "a", "to": "plain.dep"},
+                    {"filename": "b.cljc", "from": "b.jvm", "to": "jvm.dep", "lang": "clj"},
+                    {"filename": "b.cljc", "from": "b.js", "to": "cljs.dep", "lang": "cljs"},
+                ],
+                "java-class-usages": [
+                    {"filename": "a.clj", "class": "java.util.Date", "import": True, "lang": "clj"},
+                    {"filename": "a.clj", "class": "java.util.UUID", "import": True},
+                    {"filename": "b.cljc", "class": "java.io.File", "import": True, "lang": "clj"},
+                    {"filename": "b.cljc", "class": "goog.Uri", "import": True, "lang": "cljs"},
+                ],
+            }
+        }
+    ).encode()
+
+    analysis = _analyze_with_canned_result(rule_runner, exit_code=0, stdout=stdout)
+
+    assert analysis.namespaces == FrozenDict({"a.clj": "a", "b.cljc": "b.jvm"})
+    assert analysis.namespace_definitions == FrozenDict({"a.clj": ("a",), "b.cljc": ("b.jvm",)})
+    assert analysis.requires == FrozenDict({"a.clj": ("plain.dep",), "b.cljc": ("jvm.dep",)})
+    assert analysis.imports == FrozenDict({"a.clj": ("java.util.Date", "java.util.UUID"), "b.cljc": ("java.io.File",)})

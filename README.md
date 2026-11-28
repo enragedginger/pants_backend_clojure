@@ -160,6 +160,10 @@ clojure_sources(
 )
 ```
 
+The dependencies of a `.cljc` file are those Clojure on the JVM would load. Anything inside
+a `#?(:cljs ...)` branch (requires, imports, `:require-macros`) is not a dependency. The same
+holds for `.cljc` files in `clojure_test` targets. `.cljs` files are not accepted in `sources`.
+
 ### `clojure_test` / `clojure_tests`
 
 Test files using `clojure.test`.

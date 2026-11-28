@@ -58,9 +58,26 @@ class ClojureNamespaceAnalysisRequest:
     snapshot: Snapshot  # Source files to analyze (includes paths and digest)
 
 
+def _read_by_clojure(entry: dict) -> bool:
+    """Whether an entry of clj-kondo's analysis describes the file as Clojure on the JVM reads it.
+
+    clj-kondo can read a `.cljc` file as Clojure and as ClojureScript, and reports each reading
+    with `"lang": "clj"` or `"lang": "cljs"`: what is inside `#?(:cljs ...)`, a `:require-macros`
+    clause included, appears only with `cljs`, and anything outside a reader conditional appears
+    with both. For a `.clj` file, namespace definitions and usages carry no `lang`, while Java
+    class usages carry `clj`.
+
+    The rule asks clj-kondo for the Clojure reading alone (see the process's `--config`), so
+    this is a second guard: nothing marked for another language is taken for JVM code.
+    """
+    return entry.get("lang", "clj") == "clj"
+
+
 @dataclass(frozen=True)
 class ClojureNamespaceAnalysis:
-    """Result of clj-kondo analysis on Clojure source files.
+    """Result of clj-kondo analysis on Clojure source files, as Clojure on the JVM reads them.
+
+    What a `.cljc` file declares, requires or imports for ClojureScript alone is left out.
 
     All file paths are relative paths matching those in the input Snapshot.
     """
@@ -68,8 +85,7 @@ class ClojureNamespaceAnalysis:
     # Maps file path -> namespace name. One name per file: the last one the file declares.
     namespaces: FrozenDict[str, str]
     # Maps file path -> every namespace the file declares with an `ns` form, in file order. A
-    # `.cljc` file's ns form counts once, though clj-kondo reports it for clj and for cljs. A file
-    # with no `ns` form has no entry (`in-ns` is not reported by clj-kondo).
+    # file with no `ns` form has no entry (`in-ns` is not reported by clj-kondo).
     namespace_definitions: FrozenDict[str, tuple[str, ...]]
     # Maps file path -> tuple of required namespaces
     requires: FrozenDict[str, tuple[str, ...]]
@@ -129,6 +145,11 @@ async def clojure_namespace_analysis_process(
     # code does, and Pants only caches a process that exits 0: with the linters on, the analysis
     # of most files would be recomputed after every pantsd restart and on every CI run. The
     # analysis does not depend on the linters.
+    #
+    # `:cljc {:features [:clj]}` has clj-kondo read `.cljc` files as Clojure only. By default it
+    # reads them as ClojureScript too, and the user's config can make it read them as
+    # ClojureScript alone, which would leave nothing for `_read_by_clojure` to keep. `^:replace`
+    # again, so that the user's list is not merged in.
     return ClojureNamespaceAnalysisProcess(
         Process(
             argv=[
@@ -136,7 +157,7 @@ async def clojure_namespace_analysis_process(
                 "--lint",
                 *request.snapshot.files,
                 "--config",
-                "{:linters ^:replace {} :output {:analysis {:java-class-usages true} :format :json}}",
+                "{:linters ^:replace {} :cljc {:features ^:replace [:clj]} :output {:analysis {:java-class-usages true} :format :json}}",
             ],
             input_digest=input_digest,
             description=f"Analyze {pluralize(len(request.snapshot.files), 'Clojure file')} with clj-kondo",
@@ -210,17 +231,17 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
     requires_dict: dict[str, list[str]] = {}
     imports_dict: dict[str, list[str]] = {}
 
-    for ns_def in analysis.get("namespace-definitions", []):
+    for ns_def in filter(_read_by_clojure, analysis.get("namespace-definitions", [])):
         # clj-kondo returns paths relative to working directory
         path = ns_def["filename"]
         namespaces[path] = ns_def["name"]
         definitions.setdefault(path, {})[ns_def["name"]] = None
 
-    for ns_usage in analysis.get("namespace-usages", []):
+    for ns_usage in filter(_read_by_clojure, analysis.get("namespace-usages", [])):
         path = ns_usage["filename"]
         requires_dict.setdefault(path, []).append(ns_usage["to"])
 
-    for java_usage in analysis.get("java-class-usages", []):
+    for java_usage in filter(_read_by_clojure, analysis.get("java-class-usages", [])):
         if java_usage.get("import"):
             path = java_usage["filename"]
             imports_dict.setdefault(path, []).append(java_usage["class"])
