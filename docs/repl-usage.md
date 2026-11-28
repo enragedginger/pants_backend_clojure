@@ -36,7 +36,21 @@ pants repl --shell=nrepl projects/example/project-a/src:java17
 Features:
 - Starts nREPL server on port 7888 (configurable)
 - For editor integration (Calva, CIDER, Cursive, etc.)
-- Configure port: `--nrepl-port=<port>`
+- Configure port: `--nrepl-port=<port>`; with `--nrepl-port=0` nREPL takes a free port
+- Writes the port to `.nrepl-port` in the build root, where editors look for a running
+  server, and removes the file when the server ends (Ctrl-C). Keep `.nrepl-port` out of
+  version control. A server that is killed outright leaves the file behind; so does one
+  started while another is running, when the second ends first.
+- Prints one line when it is ready:
+  `nREPL server started on port 7888 on host localhost - nrepl://localhost:7888`
+- The server is started by nREPL's own command line (`nrepl.cmdline`), so nREPL's config
+  files are read as they are outside Pants: `.nrepl.edn` in the build root and
+  `~/.nrepl/nrepl.edn`. The host and port that Pants passes take precedence over theirs.
+
+**nREPL runs any code it is sent, and does not ask who is sending it.** It binds to
+`127.0.0.1` by default, so only programs on your own machine can reach it. With
+`--nrepl-host` set to anything else (`0.0.0.0`, the machine's address), everyone who can
+reach that address on the network can run code as you.
 
 ### Rebel Readline REPL (Enhanced)
 

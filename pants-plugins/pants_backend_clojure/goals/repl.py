@@ -85,22 +85,6 @@ def _prepare_repl_for_workspace(argv: Iterable[str], env: dict[str, str], jdk: J
     return prefixed_argv, prefixed_env
 
 
-def _build_nrepl_start_code(host: str, port: int) -> str:
-    """Build the Clojure form that starts the nREPL server and blocks forever.
-
-    The startup message reads the bound port from the server's :port slot rather
-    than echoing the configured value: when the configured port is 0 the OS picks
-    an ephemeral port, and only the server map knows which one it got.
-    """
-    return (
-        f"(require (quote nrepl.server)) "
-        f'(let [server (nrepl.server/start-server :bind "{host}" :port {port})] '
-        f"(println server) "
-        f'(println (str "nREPL server started on port " (:port server))) '
-        f"@(promise))"  # Block forever
-    )
-
-
 class ClojureReplSubsystem(Subsystem):
     """Configuration for Clojure REPL behavior."""
 
@@ -138,12 +122,20 @@ class NReplSubsystem(Subsystem):
 
     port = IntOption(
         default=7888,
-        help=("Port for nREPL server to bind to. Use 0 to let the OS pick a free ephemeral port; the chosen port is printed on startup."),
+        help=(
+            "Port for nREPL server to bind to. Use 0 to let the OS pick a free ephemeral port.\n\n"
+            "The port in use is printed on startup and written to `.nrepl-port` in the build root, which is where "
+            "editors look for it. The file is removed when the server ends."
+        ),
     )
 
     host = StrOption(
         default="127.0.0.1",
-        help="Host for nREPL server to bind to.",
+        help=(
+            "Host for nREPL server to bind to.\n\n"
+            "nREPL runs whatever code it is sent and asks nobody who is sending it. Bound to anything but the "
+            "loopback address, it lets every machine that can reach this one run code as you."
+        ),
     )
 
 
@@ -446,10 +438,6 @@ async def create_nrepl_request(
         ),
     )
 
-    # Build nREPL server startup command
-    port = nrepl_subsystem.port
-    host = nrepl_subsystem.host
-
     # Source roots are added to classpath so Clojure can find source files
     classpath_entries = [
         *sorted(setup.source_roots),
@@ -457,13 +445,20 @@ async def create_nrepl_request(
         *nrepl_classpath.classpath_entries(),
     ]
 
-    nrepl_start_code = _build_nrepl_start_code(host, port)
-
+    # The server is started by nREPL's own command line. Unlike `nrepl.server/start-server`, it
+    # writes the port to `.nrepl-port` in the directory it runs in, which is the build root and
+    # where editors look for it, and removes the file when it ends. It prints one line, in the
+    # form editors read the port from; with port 0 that line and the file have the port nREPL
+    # was given. Host and port are arguments to it, and not text in a Clojure form.
     argv = [
         *setup.jdk.args(bash, classpath_entries),
         "clojure.main",
-        "-e",
-        nrepl_start_code,
+        "-m",
+        "nrepl.cmdline",
+        "--bind",
+        nrepl_subsystem.host,
+        "--port",
+        str(nrepl_subsystem.port),
     ]
 
     # Prepare for run_in_workspace=True by prefixing JDK/coursier paths with {chroot}/

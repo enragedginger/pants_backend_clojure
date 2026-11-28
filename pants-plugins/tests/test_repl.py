@@ -21,7 +21,6 @@ from pants_backend_clojure.goals.repl import (
     ClojureNRepl,
     ClojureRebelRepl,
     ClojureRepl,
-    _build_nrepl_start_code,
     _jdk_requests_for,
     _newest_jdk,
     _prepare_repl_for_workspace,
@@ -551,28 +550,6 @@ def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None
     assert env["COURSIER_CACHE"] == ".cache/0f3a9c/jdk"
 
 
-def test_nrepl_start_code_binds_configured_host_and_port() -> None:
-    """Test that the nREPL startup form passes the configured host and port through."""
-    code = _build_nrepl_start_code("127.0.0.1", 7888)
-
-    assert '(nrepl.server/start-server :bind "127.0.0.1" :port 7888)' in code
-
-
-def test_nrepl_start_code_reports_actual_bound_port() -> None:
-    """Test that the startup message reports the port the server actually bound.
-
-    With port 0 the OS auto-selects an ephemeral port, so the message must read
-    the bound port from the server's :port slot at runtime instead of echoing
-    the configured value (which would print "started on port 0").
-    """
-    code = _build_nrepl_start_code("127.0.0.1", 0)
-
-    # The message must be built from the server map's :port slot...
-    assert '(str "nREPL server started on port " (:port server))' in code
-    # ...not interpolated from the configured port value.
-    assert "started on port 0" not in code
-
-
 # NOTE: No test requests the Rebel Readline REPL. Coursier hangs fetching
 # com.bhauman:rebel-readline in the test environment (the nREPL jar, also on Clojars, fetches
 # fine; see test_repl_nrepl_load_resolve_sources). Rebel can be tried by hand with:
@@ -866,14 +843,46 @@ def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
 
     request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
 
-    # Starts an nREPL server through clojure.main, with the nREPL jar on the classpath.
-    assert request.args[-3:-1] == ("clojure.main", "-e")
-    assert "nrepl.server/start-server" in request.args[-1]
+    # Starts an nREPL server by nREPL's own command line, with the nREPL jar on the classpath.
+    assert request.args[-7:] == ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "7888")
     classpath = request.args[request.args.index("-cp") + 1].split(":")
     assert any("nrepl" in entry and entry.endswith(".jar") for entry in classpath)
     assert request.run_in_workspace is True
     # load_resolve_sources is on by default: project_b comes along with the requested project_a.
     assert {"project_a", "project_b"} <= set(classpath)
+
+
+def test_nrepl_host_and_port_are_arguments_of_nrepls_own_command_line(rule_runner: RuleRunner) -> None:
+    """The server is started by `nrepl.cmdline`, which is what writes `.nrepl-port` for editors to find.
+
+    Host and port are arguments to it, each as it was given: with port 0 it is nREPL that takes
+    a free port and says which, in what it prints and in that file. Nothing of either is
+    written into Clojure code, so a host is whatever the user typed and nothing more.
+    """
+    write_clojure_project(
+        rule_runner,
+        {
+            "app/BUILD": "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])",
+            "app/app.clj": "(ns app)\n",
+        },
+    )
+    host = 'odd") (System/exit 1) ("'
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+            "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']",
+            f"--nrepl-host={host}",
+            "--nrepl-port=0",
+        ],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    tgt = rule_runner.get_target(Address(spec_path="app", target_name="lib", relative_file_path="app.clj"))
+
+    request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
+
+    assert request.args[-7:] == ("clojure.main", "-m", "nrepl.cmdline", "--bind", host, "--port", "0")
+    assert request.run_in_workspace is True
 
 
 # -----------------------------------------------------------------------------------------------
