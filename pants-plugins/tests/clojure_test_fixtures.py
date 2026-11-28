@@ -9,6 +9,7 @@ import hashlib
 import io
 import zipfile
 from collections.abc import Iterable, Mapping
+from typing import Any
 
 from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
@@ -616,7 +617,14 @@ def local_jar_artifacts(
     return files
 
 
-def deploy_jar_rule_runner(*, extra_rules: Iterable = (), extra_target_types: Iterable = (), options: Iterable[str] = ()) -> RuleRunner:
+def deploy_jar_rule_runner(
+    *,
+    extra_rules: Iterable = (),
+    extra_target_types: Iterable = (),
+    options: Iterable[str] = (),
+    bootstrap_args: Iterable[str] = (),
+    objects: Mapping[str, Any] | None = None,
+) -> RuleRunner:
     """A RuleRunner that builds `clojure_deploy_jar` targets as a user's Pants would.
 
     Dependency inference is registered, so Clojure targets depend on the Clojure runtime and on
@@ -625,6 +633,8 @@ def deploy_jar_rule_runner(*, extra_rules: Iterable = (), extra_target_types: It
 
     `extra_rules` and `extra_target_types` add to what is registered, for a test that needs
     another backend's targets (resources, say). `options` are further Pants options.
+    `bootstrap_args` are options that Pants has to have before it starts, such as `pants_ignore`,
+    and `objects` are names for BUILD files besides the target types, such as `jvm_exclude`.
     """
     # Imported here so that the many test files that never build a jar do not load every goal.
     from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
@@ -637,6 +647,8 @@ def deploy_jar_rule_runner(*, extra_rules: Iterable = (), extra_target_types: It
     from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
 
     rule_runner = RuleRunner(
+        bootstrap_args=bootstrap_args,
+        objects=dict(objects or {}),
         target_types=[
             ClojureSourceTarget,
             ClojureSourcesGeneratorTarget,
