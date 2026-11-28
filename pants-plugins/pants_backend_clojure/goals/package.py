@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import logging
+import os
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -20,14 +21,9 @@ from pants.core.target_types import (
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.core.util_rules.stripped_source_files import strip_source_roots
 from pants.engine.addresses import Address, Addresses
-from pants.engine.fs import (
-    EMPTY_DIGEST,
-    CreateDigest,
-    Digest,
-    FileContent,
-)
+from pants.engine.fs import EMPTY_DIGEST, AddPrefix, Digest
 from pants.engine.internals.graph import resolve_coarsened_targets, transitive_targets
-from pants.engine.intrinsics import create_digest, get_digest_contents
+from pants.engine.intrinsics import add_prefix
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import CoarsenedTarget, CoarsenedTargets, TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
@@ -329,7 +325,10 @@ async def _deploy_jar_classpaths(
 
 
 async def _built_package(result: ToolsBuildUberjarResult, output_filename: str, reproducible: bool) -> BuiltPackage:
-    """The jar tools.build wrote, under the name the target asks for.
+    """The jar tools.build wrote, at the path the target asks for.
+
+    tools.build wrote it under its final name; here it is moved into its directory, which is a
+    matter of digests and does not bring the jar's bytes into this process.
 
     With `[jvm].reproducible_jars` it is first put through Pants' `strip_jar`, as Pants' own
     `deploy_jar` is: entries sorted by name, their times set to one fixed moment, and the
@@ -341,19 +340,11 @@ async def _built_package(result: ToolsBuildUberjarResult, output_filename: str, 
         jar_digest = await strip_jar(
             **implicitly(StripJarRequest(digest=jar_digest, filenames=(result.jar_path,), remote_cache_eligible=False))
         )
-    if result.jar_path == output_filename:
-        final_digest = jar_digest
-    else:
-        # Read the JAR contents and write with new name
-        jar_contents = await get_digest_contents(jar_digest)
-        if not jar_contents:
-            raise Exception("tools.build produced no output")
-        final_digest = await create_digest(
-            CreateDigest([FileContent(output_filename, jar_contents[0].content)]),
-        )
-
+    directory = os.path.dirname(output_filename)
+    if directory:
+        jar_digest = await add_prefix(AddPrefix(jar_digest, directory))
     return BuiltPackage(
-        digest=final_digest,
+        digest=jar_digest,
         artifacts=(BuiltPackageArtifact(relpath=output_filename),),
     )
 
@@ -458,6 +449,7 @@ async def package_clojure_deploy_jar(
                 provided_namespaces=(),
                 jdk=field_set.jdk,
                 aot=False,
+                jar_name=os.path.basename(output_filename),
                 third_party_jars=classpaths.third_party_jars,
                 jar_order=classpaths.jar_order,
                 left_out_jars=classpaths.left_out_jars,
@@ -600,6 +592,7 @@ async def package_clojure_deploy_jar(
             provided_namespaces=provided_namespaces,
             provided_jar_namespaces=provided_jar_namespaces,
             direct_linking=field_set.direct_linking.value,
+            jar_name=os.path.basename(output_filename),
             jdk=field_set.jdk,
             third_party_jars=classpaths.third_party_jars,
             jar_order=classpaths.jar_order,

@@ -83,13 +83,28 @@ def test_generate_build_script() -> None:
     # Check that key elements are present
     assert "(ns build" in script
     assert "clojure.tools.build.api" in script
-    assert "main-ns 'my.app.core" in script
+    assert '(def main-ns (symbol "my.app.core"))' in script
     assert 'class-dir "classes"' in script
     assert 'uber-file "app.jar"' in script
     assert 'java-cmd "/path/to/java"' in script
     assert "(b/compile-clj" in script
     assert ":java-cmd java-cmd" in script
     assert "(b/uber" in script
+
+
+def test_build_script_takes_what_it_is_given_as_data_not_code() -> None:
+    """A namespace or a file name with a quote or a parenthesis in it stays a string in the script."""
+    script = generate_build_script(
+        main_ns='my.app") (System/exit 1) ("',
+        java_cmd='/path/with "quotes"/java',
+        uber_file='out/my "app".jar',
+        compile_jvm_options=('-Dgreeting="hello there"',),
+    )
+
+    assert r"""(def main-ns (symbol "my.app\") (System/exit 1) (\""))""" in script
+    assert r"""(def java-cmd "/path/with \"quotes\"/java")""" in script
+    assert r"""(def uber-file "out/my \"app\".jar")""" in script
+    assert r"""(def compile-java-opts ["-Dgreeting=\"hello there\""])""" in script
 
 
 def test_build_script_names_the_jars_in_the_order_given() -> None:
@@ -153,7 +168,7 @@ def test_generate_build_script_custom_values() -> None:
         uber_file="server.jar",
     )
 
-    assert "main-ns 'com.example.server" in script
+    assert '(def main-ns (symbol "com.example.server"))' in script
     assert 'class-dir "target/classes"' in script
     assert 'uber-file "server.jar"' in script
     assert 'java-cmd "/custom/java"' in script

@@ -331,6 +331,26 @@ pants --level=debug package //path/to:my_deploy_jar
 
 You'll see messages from tools.build about compilation and packaging progress.
 
+### A Build That Fails to Compile, or Never Finishes
+
+When the compile fails, the message ends with the compiler's error and a line such as
+`working dir preserved: __tmp/compile-clj1234`. That directory is inside the sandbox Pants ran
+the build in, which is removed afterwards. To look at it, keep the sandbox:
+
+```bash
+pants --keep-sandboxes=on_failure package //path/to:my_deploy_jar
+```
+
+Compiling a namespace runs its top-level forms, and those of every namespace it requires. One
+that never returns (it starts a server, or waits for input) would hold the build up for ever,
+so a build is stopped after ten minutes. Move such a form into a function that `-main` calls.
+For an application that is simply large, raise the limit:
+
+```toml
+[clojure-tools-build]
+timeout = 1800  # seconds; the default is 600
+```
+
 ## Provided Dependencies
 
 When using `provided` dependencies (dependencies available at runtime but not bundled in the JAR):
