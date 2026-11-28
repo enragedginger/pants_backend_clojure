@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from collections import defaultdict
 from dataclasses import dataclass
 
 from pants.build_graph.address import ResolveError
@@ -98,10 +99,10 @@ async def infer_clojure_source_dependencies(
     symbol_mapping: SymbolMapping,
     clojure_mapping: ClojureNamespaceMapping,
 ) -> InferredDependencies:
-    """Infer dependencies for a Clojure source or test file from its :require and :import forms.
+    """Infer dependencies for a Clojure source or test file from what it requires and names.
 
-    Required namespaces and imported Java classes are extracted with clj-kondo, then resolved
-    to target dependencies.
+    Required namespaces and the Java classes the file names, imported or not, are extracted with
+    clj-kondo, then resolved to target dependencies.
     """
     field_set = request.field_set
 
@@ -122,7 +123,7 @@ async def infer_clojure_source_dependencies(
     if not source_files.files:
         return InferredDependencies([])
 
-    # Analyze source file using clj-kondo to extract requires and imports
+    # Analyze source file using clj-kondo to extract requires and Java classes
     # Pants will memoize this by Snapshot digest for incremental builds
     namespace_analysis = await analyze_clojure_namespaces(
         ClojureNamespaceAnalysisRequest(source_files.snapshot),
@@ -132,9 +133,16 @@ async def infer_clojure_source_dependencies(
     # Get the file path to look up in analysis results
     file_path = source_files.files[0]
 
-    # Get required Clojure namespaces and imported Java classes from analysis
+    # Get required Clojure namespaces and Java classes from analysis.
+    #
+    # A nested class is looked up as the class that encloses it, `com.acme.Outer` for
+    # `com.acme.Outer$Inner`: Pants maps a first-party Java file by its top-level types, and the
+    # nested class is in the same file (and the same JAR) as its outer class.
     required_namespaces = set(namespace_analysis.requires.get(file_path, ()))
-    imported_classes = set(namespace_analysis.imports.get(file_path, ()))
+    # Class to look up -> the names the file gave for it or for classes nested in it.
+    java_classes: defaultdict[str, set[str]] = defaultdict(set)
+    for written in namespace_analysis.java_classes.get(file_path, ()):
+        java_classes[written.split("$", 1)[0]].add(written)
 
     dependencies: OrderedSet[Address] = OrderedSet()
 
@@ -161,23 +169,26 @@ async def infer_clojure_source_dependencies(
         if maybe_disambiguated:
             dependencies.add(maybe_disambiguated)
 
-    # Handle Java class imports using SymbolMapping
-    for class_name in imported_classes:
+    # Handle Java classes using SymbolMapping
+    for class_name in sorted(java_classes):
         # Query symbol mapping for this class
         # This handles both first-party Java sources and third-party artifacts.
-        # JDK classes are looked up like any other, as in the Java backend. They normally have no
-        # owner; an artifact whose packages cover a JDK package (group `javax`, say) will own
-        # them. They must not be skipped by package prefix, because `javax.` is also home to
-        # third-party artifacts (servlet, inject, annotation, ...).
+        # Most classes a file names have no owner and match nothing: the JDK's, Clojure's own,
+        # and the records and types of first-party Clojure namespaces. They are looked up like
+        # any other, as in the Java backend; an artifact whose packages cover a JDK package
+        # (group `javax`, say) will own them. They must not be skipped by package prefix, because
+        # `javax.` is also home to third-party artifacts (servlet, inject, annotation, ...).
         symbol_matches = symbol_mapping.addresses_for_symbol(class_name, my_resolve)
 
         # Flatten matches from all namespaces and add to dependencies
         for matches in symbol_matches.values():
+            nested = sorted(java_classes[class_name] - {class_name})
+            as_written = f" (as {', '.join(f'`{name}`' for name in nested)})" if nested else ""
             explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
                 matches,
                 field_set.address,
                 import_reference="class",
-                context=f"The target {field_set.address} imports `{class_name}`",
+                context=f"The target {field_set.address} uses the class `{class_name}`{as_written}",
             )
             maybe_disambiguated = explicitly_provided_deps.disambiguated(matches)
             if maybe_disambiguated:

@@ -60,7 +60,7 @@ def test_requires_and_imports_in_a_comment_block_are_left_out(rule_runner: RuleR
     analysis = analyze(rule_runner, {"example/core.clj": _PROFILED})
 
     assert analysis.requires == FrozenDict({"example/core.clj": ("clojure.string",)})
-    assert analysis.imports == FrozenDict({"example/core.clj": ("java.util.UUID",)})
+    assert analysis.java_classes == FrozenDict({"example/core.clj": ("java.util.UUID",)})
 
 
 def test_comment_block_in_a_cljc_file_is_left_out(rule_runner: RuleRunner) -> None:
@@ -93,7 +93,7 @@ def test_ns_form_in_a_comment_block_does_not_name_the_file(rule_runner: RuleRunn
     assert analysis.namespaces == FrozenDict({"example/core.clj": "example.core"})
     assert analysis.namespace_definitions == FrozenDict({"example/core.clj": ("example.core",)})
     assert analysis.requires == FrozenDict({})
-    assert analysis.imports == FrozenDict({})
+    assert analysis.java_classes == FrozenDict({})
 
 
 _NS_METADATA_SOURCE = _PROFILED.replace("(ns example.core\n", "(ns example.core\n  {:clj-kondo/config '{:skip-comments false}}\n")
@@ -121,7 +121,7 @@ def test_user_config_cannot_bring_comment_blocks_back(rule_runner: RuleRunner, u
     analysis = analyze(rule_runner, {"example/core.clj": source}, user_config=user_config)
 
     assert analysis.requires == FrozenDict({"example/core.clj": ("clojure.string",)})
-    assert analysis.imports == FrozenDict({"example/core.clj": ("java.util.UUID",)})
+    assert analysis.java_classes == FrozenDict({"example/core.clj": ("java.util.UUID",)})
 
 
 _OPTED_IN = "{:config-in-comment {:skip-comments false}}"
