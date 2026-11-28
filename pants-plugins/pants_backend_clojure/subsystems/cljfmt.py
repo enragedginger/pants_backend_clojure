@@ -35,15 +35,15 @@ class Cljfmt(ExternalTool):
     config_discovery = BoolOption(
         default=True,
         help=(
-            "If true, Pants will search for cljfmt config files (.cljfmt.edn, .cljfmt.clj, "
-            "cljfmt.edn, cljfmt.clj) in the project and include them in the formatter sandbox. "
+            "If true, cljfmt runs with the configuration file at the root of the repository: "
+            "`.cljfmt.edn`, `.cljfmt.clj`, `cljfmt.edn` or `cljfmt.clj`."
             "\n\n"
-            "cljfmt will search for configuration files in the current directory and parent "
-            "directories, allowing you to have project-wide or directory-specific formatting rules."
+            "Only a file at the root is used, and it applies to every file that is formatted. "
+            "A config file in a subdirectory is not given to cljfmt and has no effect, so there "
+            "are no rules for one directory alone."
             "\n\n"
-            "Note: If using dotfile configs (.cljfmt.edn or .cljfmt.clj), you may need to tell "
-            "Pants to include them by adding the appropriate pattern to `[GLOBAL].pants_ignore.add` "
-            "in your `pants.toml`, since Pants ignores dotfiles by default."
+            "A config file whose name starts with a dot needs nothing in `[GLOBAL].pants_ignore`: "
+            "Pants ignores directories whose names start with a dot, not files."
         ),
     )
 
