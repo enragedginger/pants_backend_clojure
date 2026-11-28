@@ -61,17 +61,20 @@ class Cljfmt(ExternalTool):
         Raises:
             ValueError: If the platform is not supported.
         """
-        # Map Pants platform names to cljfmt release artifact names
+        # Map Pants platform names to cljfmt release artifact names. These are the platforms
+        # cljfmt publishes a binary for; there is none for Intel Macs.
         platform_mapping = {
             "linux_x86_64": "linux-amd64-static",
             "linux_arm64": "linux-aarch64",
-            "macos_x86_64": "darwin-amd64",
             "macos_arm64": "darwin-aarch64",
         }
 
         platform_str = platform_mapping.get(plat.value)
         if not platform_str:
-            raise ValueError(f"Unsupported platform for cljfmt: {plat.value}. Supported platforms: {', '.join(platform_mapping.keys())}")
+            raise ValueError(
+                f"There is no cljfmt binary for the platform {plat.value}: cljfmt publishes one for "
+                f"{', '.join(platform_mapping.keys())}. To leave formatting out on this platform, set `[cljfmt].skip = true`."
+            )
 
         version = self.version
         return f"https://github.com/weavejester/cljfmt/releases/download/{version}/cljfmt-{version}-{platform_str}.tar.gz"
