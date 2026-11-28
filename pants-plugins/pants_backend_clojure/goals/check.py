@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import signal
 from dataclasses import dataclass
 
 from pants.core.goals.check import CheckRequest, CheckResult, CheckResults
@@ -266,15 +267,30 @@ async def check_clojure_field_set(
         level=LogLevel.DEBUG,
         extra_jvm_options=extra_jvm_args,
         use_nailgun=False,
+        timeout_seconds=clojure_check.timeout,
     )
 
     process = await jvm_process(**implicitly({jvm_proc: JvmProcess}))
     result = await execute_process(process, **implicitly())
+    stderr = result.stderr.decode()
+
+    # A process that runs out of time is killed, and comes back as a failure with the exit code
+    # of a SIGTERM and Pants' "Exceeded timeout" line, which names the process but not what to
+    # do about it. (A JVM that exits by itself never has a negative exit code.)
+    timeout = clojure_check.timeout
+    if timeout is not None and timeout > 0 and result.exit_code == -signal.SIGTERM:
+        stderr = (
+            f"{stderr.rstrip()}\n\n"
+            f"{field_set.address} did not finish loading within {timeout} seconds, so `check` stopped it. "
+            "A form at the top level of the file, or of a namespace it requires, probably never returns: one that "
+            "starts a server, waits for input or sleeps. If the code is only slow to load, raise "
+            "`[clojure-check].timeout`. If the target is not meant to be loaded, set `skip_clojure_check=True` on it.\n"
+        )
 
     return CheckResult(
         exit_code=result.exit_code,
         stdout=result.stdout.decode(),
-        stderr=result.stderr.decode(),
+        stderr=stderr,
         partition_description=str(field_set.address),
     )
 
