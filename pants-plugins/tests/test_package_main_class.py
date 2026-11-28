@@ -382,6 +382,29 @@ def test_gen_class_with_a_constructor_state_and_a_declared_method(rule_runner: R
     assert _warnings(caplog) == []
 
 
+def test_class_name_with_a_dash_is_the_main_class_as_written(rule_runner: RuleRunner) -> None:
+    """`:name my-app.Main` makes `my-app/Main.class`, and the JVM starts a class of that name.
+
+    Only the default name, taken from the namespace, has its dashes turned into underscores.
+    """
+    built = _package(
+        rule_runner,
+        dedent(
+            """\
+            (ns myapp.core
+              (:gen-class :name my-app.Main))
+
+            (defn -main [& args]
+              (println "started under a dashed name"))
+            """
+        ),
+    )
+
+    assert "my-app/Main.class" in built_jar_entries(rule_runner, built)
+    assert _main_class(rule_runner, built) == "my-app.Main"
+    assert _java_jar(rule_runner, built) == "started under a dashed name"
+
+
 def test_main_function_made_by_a_macro_counts(rule_runner: RuleRunner) -> None:
     """The name `-main` is nowhere in the main namespace's source. The class compiled for the function is."""
     built = _package(
