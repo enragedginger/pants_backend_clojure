@@ -112,7 +112,7 @@ def test_lint_with_issues(rule_runner: RuleRunner) -> None:
 
     # Should detect unused binding 'y'
     assert lint_result.exit_code != 0
-    assert "unused" in lint_result.stdout.lower() or "unused" in lint_result.stderr.lower()
+    assert "unused binding y" in lint_result.stdout
 
 
 def test_lint_clean_code(rule_runner: RuleRunner) -> None:
@@ -162,8 +162,7 @@ def test_lint_unresolved_symbol(rule_runner: RuleRunner) -> None:
 
     # Should detect unresolved symbol 'bar'
     assert lint_result.exit_code != 0
-    output = lint_result.stdout + lint_result.stderr
-    assert "unresolved" in output.lower() or "bar" in output.lower()
+    assert "Unresolved symbol: bar" in lint_result.stdout
 
 
 def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
@@ -245,7 +244,8 @@ def test_lint_multiple_files(rule_runner: RuleRunner) -> None:
 
     # Should detect issue in file2.clj (unused binding 'z')
     assert lint_result.exit_code != 0
-    assert "file2.clj" in (lint_result.stdout + lint_result.stderr)
+    assert "file2.clj:4:9: warning: unused binding z" in lint_result.stdout
+    assert "file1.clj:1:5: error: Namespace name does not match file name" in lint_result.stdout
 
 
 _HAS_AN_UNUSED_BINDING = dedent(
@@ -397,8 +397,7 @@ def test_lint_detects_redefined_var(rule_runner: RuleRunner) -> None:
 
     # Should detect redefined var
     assert lint_result.exit_code != 0
-    output = lint_result.stdout + lint_result.stderr
-    assert "redefin" in output.lower() or "my-var" in output
+    assert "redefined var #'example/my-var" in lint_result.stdout
 
 
 def test_lint_with_custom_severity_levels(rule_runner_that_sees_clj_kondo_config: RuleRunner) -> None:
@@ -474,8 +473,7 @@ def test_lint_unused_namespace_in_require(rule_runner: RuleRunner) -> None:
 
     # Should detect unused namespace require
     assert lint_result.exit_code != 0
-    output = lint_result.stdout + lint_result.stderr
-    assert "unused" in output.lower() or "example.util" in output
+    assert "namespace example.util is required but never used" in lint_result.stdout
 
 
 def test_lint_private_function_usage(rule_runner: RuleRunner) -> None:
@@ -523,9 +521,7 @@ def test_lint_invalid_arity(rule_runner: RuleRunner) -> None:
 
     # Should detect arity mismatch
     assert lint_result.exit_code != 0
-    output = lint_result.stdout + lint_result.stderr
-    # clj-kondo reports: "called with X args but expects Y"
-    assert ("args" in output.lower() and "expects" in output.lower()) or "arity" in output.lower()
+    assert "example/takes-two is called with 3 args but expects 2" in lint_result.stdout
 
 
 def test_clj_kondo_args_are_passed_as_options(rule_runner: RuleRunner) -> None:
@@ -605,5 +601,47 @@ def test_clj_kondo_that_was_made_to_print_its_usage_is_not_taken_for_a_clean_lin
 
     message = str(raised.value.wrapped_exceptions[0])
     assert "linted nothing" in message
+    assert "[clj-kondo].args" in message
+    assert args in message
+
+
+def test_skipped_clj_kondo_does_not_look_at_the_rest_of_the_repository(rule_runner: RuleRunner) -> None:
+    """Building what clj-kondo lints against means reading every BUILD file. With `[clj-kondo].skip`
+    none of that is done, so a BUILD file that cannot be read, somewhere else, is no obstacle."""
+    rule_runner.write_files(
+        {
+            "BUILD": "clojure_source(name='example', source='example.clj')",
+            "example.clj": "(ns example)\n",
+            "elsewhere/BUILD": "no_such_target_type(name='broken')\n",
+        }
+    )
+    rule_runner.set_options(
+        ["--backend-packages=pants_backend_clojure", "--no-clj-kondo-use-classpath", "--clj-kondo-skip"],
+        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
+    )
+    field_set = CljKondoRequest.field_set_type.create(rule_runner.get_target(Address("", target_name="example")))
+
+    assert len(list(rule_runner.request(Partitions, [CljKondoRequest.PartitionRequest((field_set,))]))) == 0
+
+
+@pytest.mark.parametrize("args", ["--dependencies", "--skip-lint", "--cache-dir=elsewhere", "--cache=false"])
+def test_args_that_would_keep_clj_kondo_from_linting_are_refused(rule_runner: RuleRunner, args: str) -> None:
+    """With `--dependencies` or `--skip-lint`, clj-kondo reports nothing and every lint passes.
+
+    With its cache moved or switched off, it loses what it was told of the other files. The
+    file here calls a function of another file with too many arguments, which a lint finds.
+    """
+    rule_runner.write_files(
+        {
+            "app/BUILD": "clojure_sources()",
+            "app/a.clj": "(ns app.a)\n\n(defn f [x] x)\n",
+            "app/b.clj": "(ns app.b\n  (:require [app.a :as a]))\n\n(defn g []\n  (a/f 1 2))\n",
+        }
+    )
+
+    with pytest.raises(ExecutionError) as raised:
+        run_clj_kondo(rule_runner, [Address("app", relative_file_path="b.clj")], extra_args=[f"--clj-kondo-args={args}"])
+
+    message = str(raised.value.wrapped_exceptions[0])
     assert "[clj-kondo].args" in message
     assert args in message

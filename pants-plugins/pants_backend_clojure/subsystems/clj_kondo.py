@@ -56,7 +56,13 @@ class CljKondo(ExternalTool):
         ),
     )
 
-    args = ArgsListOption(example="--fail-level error")
+    args = ArgsListOption(
+        example="--fail-level error",
+        extra_help=(
+            "Options that would keep clj-kondo from linting, or from the cache Pants gives it, are refused: "
+            "`--dependencies`, `--skip-lint`, `--cache` and `--cache-dir`."
+        ),
+    )
 
     use_classpath = BoolOption(
         default=True,
