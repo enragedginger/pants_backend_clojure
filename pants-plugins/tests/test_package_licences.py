@@ -61,7 +61,7 @@ def _package(rule_runner: RuleRunner, jars: dict[str, dict[str, str]], main: str
         return {
             name: jar.read(name).decode()
             for name in jar.namelist()
-            if not name.endswith("/") and any(word in name.lower() for word in ("license", "notice", "copyright"))
+            if not name.endswith("/") and any(word in name.lower() for word in ("license", "notice", "copyright", "copying"))
         }
 
 
@@ -106,3 +106,28 @@ def test_licence_file_and_licence_directory_of_one_name_both_get_into_the_jar(ru
     assert "META-INF/LICENSE" not in found
     assert "Licence text of with-file" in found["META-INF/LICENSE.txt"]
     assert "Licence text of with-txt" in found["META-INF/LICENSE.txt"]
+
+
+def test_licence_files_whose_names_differ_only_in_case_become_one_file(rule_runner: RuleRunner) -> None:
+    """`META-INF/LICENSE` in one library and `META-INF/license` in another.
+
+    Unpacked on macOS they are one file, on Linux two. So that the jar is the same from either,
+    both texts go into `META-INF/LICENSE.txt`, in the order of the classpath, and neither name
+    is used. A `COPYING` file that meets a `copying/` directory is treated the same way, and
+    joined to a `COPYING.txt`.
+    """
+    found = _package(
+        rule_runner,
+        {
+            "upper": {"upper/a.txt": "", "META-INF/LICENSE": "Licence text of upper\n", "COPYING": "Copying text of upper\n"},
+            "lower": {"lower/a.txt": "", "META-INF/license": "Licence text of lower\n", "copying/GPL.txt": "The GPL\n"},
+            "txt": {"txt/a.txt": "", "COPYING.txt": "Copying text of txt\n"},
+        },
+        "clojure.main",
+    )
+
+    assert "META-INF/LICENSE" not in found and "META-INF/license" not in found
+    assert found["META-INF/LICENSE.txt"].split("\n\n") == ["Licence text of lower", "Licence text of upper\n"]
+    assert found["copying/GPL.txt"] == "The GPL\n"
+    assert "Copying text of upper" in found["COPYING.txt"]
+    assert "Copying text of txt" in found["COPYING.txt"]

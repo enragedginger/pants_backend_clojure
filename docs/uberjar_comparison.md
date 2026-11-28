@@ -115,9 +115,9 @@ Our plugin **delegates to tools.build** for AOT compilation and uberjar creation
 
 **Two-classpath approach**: We maintain separate classpaths for compilation vs packaging:
 - **Compile classpath**: All dependencies including `provided` (needed for type resolution)
-- **Uber classpath**: Runtime dependencies excluding `provided` (what goes in the JAR)
+- **Uber classpath**: The dependencies of what the JAR keeps, less the JARs that `provided` leaves out
 
-Custom gen-class names work correctly because tools.build handles them natively:
+Custom gen-class names work: the class to start is read from the `:gen-class`, and its name goes into the manifest as written:
 
 ```clojure
 (ns my.app
@@ -186,9 +186,7 @@ Tests explicitly show both sources and classes in the final JAR:
 
 ### pants-clojure
 
-Since we delegate to tools.build, source file handling follows tools.build's behavior. For AOT-compiled JARs, source files are typically not included since the compiled classes are used instead.
-
-For source-only JARs (`main="clojure.main"`), source files ARE included since there's no AOT compilation.
+Your Clojure source files are in the JAR in both modes. For an AOT-compiled JAR they sit beside the classes compiled from them; for a source-only JAR (`main="clojure.main"`) they are all there is.
 
 ## Macro-Generated Classes
 

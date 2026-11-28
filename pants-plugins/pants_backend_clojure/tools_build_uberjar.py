@@ -5,8 +5,10 @@ build library: compiled ahead of time, or source-only (nothing compiled).
 
 Pants/Coursier already resolves all dependencies, so tools.deps is not used for that. We:
 1. Lay out compile-time JARs in one directory (includes provided deps)
-2. Lay out runtime JARs in another directory (excludes provided deps)
-3. Tell tools.build which JARs those are and in what order: see `jars_in_precedence_order`
+2. Lay out runtime JARs in another directory: those of the classpath of what the jar keeps
+3. Tell tools.build which of those JARs go into the jar (a provided JAR that kept code
+   depends on is on that classpath too, and is left out by name) and in what order: see
+   `jars_in_precedence_order`
 """
 
 from __future__ import annotations
@@ -125,11 +127,11 @@ def generate_build_script(
             namespace the compile reaches, not the main one alone.
         compile_jvm_options: JVM options for the JVM that tools.build starts to compile in. That
             JVM is not this script's, and inherits none of its options.
+        class_dir: Directory for compiled classes
+        uber_file: Output uberjar filename
 
     Everything put into the script from outside goes in as a string literal, written by
     `json.dumps`: a namespace or a file name is never spliced in as code.
-        class_dir: Directory for compiled classes
-        uber_file: Output uberjar filename
     """
     # The provided namespaces go into the script by name. Which class files belong to them is
     # worked out there, after compilation, from what the compiler wrote: a pattern on the
@@ -586,56 +588,90 @@ def generate_build_script(
 ;; uber unpacks every JAR into one directory and zips that. It merges the licence
 ;; and notice files that several JARs have at one path, so nothing need be left out.
 ;;
-;; One arrangement cannot be unpacked as it is: a file `META-INF/LICENSE` in one
-;; JAR and a directory `META-INF/license/` in another. On a file system that takes
-;; the two for one name (macOS's, Windows's) the second to arrive cannot be
-;; written. Such a file is kept out of the unpacking, and its text is put into the
-;; jar as `<path>.txt` instead, where it is merged with any file of that name.
-;; This is done on every file system, so that a jar is the same wherever it is built.
+;; Two arrangements cannot be unpacked as they are on a file system that takes
+;; names differing only in the case of their letters for one name (macOS's,
+;; Windows's): a file `META-INF/LICENSE` in one JAR and a directory
+;; `META-INF/license/` in another, where the second to arrive cannot be written;
+;; and files `META-INF/LICENSE` and `META-INF/license`, which would become one
+;; file there and stay two elsewhere. Such files are kept out of the unpacking,
+;; and their text is put into the jar as `<path>.txt` instead, merged with any
+;; file of that name. This is done on every file system, so that these files are
+;; the same in the jar wherever it is built.
 ;; ---------------------------------------------------------------------------
 
 (def licence-file-names #{{"license" "licence" "notice" "copyright" "copying"}})
 
 (defn jar-entry-names
-  "The names of a JAR's entries. None for a file that cannot be read as a JAR."
+  "The names of a JAR's entries, as uber takes them: without a leading slash. None for a file
+  that cannot be read as a JAR."
   [jar]
   (try
     (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
-      (mapv #(.getName %) (enumeration-seq (.entries zip))))
+      (mapv #(str/replace (.getName %) #"^/" "") (enumeration-seq (.entries zip))))
     (catch java.io.IOException _ [])))
 
-(defn clashing-licence-files
-  "The paths of the licence files, among entry names, that are also the path of a directory,
-  the case of letters aside."
+(defn licence-file?
+  [name]
+  (and (not (str/ends-with? name "/"))
+       (contains? licence-file-names (str/lower-case (last (str/split name #"/"))))))
+
+(defn licence-files-to-set-aside
+  "Of entry names, the licence files that cannot be unpacked as they are: those whose path, the
+  case of letters aside, is also a directory's, or another file's that is written differently."
   [names]
-  (let [lower (mapv str/lower-case names)
-        licence? (fn [name] (and (not (str/ends-with? name "/"))
-                                 (contains? licence-file-names (str/lower-case (last (str/split name #"/"))))))
-        directory? (fn [name] (let [prefix (str (str/lower-case name) "/")]
-                                (some #(str/starts-with? % prefix) lower)))]
-    (vec (distinct (filter #(and (licence? %) (directory? %)) names)))))
+  (let [names (distinct names)
+        ;; Every directory that an entry is in, and the entry itself where it is a directory.
+        directories (into #{{}}
+                          (for [name names
+                                :let [parts (str/split (str/lower-case name) #"/")]
+                                depth (range 1 (if (str/ends-with? name "/") (inc (count parts)) (count parts)))]
+                            (str/join "/" (take depth parts))))
+        licence-files (filter licence-file? names)
+        spellings (group-by str/lower-case licence-files)]
+    (vec (filter #(or (contains? directories (str/lower-case %))
+                      (> (count (spellings (str/lower-case %))) 1))
+                 licence-files))))
 
 (defn set-aside-licences!
-  "Write the text of each clashing licence file into dir as <path>.txt, once for each text,
-  and return the patterns that keep the files themselves out of the jar."
+  "Keep the licence files that cannot be unpacked as they are out of the jar, and write their
+  text into dir as <path>.txt, each text once. Returns what uber needs to know: :exclude, the
+  patterns for the files, and :handlers, which have a <path>.txt in a JAR joined to ours."
   [dir jars]
-  (let [names-by-jar (into {{}} (for [jar jars] [jar (jar-entry-names jar)]))
-        clashing (clashing-licence-files (apply concat (class-files-and-others dir) (vals names-by-jar)))]
-    ;; Paths that differ only in case go to one file, named after the first of them.
-    (doseq [[_ paths] (group-by str/lower-case clashing)
-            :let [target (io/file dir (str (first paths) ".txt"))
-                  texts (distinct
-                          (for [jar jars
-                                path paths
-                                :when (some #{{path}} (names-by-jar jar))]
-                            (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
-                              (str/trim (slurp (.getInputStream zip (.getEntry zip path)))))))]
+  (let [in-dir (set (class-files-and-others dir))
+        ;; In the order of the JARs, so that what follows comes out the same each time.
+        names-of-jars (mapv jar-entry-names jars)
+        names-by-jar (zipmap jars (map set names-of-jars))
+        aside (licence-files-to-set-aside (apply concat (sort in-dir) names-of-jars))
+        ;; Paths that differ only in case go to one file.
+        groups (vals (reduce (fn [groups path] (update groups (str/lower-case path) (fnil conj []) path))
+                             (array-map)
+                             aside))
+        ;; META-INF/license -> META-INF/LICENSE.txt: the name in capitals, as such files are
+        ;; mostly written, so that it meets a LICENSE.txt that some JAR has.
+        target-of (fn [paths]
+                    (let [path (first paths)
+                          name-at (inc (.lastIndexOf path "/"))]
+                      (str (subs path 0 name-at) (str/upper-case (subs path name-at)) ".txt")))
+        text-in-jar (fn [jar path]
+                      (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
+                        (when-let [entry (or (.getEntry zip path) (.getEntry zip (str "/" path)))]
+                          (str/trim (slurp (.getInputStream zip entry))))))]
+    (doseq [paths groups
+            :let [texts (distinct
+                          (remove str/blank?
+                                  (concat
+                                    (for [path paths :when (contains? in-dir path)]
+                                      (str/trim (slurp (io/file dir path))))
+                                    (for [jar jars, path paths :when (contains? (names-by-jar jar) path)]
+                                      (text-in-jar jar path)))))
+                  target (io/file dir (target-of paths))]
             :when (seq texts)]
       (io/make-parents target)
       (spit target (str (when (.isFile target) "\\n") (str/join "\\n\\n" texts) "\\n") :append true))
-    (when (seq clashing)
-      (println "Licence files set aside as <path>.txt, for a directory of the same name:" (str/join ", " clashing)))
-    (mapv #(java.util.regex.Pattern/quote %) clashing)))
+    (when (seq aside)
+      (println "Licence files put into the jar as <path>.txt, their own names being taken:" (str/join ", " aside)))
+    {{:exclude (mapv #(java.util.regex.Pattern/quote %) aside)
+      :handlers (into {{}} (for [paths groups] [(java.util.regex.Pattern/quote (target-of paths)) :append-dedupe]))}}))
 
 (defn check-jars-exist!
   "uber passes over a path that does not exist without a word. A JAR missing here is a bug in
@@ -696,7 +732,7 @@ def generate_build_script(
       (let [main-class (if aot? (validated-main-class class-dir main-ns) 'clojure.main)]
 
         ;; The compile also wrote the classes of the provided namespaces it loaded.
-        (when (and aot? (or (seq provided-namespaces) (seq provided-jar-namespaces)))
+        (when (and aot? (or (seq provided-namespaces) (seq provided-jar-namespaces) (seq (source-paths "provided-src"))))
           (let [left-out (delete-provided-classes! class-dir "src" "provided-src" uber-jars)]
             (println "Class files of provided namespaces left out:" left-out)
             ;; A direct-linked call names the class of the function called. For a provided
@@ -709,25 +745,25 @@ def generate_build_script(
                      "(NoClassDefFoundError). Turn `direct_linking` off unless the place the jar runs supplies them "
                      "compiled."))))
 
-        ;; Build uberjar with runtime classpath (excludes provided deps). `uber` also merges
-        ;; what several JARs have a file for: META-INF/services, data_readers, notices.
+        ;; Build the uberjar from the class directory and the JARs that were named. `uber`
+        ;; also merges what several JARs have a file for: META-INF/services, data_readers, notices.
         (println "Building uberjar" (str uber-file "...") "Main-Class:" main-class)
-        (b/uber {{:basis uber-basis
-                  :class-dir no-class-dir
-                  :uber-file uber-file
-                  :main main-class
-                  ;; uber turns the dashes of :main into underscores for the manifest, which is
-                  ;; right for a namespace and wrong for a class that :gen-class named with a
-                  ;; dash. The class is known exactly here, and what is given here wins.
-                  :manifest (assoc extra-manifest "Main-Class" (str main-class))
-                  :conflict-handlers {{"^data_readers.clj[c]?$" merge-data-readers}}
-                  ;; Only licence files that cannot be unpacked beside a directory of their
-                  ;; name. The patterns are applied to every JAR and to the class directory.
-                  :exclude (set-aside-licences! class-dir uber-jars)}}))
+        (let [licences (set-aside-licences! class-dir uber-jars)]
+          (b/uber {{:basis uber-basis
+                    :class-dir no-class-dir
+                    :uber-file uber-file
+                    :main main-class
+                    ;; uber turns the dashes of :main into underscores for the manifest, which
+                    ;; is right for a namespace and wrong for a class that :gen-class named
+                    ;; with a dash. The class is known exactly here, and what is given here wins.
+                    :manifest (assoc extra-manifest "Main-Class" (str main-class))
+                    :conflict-handlers (merge {{"^data_readers.clj[c]?$" merge-data-readers}} (:handlers licences))
+                    ;; Only the licence files that cannot be unpacked as they are. The patterns
+                    ;; are applied to every JAR and to the class directory.
+                    :exclude (:exclude licences)}})))
 
       ;; Clean up classes directory
       (b/delete {{:path class-dir}})
-      (.mkdirs (.getParentFile (.getAbsoluteFile (io/file uber-file))))
       (println "Uberjar built:" uber-file)
       (System/exit 0))
 
@@ -753,13 +789,15 @@ _TEMPORARY_DIRECTORY = "__tmp"
 class ToolsBuildUberjarRequest:
     """Request to build an uberjar using tools.build.
 
-    The two separate classpaths allow provided dependencies to be available
-    during AOT compilation but excluded from the final JAR.
+    There are two classpaths because what is compiled against is more than what is packaged:
+    provided dependencies are compiled against and left out. The runtime classpath is that of
+    the targets the jar keeps; a provided JAR that one of them depends on is on it all the
+    same, and `left_out_jars` names those.
     """
 
     main_namespace: str  # Namespace to compile (e.g., my.app.core). Its `:gen-class` says which class starts the jar.
     compile_classpath: Classpath  # All deps including provided (for AOT)
-    runtime_classpath: Classpath  # Deps excluding provided (for JAR)
+    runtime_classpath: Classpath  # The classpath of what the jar keeps (see `left_out_jars`)
     source_digest: Digest  # Runtime source files to compile (stripped roots)
     provided_source_digest: Digest  # Provided source files (available for compilation, not packaged)
     provided_namespaces: tuple[str, ...]  # Namespaces to exclude from the final JAR
@@ -799,7 +837,7 @@ async def build_uberjar_with_tools_build(
        - build.clj: Generated build script
        - src/: Source files with stripped roots
        - compile-libs/: All JARs including provided (for AOT)
-       - uber-libs/: Runtime JARs excluding provided (for packaging)
+       - uber-libs/: The runtime classpath's JARs (for packaging; the script is told which)
     3. Invokes tools.build via clojure.main to compile and package
 
     Key insight: tools.build forks a new JVM for AOT compilation with only the
@@ -863,7 +901,7 @@ async def build_uberjar_with_tools_build(
     #   src/                <- Runtime source files (to be compiled and packaged)
     #   provided-src/       <- Provided source files (available for compilation, not packaged)
     #   compile-libs/       <- All JARs including provided (for AOT)
-    #   uber-libs/          <- Runtime JARs excluding provided (for packaging)
+    #   uber-libs/          <- The runtime classpath's JARs (for packaging; the script is told which)
 
     build_script_digest = await create_digest(
         CreateDigest([FileContent("build.clj", build_script.encode()), Directory(_TEMPORARY_DIRECTORY)]),
@@ -937,6 +975,7 @@ async def build_uberjar_with_tools_build(
     result = await execute_process(process_obj, **implicitly())
 
     stdout = result.stdout.decode("utf-8", errors="replace")
+    logger.debug(f"Output of the tools.build process for {request.main_namespace}:\n{stdout}")
     for warning in script_messages(stdout, SCRIPT_WARNING):
         logger.warning(warning)
 
@@ -973,6 +1012,10 @@ async def build_uberjar_with_tools_build(
             f"Stderr:\n{stderr}\n"
         )
 
+    if result.output_digest == EMPTY_DIGEST:
+        raise Exception(
+            f"tools.build finished without an error for {request.main_namespace}, and without writing a jar.\n\nStdout:\n{stdout}\n"
+        )
     return ToolsBuildUberjarResult(
         digest=await remove_prefix(RemovePrefix(result.output_digest, _OUTPUT_DIRECTORY)),
         jar_path=request.jar_name,

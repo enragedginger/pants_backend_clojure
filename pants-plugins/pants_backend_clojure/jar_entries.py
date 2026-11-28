@@ -62,7 +62,9 @@ async def list_jar_entries(request: JarEntriesRequest, unzip: UnzipBinary) -> Ja
     # Pants does not cache a failed process, so this path is taken again after a restart.
     contents = await get_digest_contents(request.digest)
     try:
-        with zipfile.ZipFile(io.BytesIO(contents[0].content)) as jar:
+        # The digest may hold other files beside the JAR: take the one that was asked about.
+        [content] = [file.content for file in contents if file.path == request.filename]
+        with zipfile.ZipFile(io.BytesIO(content)) as jar:
             return JarEntries(tuple(jar.namelist()))
     except Exception as e:
         # Whatever is wrong with the file, the outcome is a warning about this one artifact;

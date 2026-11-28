@@ -96,8 +96,8 @@ def _create_loader_script(namespaces: list[str], files: list[str], skipped: list
             [clojure.main]
             [clojure.string :as str]))
 
-;; What is printed here is plain ASCII. Pants runs a process without a locale, and a JVM older
-;; than 18 then encodes its output as ASCII: a tick or a cross would come out as "?".
+;; What is printed here is plain ASCII. Pants runs a process without a locale, and a JVM may
+;; then encode its output as ASCII: a tick or a cross would come out as "?".
 (def failed (atom false))
 (def error-messages (atom []))
 

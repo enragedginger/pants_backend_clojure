@@ -68,6 +68,10 @@ message that names the namespace and says what to change:
   started. The function is `-main`, or `<prefix>main` where the `:gen-class` sets a `:prefix`,
   and it is looked for in the main namespace, or in the `:impl-ns` where one is given.
   Started, such a JAR would only stop with `my.app.core/-main not defined`.
+- **The class cannot be found out.** A `gen-class` inside another form (a `when`, a macro
+  call) cannot be read from the source; the build stops unless the class it made is the one a
+  plain `(:gen-class)` would make. And the class that the `:gen-class` names has to be among
+  the compiled classes.
 
 A class that is used some other way than by being started has no `-main` and needs none: a
 handler that a platform calls through an interface, for instance. So where the `:gen-class`
@@ -207,7 +211,9 @@ a change of name. Some libraries have a file `META-INF/LICENSE` and others a dir
 `META-INF/license/`, and a JAR is assembled by unpacking, which cannot hold both on a file
 system that takes those for the same name (macOS, Windows). The directory's files go in as
 they are; the text of the file goes in as `META-INF/LICENSE.txt`, appended to any file of that
-name. That is done on every platform, so the JAR does not depend on where it was built.
+name. The same is done where two libraries name the file differently only in the case of its
+letters (`META-INF/LICENSE` and `META-INF/license`). It is done on every platform, so these
+files come out the same wherever the JAR is built.
 
 The compile uses the same order, so the copy of a namespace that gets compiled is the copy
 that the JAR would load.
@@ -334,7 +340,8 @@ To see packaging details, run Pants with debug logging:
 pants --level=debug package //path/to:my_deploy_jar
 ```
 
-You'll see messages from tools.build about compilation and packaging progress.
+The output of the tools.build process is then logged: what was compiled, how many JARs went in,
+which class files of provided namespaces were left out, and the `Main-Class`.
 
 ### A Build That Fails to Compile, or Never Finishes
 

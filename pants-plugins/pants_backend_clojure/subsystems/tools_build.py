@@ -48,7 +48,8 @@ class ToolsBuildSubsystem(Subsystem):
 
             Compiling loads every namespace the application requires, so a form at the top
             level of one of them that never returns (one that starts a server, say) is what
-            this guards against. Raise it for an application that is simply large.
+            this guards against. Raise it for an application that is simply large; 0 means
+            no limit.
             """
         ),
     )

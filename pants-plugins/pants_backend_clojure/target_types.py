@@ -258,8 +258,8 @@ class ClojureMainNamespaceField(StringField):
     help = (
         "Main namespace for the executable JAR. This namespace will be AOT compiled "
         "along with all namespaces it transitively requires.\n\n"
-        "The namespace must include (:gen-class) in its ns declaration and define "
-        "a -main function.\n\n"
+        "The namespace must have (:gen-class) in its ns declaration and, to be started "
+        "with `java -jar`, define a -main function.\n\n"
         "Example:\n"
         "  (ns my.app.core\n"
         "    (:gen-class))\n"
@@ -335,8 +335,8 @@ class ClojureDeployJarTarget(Target):
         "The main namespace will be AOT compiled along with all its transitive "
         "dependencies. All dependencies are packaged into a single JAR file that can be "
         "executed with `java -jar`. Set `direct_linking=True` to compile with direct linking.\n\n"
-        "The main namespace must include (:gen-class) in its ns declaration and "
-        "define a -main function.\n\n"
+        "The main namespace must have (:gen-class) in its ns declaration and, to be "
+        "started with `java -jar`, define a -main function.\n\n"
         "To create a source-only JAR (no AOT compilation), use 'clojure.main' as the "
         "main namespace."
     )
