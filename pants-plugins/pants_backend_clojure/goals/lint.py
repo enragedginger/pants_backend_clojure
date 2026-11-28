@@ -88,6 +88,12 @@ _MAX_FILE_ARGUMENTS = 200_000
 # itself failing.
 _LINTED = (0, 2, 3)
 
+# How clj-kondo's output begins when it has printed its version or its usage text and done
+# nothing else. It does that, and exits 0, for `--help` and `--version`, and whenever `--lint`
+# ends up with no file to lint. What it prints after linting never begins so: findings begin
+# with a file name, and the other output formats with a brace.
+_NOT_LINTING = "clj-kondo v"
+
 
 class CljKondoRequest(LintTargetsRequest):
     field_set_type = CljKondoFieldSet
@@ -397,6 +403,14 @@ async def clj_kondo_lint(
         clj_kondo_process(argv, input_digest, f"Run clj-kondo on {pluralize(len(source_files.snapshot.files), 'file')}."),
         **implicitly(),
     )
+    if result.stdout.decode(errors="replace").startswith(_NOT_LINTING):
+        # Reported as it stands this would be a lint that found nothing wrong.
+        raise ValueError(
+            f"clj-kondo linted nothing: it printed its version or usage text and stopped. `[clj-kondo].args` is "
+            f"{list(clj_kondo.args)!r}; an option there that asks for exactly that, such as `--help` or `--version`, "
+            "does it. Remove the option.\n\n"
+            f"clj-kondo's output:\n{result.stdout.decode(errors='replace')}"
+        )
 
     return LintResult(
         exit_code=result.exit_code,
