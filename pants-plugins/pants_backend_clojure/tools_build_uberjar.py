@@ -141,9 +141,6 @@ def generate_build_script(
 
     compile_opts = "{:direct-linking true}" if direct_linking else "nil"
 
-    # Always exclude LICENSE files and META-INF/license (avoids file/dir conflicts)
-    exclusion_vec = '#"^LICENSE" #"(?i)^META-INF/license"'
-
     compile_jvm_options_vec = " ".join(json.dumps(option) for option in compile_jvm_options)
     compile_jars_vec = " ".join(json.dumps(jar) for jar in compile_jars)
     uber_jars_vec = " ".join(json.dumps(jar) for jar in uber_jars)
@@ -163,7 +160,6 @@ def generate_build_script(
 ;; For the JVM that compile-clj starts. It is a JVM of its own: what this one was started
 ;; with does not reach it.
 (def compile-java-opts [{compile_jvm_options_vec}])
-(def exclusion-patterns [{exclusion_vec}])
 (def provided-namespaces [{provided_namespaces_vec}])
 (def provided-jar-namespaces [{provided_jar_namespaces_vec}])
 (def aot? {"true" if aot else "false"})
@@ -229,6 +225,14 @@ def generate_build_script(
   "The path the compiler gives a namespace's fn classes: odd/what? -> odd/what_QMARK_."
   [ns-path]
   (-> ns-path (str/replace "/" ".") clojure.lang.Compiler/munge (str/replace "." "/")))
+
+(defn class-files-and-others
+  "Every file under dir, as a path relative to it."
+  [dir]
+  (let [root (.toPath (io/file dir))]
+    (->> (file-seq (io/file dir))
+         (filter #(.isFile %))
+         (map #(str/replace (str (.relativize root (.toPath %))) java.io.File/separator "/")))))
 
 (defn class-files
   "The class files under dir, as paths relative to it."
@@ -576,6 +580,63 @@ def generate_build_script(
           merged (merge (read-readers incoming) (read-readers (slurp existing)))]
       {{:write {{path {{:string (with-out-str (pprint/pprint merged))}}}}}})))
 
+;; ---------------------------------------------------------------------------
+;; Licence files
+;;
+;; uber unpacks every JAR into one directory and zips that. It merges the licence
+;; and notice files that several JARs have at one path, so nothing need be left out.
+;;
+;; One arrangement cannot be unpacked as it is: a file `META-INF/LICENSE` in one
+;; JAR and a directory `META-INF/license/` in another. On a file system that takes
+;; the two for one name (macOS's, Windows's) the second to arrive cannot be
+;; written. Such a file is kept out of the unpacking, and its text is put into the
+;; jar as `<path>.txt` instead, where it is merged with any file of that name.
+;; This is done on every file system, so that a jar is the same wherever it is built.
+;; ---------------------------------------------------------------------------
+
+(def licence-file-names #{{"license" "licence" "notice" "copyright" "copying"}})
+
+(defn jar-entry-names
+  "The names of a JAR's entries. None for a file that cannot be read as a JAR."
+  [jar]
+  (try
+    (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
+      (mapv #(.getName %) (enumeration-seq (.entries zip))))
+    (catch java.io.IOException _ [])))
+
+(defn clashing-licence-files
+  "The paths of the licence files, among entry names, that are also the path of a directory,
+  the case of letters aside."
+  [names]
+  (let [lower (mapv str/lower-case names)
+        licence? (fn [name] (and (not (str/ends-with? name "/"))
+                                 (contains? licence-file-names (str/lower-case (last (str/split name #"/"))))))
+        directory? (fn [name] (let [prefix (str (str/lower-case name) "/")]
+                                (some #(str/starts-with? % prefix) lower)))]
+    (vec (distinct (filter #(and (licence? %) (directory? %)) names)))))
+
+(defn set-aside-licences!
+  "Write the text of each clashing licence file into dir as <path>.txt, once for each text,
+  and return the patterns that keep the files themselves out of the jar."
+  [dir jars]
+  (let [names-by-jar (into {{}} (for [jar jars] [jar (jar-entry-names jar)]))
+        clashing (clashing-licence-files (apply concat (class-files-and-others dir) (vals names-by-jar)))]
+    ;; Paths that differ only in case go to one file, named after the first of them.
+    (doseq [[_ paths] (group-by str/lower-case clashing)
+            :let [target (io/file dir (str (first paths) ".txt"))
+                  texts (distinct
+                          (for [jar jars
+                                path paths
+                                :when (some #{{path}} (names-by-jar jar))]
+                            (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
+                              (str/trim (slurp (.getInputStream zip (.getEntry zip path)))))))]
+            :when (seq texts)]
+      (io/make-parents target)
+      (spit target (str (when (.isFile target) "\\n") (str/join "\\n\\n" texts) "\\n") :append true))
+    (when (seq clashing)
+      (println "Licence files set aside as <path>.txt, for a directory of the same name:" (str/join ", " clashing)))
+    (mapv #(java.util.regex.Pattern/quote %) clashing)))
+
 (defn check-jars-exist!
   "uber passes over a path that does not exist without a word. A JAR missing here is a bug in
   the layout of this build, and the jar would be built without it."
@@ -660,9 +721,9 @@ def generate_build_script(
                   ;; dash. The class is known exactly here, and what is given here wins.
                   :manifest (assoc extra-manifest "Main-Class" (str main-class))
                   :conflict-handlers {{"^data_readers.clj[c]?$" merge-data-readers}}
-                  ;; LICENSE files only. These patterns are applied to the contents of the
-                  ;; dependency JARs too, so nothing about namespaces belongs here.
-                  :exclude exclusion-patterns}}))
+                  ;; Only licence files that cannot be unpacked beside a directory of their
+                  ;; name. The patterns are applied to every JAR and to the class directory.
+                  :exclude (set-aside-licences! class-dir uber-jars)}}))
 
       ;; Clean up classes directory
       (b/delete {{:path class-dir}})
