@@ -112,8 +112,69 @@ compile. So what several dependencies have a file for is merged in the same way:
 registrations under `META-INF/services`, `data_readers.clj`, notices, and licence files that
 have an extension (`LICENSE.txt`; a bare `LICENSE` is left out of every JAR this backend builds). Classes
 for newer JVMs under `META-INF/versions` are kept and the manifest is marked `Multi-Release`.
-`provided` leaves things out by the same rule in both modes. The manifest has
-`Main-Class: clojure.main` and `X-Source-Only: true`.
+`provided` leaves things out by the same rule in both modes, and the order of precedence
+described next is the same in both. The manifest has `Main-Class: clojure.main` and
+`X-Source-Only: true`.
+
+## When Several Things Ship the Same File
+
+A deploy JAR is one classpath root made out of many. When your code and a library, or two
+libraries, have a file at the same path, one copy goes into the JAR. Which one is fixed, for
+compiled and source-only JARs alike:
+
+1. **Your Clojure sources and the classes compiled from them** come first.
+2. **JARs built from your other targets** come next: `resources`, Java sources and the like.
+3. **Third-party JARs** come last, in the order of the classpath.
+
+So a first-party file always wins over a library's: your `logback.xml` or `config.edn` over one
+a library ships, and a namespace of yours that deliberately shadows a library's over the
+library's copy.
+
+"The order of the classpath" is the order Pants gives the classpath when it runs the same code
+under `test` or `check`, or under `repl` for that one target: breadth-first from the JAR's `dependencies`, a target's
+dependencies in order of address, and a third-party artifact followed directly by its own
+dependencies from the lockfile. It does not depend on what the JAR files are called, on how
+many there are, or on the file system. If two libraries ship the same file and the wrong one
+wins, the usual fix is to stop depending on one of them; the order is stable, not a tool for
+choosing.
+
+Under `test`, `check` and `repl` your Clojure sources also come first, but the JARs of step 2
+are not moved ahead of third-party JARs there: they sit wherever the classpath order puts
+them. A resource of yours that a library also ships is therefore certain to win in the deploy
+JAR and not certain to win in a test.
+
+Some files are not chosen between but merged, in the same order:
+
+- Service registrations under `META-INF/services` are appended to one another.
+- `data_readers.clj` and `data_readers.cljc` are merged into one map. If two declare the same
+  tag, the first one's reader is kept, so yours beats a library's. (On a classpath of separate
+  JARs, Clojure refuses to start when two files give a tag different readers; in a deploy JAR
+  there is only the one merged file.)
+- `NOTICE`, `COPYRIGHT` and `LICENSE` files, at the root or under `META-INF`, named with no
+  extension or with `.txt` or `.md`, are appended to one another unless the text is the same
+  apart from case. (A bare `LICENSE` is the exception: it is left out of the JAR altogether.)
+  With any other extension the first copy is kept, like any other file.
+
+The compile uses the same order, so the copy of a namespace that gets compiled is the copy
+that the JAR would load.
+
+## Reproducible JARs
+
+Building the same inputs twice gives JARs with the same files in them, but not the same bytes:
+the entries for your own files, for directories and for the manifest carry the time of the
+build, and the entries are in the order the file system lists them.
+
+Set `[jvm].reproducible_jars` and the JAR is put through the step Pants' own `deploy_jar` uses:
+
+```toml
+[jvm]
+reproducible_jars = true
+```
+
+Every entry then has the same fixed time (1 January 2000) and the entries are sorted, and two
+builds of the same inputs are the same byte for byte. The step also takes `Created-By` out of
+the manifest; `Main-Class`, `Build-Jdk-Spec` and `X-Source-Only` stay. It costs one more pass
+over the JAR, which is why Pants leaves it off by default.
 
 ## How It Works
 
@@ -150,7 +211,7 @@ The plugin uses Clojure's official **tools.build** library to handle AOT compila
 │  │                                                              │   │
 │  │  (b/uber {:basis uber-basis ...})                            │   │
 │  │        │                                                     │   │
-│  │        ▼  reads JARs from uber-basis classpath               │   │
+│  │        ▼  reads the JARs Pants named, in Pants' order        │   │
 │  │  ┌──────────────────────────────────────────────────────┐   │   │
 │  │  │  Packages: classes/ + uber-libs/*.jar → app.jar       │   │   │
 │  │  │  (excludes provided deps from final JAR)              │   │   │

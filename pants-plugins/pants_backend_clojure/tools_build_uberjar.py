@@ -1,21 +1,19 @@
 """Build uberjars using Clojure tools.build.
 
-This module provides rules for building AOT-compiled uberjars using tools.build,
-the official Clojure build library. tools.build handles the complexity of AOT
-compilation correctly, including protocol classes, macro-generated classes,
-and transitive compilation.
+This module provides the rule that builds a deploy jar with tools.build, the official Clojure
+build library: compiled ahead of time, or source-only (nothing compiled).
 
-Key insight: Pants/Coursier already resolves all dependencies. We don't need
-tools.deps for dependency resolution. We simply:
+Pants/Coursier already resolves all dependencies, so tools.deps is not used for that. We:
 1. Lay out compile-time JARs in one directory (includes provided deps)
 2. Lay out runtime JARs in another directory (excludes provided deps)
-3. Pass these directories to tools.build as pre-resolved classpaths
+3. Tell tools.build which JARs those are and in what order: see `jars_in_precedence_order`
 """
 
 from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
 from pants.engine.fs import EMPTY_DIGEST, AddPrefix, CreateDigest, Digest, FileContent, MergeDigests
@@ -31,6 +29,35 @@ from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequ
 logger = logging.getLogger(__name__)
 
 
+def jars_in_precedence_order(
+    classpath_filenames: Iterable[str], third_party_jars: Collection[str], jar_order: Iterable[str] = ()
+) -> tuple[str, ...]:
+    """The JARs of a classpath in the order in which a deploy jar takes files from them.
+
+    When several JARs have a file at one path, the jar gets the copy of the JAR that comes
+    first here (files that are merged, such as service registrations, aside). The order is:
+
+    1. JARs built from this repository's own targets (resources, compiled Java and the like),
+    2. then third-party JARs: those named in `third_party_jars`, the lockfile's file names,
+
+    and within each of the two, the order of `jar_order`. So a file of yours always beats a
+    library's, and between libraries the winner is the same on every machine.
+
+    `classpath_filenames` is `Classpath.args()`, and says which JARs there are. It also names
+    loose files (Clojure sources), which are not JARs and are left out, and may name a JAR more
+    than once. Its own order is not used when `jar_order` knows better: for a classpath asked
+    for with many roots, as a deploy jar's is, it is not the order any other goal would see.
+    A JAR that `jar_order` does not name comes after those it does.
+    """
+    rank = {name: index for index, name in enumerate(dict.fromkeys(jar_order))}
+    jars = [name for name in dict.fromkeys(classpath_filenames) if name.endswith(".jar")]
+    jars.sort(key=lambda name: rank.get(name, len(rank)))  # A stable sort: the rest keep their order.
+    return (
+        *(jar for jar in jars if jar not in third_party_jars),
+        *(jar for jar in jars if jar in third_party_jars),
+    )
+
+
 def generate_build_script(
     main_ns: str,
     main_class: str,
@@ -41,12 +68,14 @@ def generate_build_script(
     class_dir: str = "classes",
     uber_file: str = "app.jar",
     aot: bool = True,
+    compile_jars: tuple[str, ...] = (),
+    uber_jars: tuple[str, ...] = (),
 ) -> str:
     """Generate a tools.build script that uses Pants-provided classpaths.
 
     This script:
-    1. Uses compile-libs/ directory for AOT compilation (all deps including provided)
-    2. Uses uber-libs/ directory for packaging (excludes provided deps)
+    1. Compiles with `compile_jars` on the classpath (all deps including provided), unless `aot` is off
+    2. Packages `uber_jars` (those matching `provided_jar_prefixes` are left out)
     3. Only compiles the main namespace - Clojure handles transitive compilation
     4. No tools.deps resolution needed - Pants already resolved everything
 
@@ -63,6 +92,10 @@ def generate_build_script(
             one of these are left out too, unless something the jar keeps provides it as well.
         aot: Whether to compile. Without it the jar holds the sources and the dependencies'
             JARs and nothing compiled here: a source-only jar, started through `clojure.main`.
+        compile_jars: Paths of the JARs to compile against, in classpath order.
+        uber_jars: Paths of the JARs whose contents go into the jar, in order of precedence:
+            of a file that several have, the first one's copy is kept. The application's own
+            sources and compiled classes come before all of them.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
     """
@@ -79,12 +112,15 @@ def generate_build_script(
 
     # Format JAR prefixes as a Clojure vector of strings
     jar_prefixes_vec = " ".join(f'"{p}"' for p in provided_jar_prefixes) if provided_jar_prefixes else ""
+    compile_jars_vec = " ".join(json.dumps(jar) for jar in compile_jars)
+    uber_jars_vec = " ".join(json.dumps(jar) for jar in uber_jars)
 
     # Use double braces to escape braces in the f-string
     return f'''
 (ns build
   (:require [clojure.tools.build.api :as b]
             [clojure.java.io :as io]
+            [clojure.pprint :as pprint]
             [clojure.string :as str]))
 
 (def class-dir "{class_dir}")
@@ -98,6 +134,14 @@ def generate_build_script(
 (def provided-jar-namespaces [{provided_jar_namespaces_vec}])
 (def aot? {"true" if aot else "false"})
 (def extra-manifest {{{extra_manifest}}})
+;; The JARs, in the order Pants worked out: its own before third-party ones, and within each
+;; the order of the classpath. Nothing below lists a directory to find them: a directory
+;; listing comes in whatever order the file system likes.
+(def compile-jars [{compile_jars_vec}])
+(def all-uber-jars [{uber_jars_vec}])
+;; `uber` insists on a :class-dir and decides for itself where its files rank. It is given a
+;; directory that does not exist; the real one leads the paths in `uber-libs`.
+(def no-class-dir "no-classes")
 
 ;; ---------------------------------------------------------------------------
 ;; Leaving the classes of provided namespaces out
@@ -303,17 +347,6 @@ def generate_build_script(
         (.delete directory)))
     (count doomed)))
 
-(defn list-jars
-  "List all JAR files in a directory, returning relative paths."
-  [dir]
-  (let [dir-file (io/file dir)]
-    (if (.exists dir-file)
-      (->> (.listFiles dir-file)
-           (filter #(and (.isFile %) (.endsWith (.getName %) ".jar")))
-           (map #(str dir "/" (.getName %)))
-           vec)
-      [])))
-
 (defn jar-matches-prefix?
   "Check if a JAR path matches any of the provided prefixes."
   [jar-path prefixes]
@@ -327,35 +360,65 @@ def generate_build_script(
     jar-paths
     (filterv #(not (jar-matches-prefix? % prefixes)) jar-paths)))
 
-(defn build-libs-map
-  "Build a libs map for tools.build uber function.
-  The uber function expects {{:libs {{lib-sym {{:paths [...jars...]}}}}}}."
+(defn uber-libs
+  "The :libs for tools.build's uber: one library, whose :paths are the class directory and
+  then the JARs, in order of precedence.
+
+  uber copies the paths of a library in order and keeps the first copy of a file that several
+  of them have, so within one library the order of :paths is the precedence. Between libraries
+  it goes by the order of the :libs map, and a Clojure map of more than eight entries has no
+  order to speak of. Hence one library and not one per JAR."
+  [class-dir jar-paths]
+  {{'pants/classpath {{:paths (into [class-dir] jar-paths)}}}})
+
+(defn merge-data-readers
+  "A conflict handler for uber: merge a data_readers file into the one already there.
+
+  uber's own handler lets the later file's reader replace the earlier one's when both declare
+  a tag. This one keeps the earlier: the same precedence as for whole files, so that the
+  application's reader beats a library's. (As separate classpath roots, two files declaring a
+  tag differently stop Clojure from starting at all; inside one jar there is one file.)"
+  [{{:keys [path in existing]}}]
+  (binding [*read-eval* false]
+    (let [read-readers (fn [text] (or (read-string {{:read-cond :preserve :features #{{:clj}} :eof nil}} text) {{}}))
+          ;; `in` is the stream of the JAR being read: copied here, and not closed.
+          incoming (let [out (java.io.ByteArrayOutputStream.)]
+                     (io/copy in out)
+                     (.toString out "UTF-8"))
+          merged (merge (read-readers incoming) (read-readers (slurp existing)))]
+      {{:write {{path {{:string (with-out-str (pprint/pprint merged))}}}}}})))
+
+(defn check-jars-exist!
+  "uber passes over a path that does not exist without a word. A JAR missing here is a bug in
+  the layout of this build, and the jar would be built without it."
   [jar-paths]
-  (into {{}} (map-indexed
-               (fn [idx path]
-                 [(symbol (str "dep" idx)) {{:paths [path]}}])
-               jar-paths)))
+  (doseq [jar jar-paths]
+    (when-not (.isFile (io/file jar))
+      (throw (ex-info (str "The JAR " jar " is on the classpath but is not among the build's files.") {{}})))))
 
 (defn uberjar [_]
   (try
     ;; Classpaths pre-resolved by Pants - no tools.deps needed
     ;; provided-src contains sources needed for compilation but not packaging
-    (let [compile-jars (list-jars "compile-libs")
-          all-uber-jars (list-jars "uber-libs")
-          ;; Filter out provided JARs from uber-libs
+    (let [;; Filter out provided JARs from uber-libs
           uber-jars (filter-provided-jars all-uber-jars provided-jar-prefixes)
           ;; provided-src is on the compile classpath so that the provided namespaces can be
           ;; loaded. Loading one compiles it too; its classes are deleted again below.
+          ;; The sources come first and the JARs follow in the order the jar itself will use,
+          ;; so the copy of a namespace that is compiled is the copy that would be loaded.
           compile-cp (vec (concat ["src" "provided-src"] [class-dir] compile-jars))
           ;; Construct basis maps with required structure
           ;; compile-clj uses :classpath-roots
           compile-basis {{:classpath-roots compile-cp}}
           ;; uber uses :libs map where each lib has :paths
-          uber-basis {{:libs (build-libs-map uber-jars)}}]
+          uber-basis {{:libs (uber-libs class-dir uber-jars)}}]
 
       (when aot?
         (println "compile-libs:" (count compile-jars) "JARs"))
       (println "uber-libs:" (count all-uber-jars) "JARs," (- (count all-uber-jars) (count uber-jars)) "excluded")
+      (check-jars-exist! (concat compile-jars all-uber-jars))
+      (when (.exists (io/file no-class-dir))
+        (throw (ex-info (str "The directory " no-class-dir " exists; it is meant not to.") {{}})))
 
       ;; Clean previous output
       (b/delete {{:path class-dir}})
@@ -388,10 +451,11 @@ def generate_build_script(
       ;; what several JARs have a file for: META-INF/services, data_readers, notices.
       (println "Building uberjar" (str uber-file "..."))
       (b/uber {{:basis uber-basis
-                :class-dir class-dir
+                :class-dir no-class-dir
                 :uber-file uber-file
                 :main main-class
                 :manifest extra-manifest
+                :conflict-handlers {{"^data_readers.clj[c]?$" merge-data-readers}}
                 ;; LICENSE files only. These patterns are applied to the contents of the
                 ;; dependency JARs too, so nothing about namespaces belongs here.
                 :exclude exclusion-patterns}})
@@ -430,6 +494,12 @@ class ToolsBuildUberjarRequest:
     jdk: JvmJdkField | None = None
     provided_jar_namespaces: tuple[str, ...] = ()  # Namespaces found in the JARs that are left out
     aot: bool = True  # False for a source-only jar: nothing is compiled
+    # The file names of the resolve's third-party JARs (the lockfile's). Every other JAR on the
+    # classpaths was built from this repository's targets and takes precedence over these.
+    third_party_jars: frozenset[str] = frozenset()
+    # JAR file names in the order of the classpath that other goals would run this code with.
+    # See `jars_in_precedence_order`.
+    jar_order: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -472,6 +542,10 @@ async def build_uberjar_with_tools_build(
     # to the Java executable. In the Pants sandbox, Coursier sets up the JDK at
     # __java_home via a symlink created by the jdk preparation script.
     java_cmd = f"{JdkEnvironment.java_home}/bin/java"
+    compile_jars = (
+        jars_in_precedence_order(request.compile_classpath.args(), request.third_party_jars, request.jar_order) if request.aot else ()
+    )
+    uber_jars = jars_in_precedence_order(request.runtime_classpath.args(), request.third_party_jars, request.jar_order)
     build_script = generate_build_script(
         main_ns=request.main_namespace,
         main_class=request.main_class,
@@ -482,6 +556,8 @@ async def build_uberjar_with_tools_build(
         class_dir="classes",
         uber_file="app.jar",
         aot=request.aot,
+        compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
+        uber_jars=tuple(f"uber-libs/{jar}" for jar in uber_jars),
     )
 
     # 3. Create working directory structure

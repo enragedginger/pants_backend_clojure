@@ -616,12 +616,15 @@ def local_jar_artifacts(
     return files
 
 
-def deploy_jar_rule_runner() -> RuleRunner:
+def deploy_jar_rule_runner(*, extra_rules: Iterable = (), extra_target_types: Iterable = (), options: Iterable[str] = ()) -> RuleRunner:
     """A RuleRunner that builds `clojure_deploy_jar` targets as a user's Pants would.
 
     Dependency inference is registered, so Clojure targets depend on the Clojure runtime and on
     what they require without saying so. The one resolve is `java17`, locked at
     `locks/jvm/java17.lock.jsonc`. It can also run a built jar: see `run_built_jar`.
+
+    `extra_rules` and `extra_target_types` add to what is registered, for a test that needs
+    another backend's targets (resources, say). `options` are further Pants options.
     """
     # Imported here so that the many test files that never build a jar do not load every goal.
     from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
@@ -634,7 +637,13 @@ def deploy_jar_rule_runner() -> RuleRunner:
     from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
 
     rule_runner = RuleRunner(
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureDeployJarTarget, JvmArtifactTarget],
+        target_types=[
+            ClojureSourceTarget,
+            ClojureSourcesGeneratorTarget,
+            ClojureDeployJarTarget,
+            JvmArtifactTarget,
+            *extra_target_types,
+        ],
         rules=[
             *JVM_BASE_RULES,
             *package_rules(),
@@ -649,6 +658,7 @@ def deploy_jar_rule_runner() -> RuleRunner:
             *jdk_rules.rules(),
             *artifact_mapper.rules(),
             *jvm_symbol_mapper.rules(),
+            *extra_rules,
             QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
             QueryRule(JdkEnvironment, [JdkRequest]),
             QueryRule(Process, [JvmProcess]),
@@ -656,11 +666,16 @@ def deploy_jar_rule_runner() -> RuleRunner:
             QueryRule(Digest, [MergeDigests]),
         ],
     )
+    set_deploy_jar_options(rule_runner, options)
+    return rule_runner
+
+
+def set_deploy_jar_options(rule_runner: RuleRunner, options: Iterable[str] = ()) -> None:
+    """Set the options of a runner from `deploy_jar_rule_runner` again, with other extra `options`."""
     rule_runner.set_options(
-        ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17"],
+        ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17", *options],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
-    return rule_runner
 
 
 def package_deploy_jar(rule_runner: RuleRunner, address: Address) -> BuiltPackage:

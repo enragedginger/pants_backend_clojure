@@ -26,6 +26,7 @@ from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarRequest,
     ToolsBuildUberjarResult,
     generate_build_script,
+    jars_in_precedence_order,
 )
 from pants_backend_clojure.tools_build_uberjar import (
     rules as tools_build_uberjar_rules,
@@ -91,6 +92,59 @@ def test_generate_build_script() -> None:
     assert "(b/compile-clj" in script
     assert ":java-cmd java-cmd" in script
     assert "(b/uber" in script
+
+
+def test_build_script_names_the_jars_in_the_order_given() -> None:
+    """The script is told the JARs and their order. It does not list a directory to find them."""
+    script = generate_build_script(
+        main_ns="my.app.core",
+        main_class="my.app.core",
+        java_cmd="/path/to/java",
+        compile_jars=("compile-libs/b.jar", "compile-libs/a.jar"),
+        uber_jars=("uber-libs/z.jar", "uber-libs/a.jar", "uber-libs/m.jar"),
+    )
+
+    assert '(def compile-jars ["compile-libs/b.jar" "compile-libs/a.jar"])' in script
+    assert '(def all-uber-jars ["uber-libs/z.jar" "uber-libs/a.jar" "uber-libs/m.jar"])' in script
+    assert "listFiles" not in script
+
+
+def test_jars_in_precedence_order_puts_first_party_jars_before_third_party_ones() -> None:
+    classpath = ["lib_b_1.0.jar", "myapp/core.clj", "src.myapp.res.resources.jar", "lib_a_1.0.jar", "src.java.javac.jar", "lib_b_1.0.jar"]
+
+    ordered = jars_in_precedence_order(classpath, third_party_jars={"lib_a_1.0.jar", "lib_b_1.0.jar"})
+
+    # First-party before third-party; within each, the order they came in; loose files and
+    # repeats dropped.
+    assert ordered == ("src.myapp.res.resources.jar", "src.java.javac.jar", "lib_b_1.0.jar", "lib_a_1.0.jar")
+
+
+def test_jars_in_precedence_order_follows_the_order_it_is_given() -> None:
+    """The classpath says which JARs there are; `jar_order` says in what order, where it knows."""
+    classpath = ["lib_c_1.0.jar", "lib_b_1.0.jar", "unranked_1.0.jar", "second.resources.jar", "lib_a_1.0.jar", "first.resources.jar"]
+    third_party = {"lib_a_1.0.jar", "lib_b_1.0.jar", "lib_c_1.0.jar", "unranked_1.0.jar"}
+
+    ordered = jars_in_precedence_order(
+        classpath,
+        third_party,
+        jar_order=[
+            "lib_a_1.0.jar",
+            "first.resources.jar",
+            "lib_b_1.0.jar",
+            "not_on_this_classpath.jar",
+            "second.resources.jar",
+            "lib_c_1.0.jar",
+        ],
+    )
+
+    assert ordered == (
+        "first.resources.jar",
+        "second.resources.jar",
+        "lib_a_1.0.jar",
+        "lib_b_1.0.jar",
+        "lib_c_1.0.jar",
+        "unranked_1.0.jar",
+    )
 
 
 def test_generate_build_script_custom_values() -> None:
