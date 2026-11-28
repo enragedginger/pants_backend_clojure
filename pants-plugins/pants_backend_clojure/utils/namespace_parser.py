@@ -13,13 +13,23 @@ from __future__ import annotations
 from pants_backend_clojure.config import CLOJURE_SOURCE_EXTENSIONS
 
 
+def munge_namespace(namespace: str) -> str:
+    """The form in which a namespace names files: dashes as underscores.
+
+    `my-app.core` becomes `my_app.core`, which with its dots as slashes is the path `require`
+    loads it from. `my-app.core` and `my_app.core` munge alike because they are the same file.
+    This is all `require` changes in a name; the munged form cannot be turned back.
+    """
+    return namespace.replace("-", "_")
+
+
 def namespace_to_paths(namespace: str) -> tuple[str, ...]:
     """Convert a Clojure namespace to all candidate file paths.
 
     Returns a tuple of candidate paths for each supported Clojure source extension,
     e.g. ("example/project_a/core.clj", "example/project_a/core.cljc")
     """
-    stem = namespace.replace(".", "/").replace("-", "_")
+    stem = munge_namespace(namespace).replace(".", "/")
     return tuple(f"{stem}{ext}" for ext in CLOJURE_SOURCE_EXTENSIONS)
 
 

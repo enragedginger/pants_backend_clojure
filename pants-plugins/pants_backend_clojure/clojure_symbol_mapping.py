@@ -47,6 +47,7 @@ from pants.util.logging import LogLevel
 
 from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
 from pants_backend_clojure.utils.jar_analyzer import analyze_jar_for_namespaces
+from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -103,8 +104,10 @@ class ClojureNamespaceMapping:
         if not trie:
             return ()
 
+        # The trie is keyed by munged namespace: JAR entries are paths, which only give the
+        # munged form, so everything else is brought to it too.
         # Use the trie's built-in symbol lookup which handles recursive patterns
-        matches = trie.addresses_for_symbol(namespace)
+        matches = trie.addresses_for_symbol(munge_namespace(namespace))
         if not matches:
             return ()
 
@@ -137,7 +140,7 @@ class ThirdPartyClojureNamespaceMapping:
     Clojure namespaces they provide.
     """
 
-    # namespace -> addresses (multiple if ambiguous)
+    # munged namespace -> addresses (multiple if ambiguous). See `namespace_for_jar_entry`.
     mapping: FrozenDict[str, tuple[Address, ...]]
 
 
@@ -428,14 +431,14 @@ async def load_clojure_namespace_mapping(
     for (namespace, resolve), addresses in legacy_mapping.items():
         if resolve in tries:
             tries[resolve].insert(
-                namespace,
+                munge_namespace(namespace),
                 addresses,
                 first_party=False,
                 recursive=False,
                 namespace=DEFAULT_SYMBOL_NAMESPACE,
             )
 
-    # 2. Automatic JAR analysis
+    # 2. Automatic JAR analysis (its namespaces are already munged)
     for resolve_name, third_party_mapping in zip(resolve_names, third_party_mappings):
         for namespace, addresses in third_party_mapping.mapping.items():
             tries[resolve_name].insert(
@@ -452,7 +455,7 @@ async def load_clojure_namespace_mapping(
             continue
         symbol, recursive = _parse_namespace_pattern(pattern)
         tries[resolve].insert(
-            symbol,
+            munge_namespace(symbol),
             addresses,
             first_party=False,
             recursive=recursive,
