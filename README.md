@@ -337,6 +337,12 @@ To lint without any knowledge of third-party dependencies:
 use_classpath = false
 ```
 
+### Formatting with cljfmt
+
+`pants fmt` and `pants lint` run cljfmt with the configuration file at the root of the
+repository, if there is one: `.cljfmt.edn`, `.cljfmt.clj`, `cljfmt.edn` or `cljfmt.clj`. It
+applies to every file. A config file in a subdirectory is not used.
+
 ### Skip linting/formatting/checking per target
 
 ```python
