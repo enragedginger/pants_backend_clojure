@@ -6,16 +6,17 @@ import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
 from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
-from pants.core.goals.test import rules as test_goal_rules
+from pants.core.goals.test import rules as core_test_rules
 from pants.core.target_types import FilesGeneratorTarget, FileTarget
+from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
-from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
-from pants_backend_clojure.goals.test import rules as test_runner_rules
+from pants_backend_clojure.goals.test import rules as clojure_test_rules
+from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
     ClojureSourceTarget,
@@ -32,8 +33,10 @@ def rule_runner() -> RuleRunner:
         rules=[
             *JVM_BASE_RULES,
             *artifact_mapper.rules(),
-            *test_runner_rules(),
-            *test_goal_rules(),
+            *clojure_test_rules(),
+            *external_tool.rules(),
+            *namespace_analysis_rules(),
+            *core_test_rules(),
             *package_rules(),
             QueryRule(TestResult, [ClojureTestRequest.Batch]),
         ],
@@ -347,10 +350,11 @@ def test_test_with_global_extra_env_vars(rule_runner: RuleRunner) -> None:
 
 
 def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
-    """Test that missing namespace declaration produces clear error message.
+    """A test file with no namespace is a failed test, with a message that says so.
 
-    The file's comment must not spell out an ns form: the runner finds the namespace with a
-    regex over the whole file, comments included, and would take one from there.
+    It is not an error: an error would stop the whole run for the sake of one file (see
+    test_test_runner_namespace.py for a run over two files). The comment in the file spells out
+    an `ns` form, which is no declaration of one.
     """
     write_clojure_project(
         rule_runner,
@@ -367,7 +371,7 @@ def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
             ),
             "no_namespace_test.clj": dedent(
                 """\
-                ; This file declares no namespace.
+                ; This file has no (ns no-namespace-test) form.
                 (require '[clojure.test :refer [deftest is]])
 
                 (deftest test-something
@@ -377,14 +381,13 @@ def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
         },
     )
 
-    # The rule raises a ValueError, which the engine reports as an ExecutionError.
-    with pytest.raises(ExecutionError) as exc_info:
-        run_clojure_test(rule_runner, "tests", "no_namespace_test.clj")
+    result = run_clojure_test(rule_runner, "tests", "no_namespace_test.clj")
 
-    assert len(exc_info.value.wrapped_exceptions) == 1
-    error = exc_info.value.wrapped_exceptions[0]
-    assert isinstance(error, ValueError)
-    assert "Could not find namespace declaration in no_namespace_test.clj" in str(error)
+    assert result.exit_code == 1
+    assert result.stdout_bytes == b""
+    message = result.stderr_bytes.decode()
+    assert message.startswith("no_namespace_test.clj declares no Clojure namespace")
+    assert "ClojureScript" not in message
 
 
 def test_syntax_error_in_test_fails_with_message(rule_runner: RuleRunner) -> None:
