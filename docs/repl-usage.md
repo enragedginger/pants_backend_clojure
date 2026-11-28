@@ -110,6 +110,17 @@ pants help clojure-repl
 ```
 
 - `--[no-]clojure-repl-load-resolve-sources`: Load all sources in resolve (default: True)
+- `--clojure-repl-jvm-options="['-Xmx4g', '-Djdk.attach.allowAttachSelf']"`: JVM options for
+  the REPL, of whichever shell. They come after those of `[jvm].global_options`, which a REPL
+  now gets like every other JVM that Pants starts.
+
+### Arguments after `--`
+
+`pants repl --shell=<shell> <targets> -- <args>` puts `<args>` at the end of the REPL's command line:
+
+- `clojure`: they are the session's `*command-line-args*`.
+- `nrepl`: they are more options for nREPL's command line, such as `--middleware "[my.ns/wrap]"`.
+- `rebel`: none are taken, and Pants says so.
 
 ### nREPL
 
