@@ -5,6 +5,7 @@ from textwrap import dedent
 import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
 from pants.core.util_rules import external_tool
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import AllTargets
 from pants.jvm.target_types import JvmArtifactTarget
@@ -646,15 +647,15 @@ def test_generate_deps_edn_nested_source_dirs(rule_runner: RuleRunner) -> None:
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    # Run the goal
+    # Run the goal. Pants is told where the source roots are, as a repository with this layout
+    # tells it in pants.toml: the paths of deps.edn are Pants' source roots.
     result = rule_runner.run_goal_rule(
         GenerateDepsEdn,
+        global_args=[
+            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+            "--source-root-patterns=['src', 'test']",
+        ],
         args=["--generate-deps-edn-resolve=jvm-default"],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
@@ -683,10 +684,11 @@ def test_generate_deps_edn_nested_source_dirs(rule_runner: RuleRunner) -> None:
 
 
 def test_generate_deps_edn_many_targets(rule_runner: RuleRunner) -> None:
-    """Regression test: >10 targets must not overflow concurrently() positional args.
+    """More than ten targets: there was a time when the eleventh was one too many.
 
-    concurrently() form 2 only accepts up to 10 positional arguments. This test
-    ensures we use form 1 (single iterable) so any number of targets works.
+    The source files of the targets used to be asked for with `concurrently()`, whose form with
+    positional arguments takes ten at most. They are no longer asked for at all, and the test
+    stays for the number of targets.
     """
     num_sources = 8
     num_tests = 5  # total = 13 > 10
@@ -750,3 +752,72 @@ def test_generate_deps_edn_many_targets(rule_runner: RuleRunner) -> None:
     )
 
     assert result.exit_code == 0
+
+
+# -----------------------------------------------------------------------------------------------
+# The paths of deps.edn are Pants' source roots (`[source]` in pants.toml), as the classpath of
+# `pants repl` has them and as `test`, `check` and `package` look namespaces up.
+# -----------------------------------------------------------------------------------------------
+
+
+def _paths(rule_runner: RuleRunner, files: dict[str, str], options: list[str]) -> tuple[list[str], list[str]]:
+    """Generate deps.edn for a repository of `files`, and return its `:paths` and the `:test` alias's `:extra-paths`."""
+    import re
+    from pathlib import Path
+
+    write_clojure_project(rule_runner, files)
+    result = rule_runner.run_goal_rule(
+        GenerateDepsEdn,
+        global_args=[f"--jvm-resolves={repr(_JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default", *options],
+        args=["--generate-deps-edn-resolve=jvm-default"],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    assert result.exit_code == 0
+    content = (Path(rule_runner.build_root) / "deps.edn").read_text()
+
+    def strings(vector: str | None) -> list[str]:
+        return re.findall(r'"([^"]*)"', vector or "")
+
+    paths = re.search(r":paths \[(.*?)\]", content, re.DOTALL)
+    extra_paths = re.search(r":test \{:extra-paths \[(.*?)\]", content, re.DOTALL)
+    return strings(paths.group(1) if paths else None), strings(extra_paths.group(1) if extra_paths else None)
+
+
+_PROJECT = {
+    "project/BUILD": (
+        "clojure_sources(name='lib', sources=['src/**/*.clj'], dependencies=['3rdparty/jvm:org.clojure_clojure'])\n"
+        "clojure_tests(name='tests', sources=['test/**/*.clj'], dependencies=[':lib', '3rdparty/jvm:org.clojure_clojure'])\n"
+    ),
+    "project/src/app/core.clj": "(ns app.core)\n",
+    "project/src/scripts/run.clj": "(println :no-namespace-here)\n",
+    "project/test/app/core_test.clj": "(ns app.core-test\n  (:require [clojure.test :refer [deftest is]]))\n\n(deftest t\n  (is true))\n",
+}
+
+
+def test_paths_are_the_source_roots_of_pants(rule_runner: RuleRunner) -> None:
+    """One path for each root, however many files it has, and whether or not a file names a namespace."""
+    assert _paths(rule_runner, _PROJECT, ["--source-root-patterns=['src', 'test']"]) == (["project/src"], ["project/test"])
+
+
+def test_paths_follow_pants_where_it_has_not_been_told_of_a_root(rule_runner: RuleRunner) -> None:
+    """Pants knows a directory named `src` for a source root unless told otherwise, and not one named `test`.
+
+    Where it knows of none, the root is the build root, and `pants test` looks namespaces up from
+    there too. The paths say what Pants has, and not what the namespaces would have it be.
+    """
+    assert _paths(rule_runner, _PROJECT, []) == (["project/src"], ["."])
+
+
+def test_file_that_pants_has_no_source_root_for_stops_the_goal(rule_runner: RuleRunner) -> None:
+    """`root_patterns` that leave a Clojure file with no root: as `check` and `package` stop there, so does this."""
+    write_clojure_project(rule_runner, _PROJECT)
+
+    with pytest.raises(ExecutionError) as raised:
+        rule_runner.run_goal_rule(
+            GenerateDepsEdn,
+            global_args=[f"--jvm-resolves={repr(_JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']"],
+            args=["--generate-deps-edn-resolve=jvm-default"],
+            env_inherit=PYTHON_BOOTSTRAP_ENV,
+        )
+
+    assert "No source root found for `project/test/app/core_test.clj`" in str(raised.value)

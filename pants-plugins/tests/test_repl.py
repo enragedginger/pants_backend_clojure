@@ -690,6 +690,8 @@ def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -
     args = [
         f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
+        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+        "--source-marker-filenames=['BUILD']",
         # Note: NOT setting --no-clojure-repl-load-resolve-sources
         # Default should be True
     ]
@@ -775,6 +777,8 @@ def test_repl_load_resolve_sources_disabled_hermetic_mode(rule_runner: RuleRunne
     args = [
         f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
+        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+        "--source-marker-filenames=['BUILD']",
         "--no-clojure-repl-load-resolve-sources",  # Disable resolve-wide loading
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -917,6 +921,8 @@ def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
         [
             f"--jvm-resolves={repr(JVM_RESOLVES)}",
             "--jvm-default-resolve=jvm-default",
+            # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+            "--source-marker-filenames=['BUILD']",
             f"--coursier-repos={repr(coursier_repos)}",
         ],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
@@ -1020,6 +1026,8 @@ def _two_project_repl(
         [
             f"--jvm-resolves={repr(JVM_RESOLVES)}",
             "--jvm-default-resolve=jvm-default",
+            # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+            "--source-marker-filenames=['BUILD']",
             # Where preparing the missing JDK does not fail, the nREPL and Rebel jars are fetched too.
             "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']",
             *extra_args,
@@ -1116,3 +1124,106 @@ def test_newest_jdk_wins_when_requested_targets_disagree() -> None:
     other_17 = SimpleNamespace(jre_major_version=17)
     assert _newest_jdk([jdk_11, jdk_17, other_17]) is jdk_17  # type: ignore[list-item]
     assert _newest_jdk([other_17, jdk_17]) is other_17  # type: ignore[list-item]
+
+
+# -----------------------------------------------------------------------------------------------
+# Source roots
+#
+# The first-party code of a REPL is read from the workspace, by the directories on its classpath
+# that namespaces are looked up from. Those are Pants' source roots (`[source]` in pants.toml),
+# as they are for `test`, `check` and `package`: a namespace that a REPL can load is then one
+# that a test can load, and the other way about.
+# -----------------------------------------------------------------------------------------------
+
+_LIB = "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])"
+
+
+def _source_roots_of_repl(rule_runner: RuleRunner, files: dict[str, str], address: Address, options: Iterable[str] = ()) -> list[str]:
+    write_clojure_project(rule_runner, files)
+    rule_runner.set_options(
+        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", *options],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    request = rule_runner.request(ReplRequest, [ClojureRepl(targets=(rule_runner.get_target(address),))])
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    return [entry for entry in classpath if not entry.startswith("{chroot}/")]
+
+
+@pytest.mark.parametrize(
+    "options, files, address, source_roots",
+    [
+        pytest.param(
+            ["--source-root-patterns=['src']"],
+            {"src/app/BUILD": _LIB, "src/app/core.clj": "(ns app.core)\n"},
+            Address("src/app", target_name="lib", relative_file_path="core.clj"),
+            ["src"],
+            id="a root pattern, and namespaces that follow it",
+        ),
+        pytest.param(
+            ["--source-marker-filenames=['SRC_ROOT']"],
+            {"lib/SRC_ROOT": "", "lib/app/BUILD": _LIB, "lib/app/core.clj": "(ns app.core)\n"},
+            Address("lib/app", target_name="lib", relative_file_path="core.clj"),
+            ["lib"],
+            id="a marker file, and namespaces that follow it",
+        ),
+        pytest.param(
+            [],
+            {"lib/app/BUILD": _LIB, "lib/app/core.clj": "(ns app.core)\n"},
+            Address("lib/app", target_name="lib", relative_file_path="core.clj"),
+            ["."],
+            id="no root that Pants knows of but the build root, whatever the namespace says",
+        ),
+        pytest.param(
+            ["--source-marker-filenames=['BUILD']"],
+            {"lib/app/BUILD": _LIB, "lib/app/core.clj": "(ns app.core)\n"},
+            Address("lib/app", target_name="lib", relative_file_path="core.clj"),
+            ["lib/app"],
+            id="a marker file inside the package directory",
+        ),
+        pytest.param(
+            ["--source-root-patterns=['src']"],
+            {"src/scripts/BUILD": _LIB, "src/scripts/run.clj": "(println 1)\n"},
+            Address("src/scripts", target_name="lib", relative_file_path="run.clj"),
+            ["src"],
+            id="a file with no namespace has the root Pants gives it",
+        ),
+        pytest.param(
+            ["--source-root-patterns=['src', 'test']"],
+            {
+                "src/app/BUILD": _LIB,
+                "src/app/core.clj": "(ns app.core)\n",
+                "test/app/BUILD": "clojure_tests(name='tests', dependencies=['src/app:lib', '3rdparty/jvm:org.clojure_clojure'])",
+                "test/app/core_test.clj": "(ns app.core-test\n  (:require [app.core]))\n",
+            },
+            Address("test/app", target_name="tests", relative_file_path="core_test.clj"),
+            ["src", "test"],
+            id="a test, and the source it depends on",
+        ),
+    ],
+)
+def test_repl_source_roots_are_those_of_pants(
+    rule_runner: RuleRunner, options: list[str], files: dict[str, str], address: Address, source_roots: list[str]
+) -> None:
+    assert _source_roots_of_repl(rule_runner, files, address, options) == source_roots
+
+
+def test_repl_does_not_analyse_the_code_to_start() -> None:
+    """A REPL is put together without an analysis of anybody's namespaces.
+
+    Here the rules that analyse namespaces, and those that fetch clj-kondo for them, are not
+    there to be asked. Finding the source roots used to run clj-kondo on every file that the REPL
+    could reach, which is every Clojure file of the resolve.
+    """
+    rule_runner = RuleRunner(
+        rules=[*JVM_BASE_RULES, *repl_rules(), QueryRule(ReplRequest, [ClojureRepl])],
+        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, JvmArtifactTarget],
+    )
+
+    roots = _source_roots_of_repl(
+        rule_runner,
+        {"src/app/BUILD": _LIB, "src/app/core.clj": "(ns app.core)\n"},
+        Address("src/app", target_name="lib", relative_file_path="core.clj"),
+        ["--source-root-patterns=['src']"],
+    )
+
+    assert roots == ["src"]

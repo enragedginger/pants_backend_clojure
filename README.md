@@ -335,6 +335,34 @@ You'll probably want to add `deps.edn` to your `.gitignore` since it's a generat
 
 ## Configuration
 
+### Source roots
+
+Clojure finds the file of a namespace by its path from a source root: `my.app.core` is
+`my/app/core.clj` under one. Pants has to be told where the source roots are, in `pants.toml`,
+and every goal of this backend goes by them: `test`, `check`, `package`, `repl` and
+`generate-deps-edn`.
+
+```toml
+[source]
+# Every directory named `src` or `test` is a source root.
+root_patterns = ["src", "test"]
+```
+
+Unless it is told, Pants takes a directory named `src` for a source root, and not one named
+`test`; code anywhere else is looked up from the root of the repository. What is set here
+replaces that: with the patterns above, a Clojure file that is under no `src` or `test` has no
+source root, and Pants stops with "No source root found". Add `"/"` to the patterns to have
+such files looked up from the root of the repository.
+
+Pants can also take a source root from a marker: with `marker_filenames = ["BUILD"]`, every
+directory that holds a `BUILD` file is one. That fits a repository that keeps its `BUILD`
+files at the top of each source tree (`src/BUILD`, `test/BUILD`) and nowhere below, as this
+one does. A file that sits beside `src`, as `deps.edn` does, is no use as a marker: it marks
+the project directory, and `src` would be taken for part of every namespace.
+
+`pants roots` lists the source roots that Pants has found. When a test or a REPL "could not
+locate" a namespace whose file is there, look here first.
+
 ### Tool versions
 
 Override default tool versions in `pants.toml`:

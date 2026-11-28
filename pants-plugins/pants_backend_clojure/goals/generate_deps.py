@@ -2,8 +2,8 @@ from __future__ import annotations
 
 import tomllib
 from dataclasses import dataclass
+from pathlib import PurePath
 
-from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.engine.console import Console
 from pants.engine.fs import (
     CreateDigest,
@@ -13,24 +13,20 @@ from pants.engine.fs import (
 )
 from pants.engine.goal import Goal, GoalSubsystem
 from pants.engine.intrinsics import create_digest, get_digest_contents, path_globs_to_digest
-from pants.engine.rules import collect_rules, concurrently, goal_rule, implicitly
+from pants.engine.rules import collect_rules, goal_rule
 from pants.engine.target import AllTargets
 from pants.jvm.resolve.coursier_setup import CoursierSubsystem
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmResolveField
 from pants.option.option_types import StrOption
+from pants.source.source_root import SourceRootsRequest, get_source_roots
 
-from pants_backend_clojure.namespace_analysis import (
-    ClojureNamespaceAnalysisRequest,
-    analyze_clojure_namespaces,
-)
 from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureSourceTarget,
     ClojureTestSourceField,
     ClojureTestTarget,
 )
-from pants_backend_clojure.utils.source_roots import determine_source_root as _determine_source_root
 
 
 class GenerateDepsEdnSubsystem(GoalSubsystem):
@@ -202,25 +198,6 @@ def format_mvn_repos(repos: tuple[str, ...] | list[str]) -> str:
     return "{\n" + "\n".join(repo_entries) + "}"
 
 
-def determine_source_root(file_path: str, namespace: str | None) -> str | None:
-    """Determine the source root directory for a Clojure file.
-
-    For a file like projects/foo/src/example/core.clj with namespace example.core,
-    the source root is projects/foo/src.
-
-    Args:
-        file_path: The actual path to the Clojure source file
-        namespace: The parsed namespace for the file
-
-    Returns None if the namespace is not provided.
-    """
-    if not namespace:
-        return None
-
-    # Use the shared utility function with the actual file path
-    return _determine_source_root(file_path, namespace)
-
-
 @dataclass(frozen=True)
 class ClojureSourcesInfo:
     """Information about Clojure sources for a resolve."""
@@ -264,60 +241,17 @@ async def gather_clojure_sources_for_resolve(all_targets: AllTargets, jvm: JvmSu
         elif isinstance(target, ClojureTestTarget) and target.has_field(ClojureTestSourceField):
             test_targets.append(target)
 
-    # Fetch source files for all targets in parallel
-    source_file_requests = [SourceFilesRequest([t[ClojureSourceField]]) for t in source_targets] + [
-        SourceFilesRequest([t[ClojureTestSourceField]]) for t in test_targets
-    ]
-
-    all_source_files = await concurrently(determine_source_files(req) for req in source_file_requests)
-
-    # Use clj-kondo analysis to extract namespaces
-    all_analyses = await concurrently(
-        analyze_clojure_namespaces(ClojureNamespaceAnalysisRequest(sf.snapshot), **implicitly()) for sf in all_source_files
-    )
-
-    # Determine source roots
-    source_roots = set()
-    test_roots = set()
-
-    # Process source targets
-    for i, target in enumerate(source_targets):
-        source_files = all_source_files[i]
-        analysis = all_analyses[i]
-
-        if not source_files.files:
-            # Fallback: use target directory (only when no files match)
-            source_roots.add(target.address.spec_path or ".")
-            continue
-
-        file_path = source_files.files[0]
-        namespace = analysis.namespaces.get(file_path)
-        source_root = determine_source_root(file_path, namespace)
-        if source_root:
-            source_roots.add(source_root)
-        else:
-            # Fallback: use directory containing the file
-            source_roots.add("/".join(file_path.split("/")[:-1]) or ".")
-
-    # Process test targets
-    test_offset = len(source_targets)
-    for i, target in enumerate(test_targets):
-        source_files = all_source_files[test_offset + i]
-        analysis = all_analyses[test_offset + i]
-
-        if not source_files.files:
-            # Fallback: use target directory (only when no files match)
-            test_roots.add(target.address.spec_path or ".")
-            continue
-
-        file_path = source_files.files[0]
-        namespace = analysis.namespaces.get(file_path)
-        source_root = determine_source_root(file_path, namespace)
-        if source_root:
-            test_roots.add(source_root)
-        else:
-            # Fallback: use directory containing the file
-            test_roots.add("/".join(file_path.split("/")[:-1]) or ".")
+    # The paths are Pants' source roots, those of `[source]` in pants.toml: the directories that
+    # `test`, `check`, `package` and the REPL look namespaces up from. The files' paths are known
+    # from the targets, and nothing is read for it.
+    source_files = [t[ClojureSourceField].file_path for t in source_targets]
+    test_files = [t[ClojureTestSourceField].file_path for t in test_targets]
+    if not source_files and not test_files:
+        return ClojureSourcesInfo(source_paths=set(), test_paths=set())
+    roots = await get_source_roots(SourceRootsRequest.for_files([*source_files, *test_files]))
+    # Pants has the roots by `PurePath`, which may not spell a path as the target does.
+    source_roots = {roots.path_to_root[PurePath(file)].path for file in source_files}
+    test_roots = {roots.path_to_root[PurePath(file)].path for file in test_files}
 
     return ClojureSourcesInfo(source_paths=source_roots, test_paths=test_roots)
 
