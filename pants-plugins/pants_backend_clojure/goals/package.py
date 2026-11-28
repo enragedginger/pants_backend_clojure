@@ -23,6 +23,7 @@ from pants.engine.addresses import Address, Addresses
 from pants.engine.fs import (
     EMPTY_DIGEST,
     CreateDigest,
+    Digest,
     FileContent,
 )
 from pants.engine.internals.graph import resolve_coarsened_targets, transitive_targets
@@ -220,7 +221,7 @@ class _CompiledTogether:
 
 def _left_out_jars(
     entries: _ClasspathEntries, provided: ProvidedDependencies, third_party_jars: frozenset[str]
-) -> tuple[frozenset[str], tuple[_CompiledTogether, ...]]:
+) -> tuple[frozenset[str], tuple[_CompiledTogether, ...], tuple[tuple[Digest, str], ...]]:
     """The file names of the JARs that are left out of a deploy jar, each named exactly.
 
     - Third-party: the JARs of the lockfile entries that `provided` leaves out.
@@ -236,11 +237,15 @@ def _left_out_jars(
     value says so, for a warning. Keeping too much is the safe direction, and for the same
     reason a JAR that none of the above accounts for stays.
 
+    The third value is the first-party JARs of the provided targets again, each with a digest
+    that holds it, for looking inside: a `resources` target can hold Clojure source.
+
     `entries` are those of the classpath of the targets the jar keeps. A provided target that
     kept code depends on is on that classpath too, which is why this is needed at all.
     """
     left_out = {entry.file_name for entry in provided.lockfile_entries}
     compiled_together = []
+    provided_first_party = []
     for component, jars in _own_jars(entries).items():
         # A third-party JAR is the lockfile's business, above: an artifact's entry names its
         # dependencies' JARs too, and whether those go is not decided by who names them.
@@ -257,7 +262,8 @@ def _left_out_jars(
             compiled_together.append(_CompiledTogether(provided_members, kept_members, first_party))
         elif provided_members:
             left_out.update(first_party)
-    return frozenset(left_out), tuple(compiled_together)
+            provided_first_party.extend((entries.entry_of[component].digest, jar) for jar in first_party)
+    return frozenset(left_out), tuple(compiled_together), tuple(provided_first_party)
 
 
 @dataclass(frozen=True)
@@ -267,6 +273,8 @@ class _DeployJarClasspaths:
     third_party_jars: frozenset[str]
     jar_order: tuple[str, ...]
     left_out_jars: frozenset[str]
+    # The JARs built from provided first-party targets, each with a digest that holds it.
+    provided_first_party_jars: tuple[tuple[Digest, str], ...]
 
 
 async def _deploy_jar_classpaths(
@@ -302,7 +310,7 @@ async def _deploy_jar_classpaths(
         _third_party_jars(runtime_classpath),
         _classpath_entries(runtime_roots, runtime_classpath, factory),
     )
-    left_out_jars, compiled_together = _left_out_jars(entries, provided, third_party_jars)
+    left_out_jars, compiled_together, provided_first_party_jars = _left_out_jars(entries, provided, third_party_jars)
     for unit in compiled_together:
         logger.warning(
             f"`provided` cannot leave {', '.join(map(str, unit.provided))} out of {deploy_jar}'s jar. Pants compiles "
@@ -316,6 +324,7 @@ async def _deploy_jar_classpaths(
         third_party_jars=third_party_jars,
         jar_order=_jar_order(targets_in_order, compile_roots, compile_classpath),
         left_out_jars=left_out_jars,
+        provided_first_party_jars=provided_first_party_jars,
     )
 
 
@@ -559,14 +568,20 @@ async def package_clojure_deploy_jar(
     # own. The library's JAR is left out below, and those classes have to be left out too. So
     # the build is told which namespaces the left-out JARs hold. (The JARs are on the compile
     # classpath, so they are fetched already; and a JAR's entries are listed once and cached.)
+    # The same goes for the JAR of a provided first-party target that holds Clojure source, as
+    # a `resources` target can.
     provided_jars = await concurrently(coursier_fetch_one_coord(entry, **implicitly()) for entry in provided_deps.lockfile_entries)
+    listed = [
+        *((entry.coord.to_coord_str(), jar.digest, jar.filenames[0]) for entry, jar in zip(provided_deps.lockfile_entries, provided_jars)),
+        *((name, digest, name) for digest, name in classpaths.provided_first_party_jars),
+    ]
     provided_jar_listings = await concurrently(
-        list_jar_entries(JarEntriesRequest(jar.digest, jar.filenames[0]), **implicitly()) for jar in provided_jars
+        list_jar_entries(JarEntriesRequest(digest, filename), **implicitly()) for _, digest, filename in listed
     )
-    for entry, listing in zip(provided_deps.lockfile_entries, provided_jar_listings):
+    for (description, _, _), listing in zip(listed, provided_jar_listings):
         if listing.error is not None:
             logger.warning(
-                f"Could not read the provided JAR {entry.coord.to_coord_str()} to find the Clojure namespaces in it: "
+                f"Could not read the provided JAR {description} to find the Clojure namespaces in it: "
                 f"{listing.error}. If the application loads namespaces from it, their compiled classes will be in "
                 f"{field_set.address}'s jar although the JAR itself is left out."
             )

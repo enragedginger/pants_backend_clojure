@@ -643,7 +643,10 @@ def generate_build_script(
                   :class-dir no-class-dir
                   :uber-file uber-file
                   :main main-class
-                  :manifest extra-manifest
+                  ;; uber turns the dashes of :main into underscores for the manifest, which is
+                  ;; right for a namespace and wrong for a class that :gen-class named with a
+                  ;; dash. The class is known exactly here, and what is given here wins.
+                  :manifest (assoc extra-manifest "Main-Class" (str main-class))
                   :conflict-handlers {{"^data_readers.clj[c]?$" merge-data-readers}}
                   ;; LICENSE files only. These patterns are applied to the contents of the
                   ;; dependency JARs too, so nothing about namespaces belongs here.

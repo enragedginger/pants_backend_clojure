@@ -306,3 +306,39 @@ def test_provided_java_target_compiled_together_with_a_kept_one_stays_with_a_war
     [warning] = [w for w in _warnings(caplog) if "cannot leave src/plat/Api.java out" in w]
     assert "together with src/plat/Impl.java" in warning
     assert "src/myapp:jar" in warning
+
+
+def test_provided_resources_holding_clojure_source_take_their_compiled_classes_with_them(rule_runner: RuleRunner) -> None:
+    """A namespace can be on the classpath as a resource: a `.clj` file in a `resources` target.
+
+    Compiling the application compiles such a namespace too, when the application requires
+    it. If the resources are provided, the classes made from them have to go as the file goes.
+    """
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            "src/platform/BUILD": "resources(name='api', sources=['*.clj'])\n",
+            "src/platform/api.clj": '(ns platform.api)\n\n(defn greet [] "hello")\n',
+            "src/myapp/BUILD": dedent(
+                """\
+                clojure_source(name="core", source="core.clj", dependencies=["src/platform:api"])
+                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"], provided=["src/platform:api"])
+                """
+            ),
+            "src/myapp/core.clj": dedent(
+                """\
+                (ns myapp.core
+                  (:require [platform.api :as api])
+                  (:gen-class))
+
+                (defn -main [& args]
+                  (println (api/greet)))
+                """
+            ),
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "myapp/core__init.class" in entries
+    assert sorted(entry for entry in entries if entry.startswith("platform/")) == []
