@@ -22,7 +22,7 @@ This creates lockfiles like:
 3rdparty/jvm/java17.lock
 ```
 
-Third-party dependency inference works automatically after this step — no additional commands needed. Pants analyzes the JARs in your lockfiles at build time to discover which Clojure namespaces they provide.
+Third-party dependency inference works automatically after this step — no additional commands needed. Pants analyzes the JARs of your `jvm_artifact` targets at build time to discover which Clojure namespaces they provide.
 
 ### Step 2: Write Clojure Code
 
@@ -146,7 +146,9 @@ A pattern and a required namespace match whichever of them is written with dashe
 Setting `packages` does not stop Pants reading the artifact's own JAR. Namespaces in the JAR
 that none of its patterns cover are still found, so you only need a pattern for the namespaces
 you want to settle. (`packages` is the same field Pants' Java inference uses; a pattern written
-for Java packages does not cost the artifact its Clojure namespaces.)
+for Java packages does not cost the artifact its Clojure namespaces. The reverse does not hold:
+for Java classes, Pants maps an artifact with no `packages` to everything under its group, and
+setting `packages` replaces that default.)
 
 Keep a pattern as narrow as what the artifact owns. Because a claim wins over every JAR, a broad
 one takes namespaces that belong to other libraries, and nothing warns you: `packages=["clojure.**"]`
@@ -230,6 +232,17 @@ dependencies of a Clojure target in that resolve (`dependencies`, `peek`, `test`
 stops with an error naming the resolve and its lockfile, and
 `pants generate-lockfiles --resolve=<name>` fixes it. The lockfiles of resolves that no Clojure
 target uses are never read.
+
+A `jvm_artifact` whose local `jar=` file is missing stops inference for its resolve in the same
+way, with an error naming the path.
+
+### "clj-kondo failed ... while analysing namespaces in ..."
+
+To know which file provides a namespace, inference reads every Clojure file in the resolve of the
+target it is working on. If clj-kondo cannot analyse one of them, nothing in that resolve can be
+inferred, and the error names the file and shows clj-kondo's output. A file with a syntax error
+does not cause this (it is still analysed); a broken `.clj-kondo/config.edn` that Pants can see
+is the usual reason.
 
 ### "Could not read the JAR of ..."
 
