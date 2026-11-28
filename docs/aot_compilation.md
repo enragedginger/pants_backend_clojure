@@ -217,7 +217,9 @@ You'll see messages from tools.build about compilation and packaging progress.
 
 When using `provided` dependencies (dependencies available at runtime but not bundled in the JAR):
 
-1. AOT-compiled classes for provided namespaces are excluded from the JAR
+1. AOT-compiled classes for provided namespaces are excluded from the JAR. That covers your own
+   provided namespaces and the namespaces of provided libraries that ship source, which are
+   compiled along with your code
 2. Provided library JARs are not extracted into the uberjar
 
 See [Provided Dependencies](./provided_dependencies.md) for more information.

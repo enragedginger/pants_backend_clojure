@@ -37,6 +37,7 @@ def generate_build_script(
     java_cmd: str,
     provided_namespaces: tuple[str, ...] = (),
     provided_jar_prefixes: tuple[str, ...] = (),
+    provided_jar_namespaces: tuple[str, ...] = (),
     class_dir: str = "classes",
     uber_file: str = "app.jar",
 ) -> str:
@@ -57,6 +58,8 @@ def generate_build_script(
         provided_namespaces: Namespaces whose classes are left out of the final JAR, by name
             (e.g., ("api.interface",)). Dashes or underscores, either is taken.
         provided_jar_prefixes: JAR filename prefixes to exclude (e.g., ("org.clojure_clojure_",))
+        provided_jar_namespaces: Namespaces found in the JARs that are left out. The classes of
+            one of these are left out too, unless something the jar keeps provides it as well.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
     """
@@ -64,6 +67,7 @@ def generate_build_script(
     # worked out there, after compilation, from what the compiler wrote: a pattern on the
     # namespace's path cannot tell `a.b` from `a.b-c` or `a.b.c`.
     provided_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_namespaces)
+    provided_jar_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_jar_namespaces)
 
     # Always exclude LICENSE files and META-INF/license (avoids file/dir conflicts)
     exclusion_vec = '#"^LICENSE" #"(?i)^META-INF/license"'
@@ -86,6 +90,7 @@ def generate_build_script(
 (def exclusion-patterns [{exclusion_vec}])
 (def provided-jar-prefixes [{jar_prefixes_vec}])
 (def provided-namespaces [{provided_namespaces_vec}])
+(def provided-jar-namespaces [{provided_jar_namespaces_vec}])
 
 ;; ---------------------------------------------------------------------------
 ;; Leaving the classes of provided namespaces out
@@ -113,6 +118,11 @@ def generate_build_script(
 ;;
 ;; A file that a provided namespace brings in with `load` is provided too: every
 ;; source file among the provided sources counts, by its path.
+;;
+;; A provided JAR that ships source has its namespaces compiled here as well. The
+;; namespaces found in the left-out JARs are provided too, with one exception: a
+;; namespace that something kept also provides (a kept source file, or a kept JAR
+;; that bundles the same library) is what the application runs with, and stays.
 ;;
 ;; Not covered: a class named by a `gen-class` or `gen-interface` that is not a
 ;; top-level form (inside `do` or `when`, or what a macro expands to), or that
@@ -236,13 +246,42 @@ def generate_build_script(
           (str/replace java.io.File/separator "/")
           (str/replace #"\\.cljc?$" "")))))
 
+(defn namespaces-in-jars
+  "Those of ns-paths that one of the jars provides, as source or as a loader class."
+  [ns-paths jars]
+  (let [wanted (for [ns-path ns-paths, suffix [".clj" ".cljc" "__init.class"]] [ns-path (str ns-path suffix)])]
+    (if (empty? wanted)
+      #{{}}
+      (reduce (fn [found jar]
+                ;; A file that cannot be read as a zip puts nothing into the jar either.
+                (try
+                  (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
+                    (into found (for [[ns-path entry] wanted :when (.getEntry zip entry)] ns-path)))
+                  (catch java.io.IOException _ found)))
+              #{{}}
+              jars))))
+
+(defn provided-from-jars
+  "The namespace paths from the left-out JARs whose classes are to go: those compiled into the
+  class directory that nothing kept provides as well."
+  [files kept-src-dir kept-jars]
+  (let [present (set (namespaces-present files))
+        ;; A JAR that ships compiled classes has nothing compiled here, and costs nothing more.
+        compiled (filter present (map resource-path provided-jar-namespaces))
+        kept-as-source (set (source-paths kept-src-dir))
+        kept-in-jars (namespaces-in-jars (remove kept-as-source compiled) kept-jars)]
+    (remove #(or (kept-as-source %) (kept-in-jars %)) compiled)))
+
 (defn delete-provided-classes!
   "Delete from dir the class files that belong to a provided namespace. Returns how many.
-  kept-src-dir and provided-src-dir hold the first-party sources, kept and provided."
-  [dir kept-src-dir provided-src-dir]
-  (let [provided (into (set (map resource-path provided-namespaces)) (source-paths provided-src-dir))
+  kept-src-dir and provided-src-dir hold the first-party sources, kept and provided;
+  kept-jars are the JARs that go into the jar."
+  [dir kept-src-dir provided-src-dir kept-jars]
+  (let [files (vec (class-files dir))
+        provided (-> (set (map resource-path provided-namespaces))
+                     (into (source-paths provided-src-dir))
+                     (into (provided-from-jars files kept-src-dir kept-jars)))
         provided-namespaces (ns-paths-with-fn-paths provided)
-        files (vec (class-files dir))
         ;; A provided namespace counts as present even if its loader class is not there.
         namespaces (ns-paths-with-fn-paths (into provided (namespaces-present files)))
         named (named-classes [kept-src-dir provided-src-dir])
@@ -332,9 +371,9 @@ def generate_build_script(
                        :java-cmd java-cmd}})
 
       ;; The compile also wrote the classes of the provided namespaces it loaded.
-      (when (seq provided-namespaces)
-        (println "Provided namespaces:" (count provided-namespaces)
-                 "- class files left out:" (delete-provided-classes! class-dir "src" "provided-src")))
+      (when (or (seq provided-namespaces) (seq provided-jar-namespaces))
+        (println "Class files of provided namespaces left out:"
+                 (delete-provided-classes! class-dir "src" "provided-src" uber-jars)))
 
       ;; Build uberjar with runtime classpath (excludes provided deps)
       (println "Building uberjar" (str uber-file "..."))
@@ -378,6 +417,7 @@ class ToolsBuildUberjarRequest:
     provided_namespaces: tuple[str, ...]  # Namespaces to exclude from the final JAR
     provided_jar_prefixes: tuple[str, ...]  # JAR filename prefixes to exclude (e.g., "org.clojure_clojure_")
     jdk: JvmJdkField | None = None
+    provided_jar_namespaces: tuple[str, ...] = ()  # Namespaces found in the JARs that are left out
 
 
 @dataclass(frozen=True)
@@ -425,6 +465,7 @@ async def build_uberjar_with_tools_build(
         main_class=request.main_class,
         java_cmd=java_cmd,
         provided_namespaces=request.provided_namespaces,
+        provided_jar_namespaces=request.provided_jar_namespaces,
         provided_jar_prefixes=request.provided_jar_prefixes,
         class_dir="classes",
         uber_file="app.jar",

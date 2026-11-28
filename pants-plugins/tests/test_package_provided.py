@@ -32,7 +32,7 @@ from pants_backend_clojure.provided_dependencies import rules as provided_depend
 from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
 from pants_backend_clojure.target_types import ClojureDeployJarTarget, ClojureSourcesGeneratorTarget, ClojureSourceTarget
 from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, open_built_jar
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, local_jar_artifacts, open_built_jar
 
 
 @pytest.fixture
@@ -315,3 +315,152 @@ def test_provided_namespace_above_the_main_namespace(rule_runner: RuleRunner) ->
 
     assert result.exit_code == 0, result.stderr.decode()
     assert result.stdout.decode().strip() == "my app"
+
+
+# -----------------------------------------------------------------------------------------------
+# Provided third-party libraries that ship source
+#
+# Most Clojure libraries are JARs of `.clj` files. Compiling the application compiles every
+# namespace it loads from one, into the same directory as the application's own classes. When
+# the library is provided, its JAR is left out; those classes have to be left out as well.
+# -----------------------------------------------------------------------------------------------
+
+
+def _with_local_libraries(jars: dict[str, dict[str, str]]) -> dict[str, str | bytes]:
+    """The Clojure runtime from Maven plus `jars`, source libraries built here, in the `java17` resolve."""
+    return {
+        "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+        **local_jar_artifacts(
+            jars,
+            resolve="java17",
+            directory="3rdparty/local",
+            lockfile="locks/jvm/java17.lock.jsonc",
+            extra_lockfile=CLOJURE_LOCKFILE,
+        ),
+    }
+
+
+_SRCLIB = '(ns acme.srclib)\n\n(defrecord Greeting [text])\n(defn hello [] (:text (->Greeting "hello from srclib")))\n'
+
+
+def test_provided_source_library_leaves_no_compiled_classes_behind(rule_runner: RuleRunner) -> None:
+    """A provided library that ships source: its JAR was left out, its compiled classes were not.
+
+    The jar held `acme/srclib__init.class` and the rest, compiled from the provided JAR's
+    source, although the library was meant to be supplied where the jar runs.
+    """
+    rule_runner.write_files(
+        {
+            **_with_local_libraries({"srclib": {"acme/srclib.clj": _SRCLIB}}),
+            "src/myapp/BUILD": dedent(
+                """\
+                clojure_source(name="core", source="core.clj")
+                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"], provided=["3rdparty/local:srclib"])
+                """
+            ),
+            "src/myapp/core.clj": dedent(
+                """\
+                (ns myapp.core
+                  (:require [acme.srclib :as srclib])
+                  (:gen-class))
+
+                (defn -main [& args]
+                  (println (srclib/hello)))
+                """
+            ),
+        }
+    )
+
+    built = package(rule_runner, Address("src/myapp", target_name="jar"))
+    entries = entries_of(rule_runner, built)
+
+    assert "myapp/core__init.class" in entries
+    assert "clojure/lang/RT.class" in entries
+    assert sorted(entry for entry in entries if entry.startswith("acme/")) == []
+
+    result = run_jar(rule_runner, built, "myapp.core", {"acme/srclib.clj": _SRCLIB})
+
+    assert result.exit_code == 0, result.stderr.decode()
+    assert result.stdout.decode().strip() == "hello from srclib"
+
+
+def test_namespace_in_a_provided_jar_and_a_kept_jar_keeps_its_classes(rule_runner: RuleRunner) -> None:
+    """Some JARs bundle other libraries. `bundler` is provided and ships a copy of `shared.util`;
+    the kept `shared` ships it too, and that copy is what the application runs with.
+
+    So the classes compiled for `shared.util` stay, and those for `bundler.core`, which only the
+    provided JAR has, go. `myapp.own` is in the provided JAR too, and in the application's own
+    sources: its classes stay as well.
+    """
+    shared = "(ns shared.util)\n\n(defn twice [x] (* 2 x))\n"
+    bundler = "(ns bundler.core (:require [shared.util :as util]))\n\n(defn four [] (util/twice 2))\n"
+    own = "(ns myapp.own)\n\n(defn zero [] 0)\n"
+    rule_runner.write_files(
+        {
+            **_with_local_libraries(
+                {
+                    "shared": {"shared/util.clj": shared},
+                    "bundler": {"bundler/core.clj": bundler, "shared/util.clj": shared, "myapp/own.clj": own},
+                }
+            ),
+            "src/myapp/own.clj": own,
+            "src/myapp/BUILD": dedent(
+                """\
+                clojure_source(name="core", source="core.clj", dependencies=["3rdparty/local:shared", "3rdparty/local:bundler"])
+                clojure_source(name="own", source="own.clj")
+                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"], provided=["3rdparty/local:bundler"])
+                """
+            ),
+            "src/myapp/core.clj": dedent(
+                """\
+                (ns myapp.core
+                  (:require [bundler.core :as bundler]
+                            [myapp.own :as own]
+                            [shared.util :as util])
+                  (:gen-class))
+
+                (defn -main [& args]
+                  (println (+ (bundler/four) (util/twice 1) (own/zero))))
+                """
+            ),
+        }
+    )
+
+    built = package(rule_runner, Address("src/myapp", target_name="jar"))
+    entries = entries_of(rule_runner, built)
+
+    assert {"shared/util__init.class", "shared/util$twice.class", "shared/util.clj"} <= entries
+    assert {"myapp/own__init.class", "myapp/own$zero.class", "myapp/own.clj"} <= entries
+    assert sorted(entry for entry in entries if entry.startswith("bundler/")) == []
+
+    result = run_jar(rule_runner, built, "myapp.core", {"bundler/core.clj": bundler})
+
+    assert result.exit_code == 0, result.stderr.decode()
+    assert result.stdout.decode().strip() == "6"
+
+
+def test_provided_precompiled_jar_is_simply_left_out(rule_runner: RuleRunner) -> None:
+    """Clojure's own JAR ships compiled classes, so nothing of it is compiled again.
+
+    Providing it leaves the jar with the application alone, and the jar runs where Clojure is.
+    """
+    rule_runner.write_files(
+        {
+            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            "src/myapp/BUILD": dedent(
+                """\
+                clojure_source(name="core", source="core.clj")
+                clojure_deploy_jar(
+                    name="jar", main="myapp.core", dependencies=[":core"], provided=["3rdparty/jvm:org.clojure_clojure"]
+                )
+                """
+            ),
+            "src/myapp/core.clj": '(ns myapp.core\n  (:gen-class))\n\n(defn -main [& args]\n  (println "no clojure inside"))\n',
+        }
+    )
+
+    entries = entries_of(rule_runner, package(rule_runner, Address("src/myapp", target_name="jar")))
+
+    assert {"myapp/core.class", "myapp/core__init.class", "myapp/core$_main.class"} <= entries
+    assert sorted(entry for entry in entries if entry.startswith("clojure/")) == []

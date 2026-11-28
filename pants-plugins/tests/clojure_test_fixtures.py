@@ -492,7 +492,7 @@ def open_built_jar(rule_runner: RuleRunner, built_package: BuiltPackage) -> zipf
 
 
 def local_jar_artifacts(
-    jars: Mapping[str, Iterable[str] | bytes],
+    jars: Mapping[str, Iterable[str] | Mapping[str, str] | bytes],
     *,
     packages: Mapping[str, list[str]] | None = None,
     resolve: str | None = None,
@@ -502,11 +502,13 @@ def local_jar_artifacts(
     depends_on: Mapping[str, Iterable[str]] | None = None,
     listed_dependencies: Mapping[str, Iterable[str]] | None = None,
     undeclared: Iterable[str] = (),
+    extra_lockfile: str | None = None,
 ) -> dict[str, str | bytes]:
     """Files for `jvm_artifact` targets whose jars are built here, with a lockfile that pins them.
 
-    `jars` maps a target name to the entry paths of its jar, or to bytes to use as the jar
-    file as they are (for a file that is not a jar at all). Each becomes the artifact
+    `jars` maps a target name to the entry paths of its jar (empty files), to a mapping of entry
+    path to content (a library with real source in it), or to bytes to use as the jar file as
+    they are (for a file that is not a jar at all). Each becomes the artifact
     `com.example:<name>:1.0` at `<directory>:<name>`, declared with `jar=`, so nothing is
     downloaded. Use it when a test needs to say exactly what a jar holds, for instance two
     artifacts that ship the same namespace:
@@ -524,6 +526,10 @@ def local_jar_artifacts(
     that, as Coursier writes it. `listed_dependencies` overrides an entry's `dependencies`, for a
     lockfile whose two fields disagree. A name in `undeclared` gets its lockfile entry but no
     `jvm_artifact` target: a dependency of a declared artifact that nothing declares.
+
+    `extra_lockfile` is the text of another lockfile whose entries go into this one as well,
+    for a resolve that has real artifacts (`CLOJURE_LOCKFILE`, say) beside the local ones. The
+    `jvm_artifact` targets for those are the caller's to write.
     """
     packages = packages or {}
     assert packages.keys() <= jars.keys(), f"`packages` names artifacts that are not in `jars`: {sorted(packages.keys() - jars.keys())}"
@@ -560,10 +566,11 @@ def local_jar_artifacts(
         if isinstance(jar_entries, bytes):
             content = jar_entries
         else:
+            contents = jar_entries if isinstance(jar_entries, Mapping) else dict.fromkeys(jar_entries, "")
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w") as jar:
-                for entry in jar_entries:
-                    jar.writestr(entry, "")
+                for entry, text in contents.items():
+                    jar.writestr(entry, text)
             content = buffer.getvalue()
         coord = coordinate(name)
         declared = name not in undeclared
@@ -587,6 +594,11 @@ def local_jar_artifacts(
                 pants_address=f"{directory}:{name}" if declared else None,
             )
         )
+
+    if extra_lockfile is not None:
+        extra = CoursierResolvedLockfile.from_serialized(extra_lockfile.encode())
+        entries.extend(extra.entries)
+        requirements.extend(extra.metadata.requirements)  # type: ignore[union-attr]
 
     files[f"{directory}/BUILD"] = "".join(build_lines)
     files[lockfile] = _lockfile(entries, requirements)
