@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import logging
-import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
@@ -74,36 +73,6 @@ from pants_backend_clojure.tools_build_uberjar import (
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
 
 logger = logging.getLogger(__name__)
-
-
-def extract_main_class(main_namespace: str, source_content: str) -> str:
-    """Extract the main class name from a Clojure source file.
-
-    If the namespace has (:gen-class :name com.example.MyClass), returns "com.example.MyClass".
-    Otherwise, returns the munged namespace name (hyphens -> underscores).
-
-    Args:
-        main_namespace: The namespace name (e.g., "my-app.core")
-        source_content: The source file content
-
-    Returns:
-        The main class name for the manifest
-    """
-    # Look for :name in gen-class declaration
-    # Match patterns like:
-    #   (:gen-class :name com.example.MyClass)
-    #   (:gen-class :init init :name com.example.MyClass :methods [...])
-    gen_class_name_match = re.search(
-        r"\(:gen-class[^)]*:name\s+([\w.-]+)",
-        source_content,
-        re.DOTALL,
-    )
-
-    if gen_class_name_match:
-        return gen_class_name_match.group(1)
-    else:
-        # Default: munge namespace name (hyphens -> underscores)
-        return main_namespace.replace("-", "_")
 
 
 @dataclass(frozen=True)
@@ -463,7 +432,6 @@ async def package_clojure_deploy_jar(
         source_only_result = await build_uberjar_with_tools_build(
             ToolsBuildUberjarRequest(
                 main_namespace="clojure.main",
-                main_class="clojure.main",
                 compile_classpath=classpaths.runtime,
                 runtime_classpath=classpaths.runtime,
                 source_digest=source_digest,
@@ -501,23 +469,11 @@ async def package_clojure_deploy_jar(
         SourceFilesRequest(source_fields),
     )
 
-    # Analyze source files to validate main namespace has (:gen-class)
+    # The main namespace has to be among the sources. Whether it has a `:gen-class`, which class
+    # that makes and whether the class can be started is for the build to say, after compiling:
+    # it has Clojure's reader to read the source with.
     namespace_analysis = await analyze_clojure_namespaces(ClojureNamespaceAnalysisRequest(source_files.snapshot), **implicitly())
-    digest_contents = await get_digest_contents(source_files.snapshot.digest)
-
-    # Validate main namespace has (:gen-class)
-    # Build reverse mapping: namespace -> file path
-    namespace_to_file = {ns: path for path, ns in namespace_analysis.namespaces.items()}
-    main_source_path = namespace_to_file.get(main_namespace)
-    main_source_file = None
-
-    if main_source_path:
-        for file_content in digest_contents:
-            if file_content.path == main_source_path:
-                main_source_file = file_content.content.decode("utf-8")
-                break
-
-    if not main_source_file:
+    if main_namespace not in namespace_analysis.namespaces.values():
         raise ValueError(
             f"Could not find source file for main namespace '{main_namespace}'.\n\n"
             f"Common causes:\n"
@@ -528,24 +484,6 @@ async def package_clojure_deploy_jar(
             f"  1. Verify dependencies: pants dependencies {field_set.address}\n"
             f"  2. Check file contains (ns {main_namespace}) declaration\n"
             f"  3. Ensure the namespace follows Clojure naming conventions\n"
-        )
-
-    # Check for (:gen-class) in the namespace declaration
-    ns_with_gen_class = re.search(
-        r"\(ns\s+[\w.-]+.*?\(:gen-class",
-        main_source_file,
-        re.DOTALL,
-    )
-
-    if not ns_with_gen_class:
-        raise ValueError(
-            f"Main namespace '{main_namespace}' must include (:gen-class) in its ns declaration "
-            f"to be used as an entry point for an executable JAR.\n\n"
-            f"Example:\n"
-            f"(ns {main_namespace}\n"
-            f"  (:gen-class))\n\n"
-            f"(defn -main [& args]\n"
-            f'  (println "Hello, World!"))'
         )
 
     # Both classpaths:
@@ -606,9 +544,6 @@ async def package_clojure_deploy_jar(
     else:
         provided_source_digest = EMPTY_DIGEST
 
-    # Extract main class (handles :gen-class :name if present)
-    main_class = extract_main_class(main_namespace, main_source_file)
-
     # A provided library that ships source is compiled along with the application: every
     # namespace the application loads from it gets its classes written beside the application's
     # own. The library's JAR is left out below, and those classes have to be left out too. So
@@ -633,7 +568,6 @@ async def package_clojure_deploy_jar(
     result = await build_uberjar_with_tools_build(
         ToolsBuildUberjarRequest(
             main_namespace=main_namespace,
-            main_class=main_class,
             compile_classpath=classpaths.compile,
             runtime_classpath=classpaths.runtime,
             source_digest=runtime_source_digest,

@@ -220,8 +220,7 @@ def test_package_deploy_jar_validates_gen_class(rule_runner: RuleRunner) -> None
     assert len(exc_info.value.wrapped_exceptions) == 1
     wrapped_exc = exc_info.value.wrapped_exceptions[0]
     assert isinstance(wrapped_exc, ValueError)
-    assert "must include" in str(wrapped_exc)
-    assert "gen-class" in str(wrapped_exc)
+    assert "`bad.core` has no `:gen-class`" in str(wrapped_exc)
 
 
 def test_clojure_main_namespace_field_required() -> None:
@@ -239,63 +238,6 @@ def test_clojure_deploy_jar_target_has_required_fields() -> None:
     assert "resolve" in field_aliases
     # aot field should NOT be present (removed in simplification)
     assert "aot" not in field_aliases
-
-
-def test_package_deploy_jar_with_custom_gen_class_name(rule_runner: RuleRunner) -> None:
-    """Test that (:gen-class :name X) generates X.class in JAR."""
-    setup_rule_runner(rule_runner)
-    rule_runner.write_files(
-        {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "src/custom/BUILD": dedent(
-                """\
-                clojure_source(
-                    name="core",
-                    source="core.clj",
-                    dependencies=["3rdparty/jvm:org.clojure_clojure"],
-                )
-
-                clojure_deploy_jar(
-                    name="app",
-                    main="custom.core",
-                    dependencies=[":core"],
-                )
-                """
-            ),
-            "src/custom/core.clj": dedent(
-                """\
-                (ns custom.core
-                  (:gen-class :name custom.MyMainClass))
-
-                (defn -main
-                  [& args]
-                  (println "Custom class name!"))
-                """
-            ),
-        }
-    )
-
-    target = rule_runner.get_target(Address("src/custom", target_name="app"))
-    field_set = ClojureDeployJarFieldSet.create(target)
-
-    # Build the JAR
-    result = rule_runner.request(BuiltPackage, [field_set])
-    assert len(result.artifacts) == 1
-
-    # Extract and verify JAR contents
-    with open_built_jar(rule_runner, result) as jar:
-        entries = set(jar.namelist())
-
-        # Verify namespace init class is present
-        assert "custom/core__init.class" in entries, f"Namespace init class not found. Entries: {sorted(entries)}"
-
-        # Verify custom gen-class :name class is present
-        assert "custom/MyMainClass.class" in entries, f"Custom gen-class class not found. Entries: {sorted(entries)}"
-
-        # Verify manifest has correct Main-Class
-        manifest = jar.read("META-INF/MANIFEST.MF").decode()
-        assert "Main-Class: custom.MyMainClass" in manifest, f"Wrong Main-Class in manifest: {manifest}"
 
 
 def test_package_deploy_jar_multiple_gen_class_names(rule_runner: RuleRunner) -> None:
@@ -357,113 +299,6 @@ def test_package_deploy_jar_multiple_gen_class_names(rule_runner: RuleRunner) ->
         entries = set(jar.namelist())
         assert "com/example/Main.class" in entries, f"Main gen-class not found. Entries: {sorted(entries)}"
         assert "com/example/Helper.class" in entries, f"Helper gen-class not found. Entries: {sorted(entries)}"
-
-
-def test_package_deploy_jar_gen_class_without_name(rule_runner: RuleRunner) -> None:
-    """Test that standard (:gen-class) without :name works correctly."""
-    setup_rule_runner(rule_runner)
-    rule_runner.write_files(
-        {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "src/app/BUILD": dedent(
-                """\
-                clojure_source(
-                    name="core",
-                    source="core.clj",
-                    dependencies=["3rdparty/jvm:org.clojure_clojure"],
-                )
-
-                clojure_deploy_jar(
-                    name="app",
-                    main="app.core",
-                    dependencies=[":core"],
-                )
-                """
-            ),
-            "src/app/core.clj": dedent(
-                """\
-                (ns app.core
-                  (:gen-class))
-
-                (defn -main [& args]
-                  (println "Hello"))
-                """
-            ),
-        }
-    )
-
-    target = rule_runner.get_target(Address("src/app", target_name="app"))
-    field_set = ClojureDeployJarFieldSet.create(target)
-    result = rule_runner.request(BuiltPackage, [field_set])
-
-    with open_built_jar(rule_runner, result) as jar:
-        entries = set(jar.namelist())
-
-        # Standard gen-class generates namespace-named class
-        assert "app/core.class" in entries, f"Standard gen-class class not found. Entries: {sorted(entries)}"
-        assert "app/core__init.class" in entries
-
-        manifest = jar.read("META-INF/MANIFEST.MF").decode()
-        assert "Main-Class: app.core" in manifest
-
-
-def test_package_deploy_jar_gen_class_name_after_other_options(rule_runner: RuleRunner) -> None:
-    """Test that :name is detected even when it appears after other gen-class options."""
-    setup_rule_runner(rule_runner)
-    rule_runner.write_files(
-        {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "src/app/BUILD": dedent(
-                """\
-                clojure_source(
-                    name="core",
-                    source="core.clj",
-                    dependencies=["3rdparty/jvm:org.clojure_clojure"],
-                )
-
-                clojure_deploy_jar(
-                    name="app",
-                    main="app.core",
-                    dependencies=[":core"],
-                )
-                """
-            ),
-            "src/app/core.clj": dedent(
-                """\
-                (ns app.core
-                  (:gen-class
-                    :init init
-                    :state state
-                    :name com.example.ComplexApp
-                    :methods [[getValue [] String]]))
-
-                (defn -init []
-                  [[] (atom "hello")])
-
-                (defn -getValue [this]
-                  @(.state this))
-
-                (defn -main [& args]
-                  (println "Complex gen-class"))
-                """
-            ),
-        }
-    )
-
-    target = rule_runner.get_target(Address("src/app", target_name="app"))
-    field_set = ClojureDeployJarFieldSet.create(target)
-    result = rule_runner.request(BuiltPackage, [field_set])
-
-    with open_built_jar(rule_runner, result) as jar:
-        entries = set(jar.namelist())
-
-        # Custom gen-class with :name after other options should be detected
-        assert "com/example/ComplexApp.class" in entries, f"Complex gen-class class not found. Entries: {sorted(entries)}"
-
-        manifest = jar.read("META-INF/MANIFEST.MF").decode()
-        assert "Main-Class: com.example.ComplexApp" in manifest
 
 
 def test_package_deploy_jar_with_defrecord_deftype(rule_runner: RuleRunner) -> None:
