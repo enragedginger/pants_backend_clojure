@@ -530,6 +530,19 @@ timeout = 1800  # seconds; the default is 600
 
 ## Known Issues
 
+### Pants sits in a Coursier download and never finishes
+
+Pants downloads JARs with [Coursier](https://get-coursier.io/). Where something on the machine
+or the network stops Coursier from reaching a repository, it has been seen to wait without
+end and without an error: Pants shows `Long running tasks` with ``Running `coursier fetch`
+against ...`` (resolving, as `generate-lockfiles` does) or `Fetching with coursier: ...`
+(downloading the JARs of a lockfile) for as long as you let it. This was met with a firewall
+that has rules for each application (Little Snitch) and none yet for Coursier. `curl` to the
+same URL working proves nothing: it is another program. Allow the Coursier binary, which Pants
+runs under the name it downloads it by (`cs-aarch64-apple-darwin`, `cs-x86_64-pc-linux` and
+so on), to reach the repositories in `[coursier].repos`. Once a JAR has been downloaded it is
+not fetched again.
+
 ### Coursier drops transitive dependencies
 
 Pants uses [Coursier](https://get-coursier.io/) to resolve JVM dependencies. There is a [known bug](https://github.com/pantsbuild/pants/issues/22909) where Coursier's locking fails to include transitive dependencies when you request a non-default version of an intermediate dependency. This can cause missing dependency errors during compilation or at runtime.
@@ -607,7 +620,6 @@ backend_packages = [
     "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
-plugins_force_resolve = true  # re-resolves on every run; remove when done
 
 [python-repos]
 find_links = [
@@ -615,7 +627,11 @@ find_links = [
 ]
 ```
 
-Rebuild the wheel after each change and Pants will pick it up automatically.
+After rebuilding the wheel, run Pants once with `--no-pantsd --no-local-cache` in the consuming
+project. Pants remembers the plugins it has resolved by their requirement
+(`pants-backend-clojure==0.3.0`), not by what is in the wheel, so a wheel rebuilt under the
+same version is otherwise not installed again (`[GLOBAL].plugins_force_resolve` does not
+change that).
 
 ## Example Projects
 
