@@ -813,3 +813,13 @@ def test_entries_marked_cljs_are_left_out(rule_runner: RuleRunner) -> None:
     assert analysis.java_classes == FrozenDict(
         {"a.clj": ("java.io.Reader", "java.util.Date", "java.util.UUID"), "b.cljc": ("java.io.File",)}
     )
+
+
+def test_analysis_is_kept_from_the_configuration_in_a_home_directory(rule_runner: RuleRunner) -> None:
+    """The analysis decides which dependencies are inferred. A clj-kondo config in somebody's
+    home directory must not be able to change that: see `CLJ_KONDO_ENV`."""
+    snapshot = rule_runner.make_snapshot({"example/core.clj": "(ns example.core)\n"})
+
+    process = rule_runner.request(ClojureNamespaceAnalysisProcess, [ClojureNamespaceAnalysisRequest(snapshot)]).process
+
+    assert process.env["XDG_CONFIG_HOME"] == "__no_clj_kondo_config_home"

@@ -24,7 +24,7 @@ from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
-from pants_backend_clojure.subsystems.clj_kondo import CljKondo
+from pants_backend_clojure.subsystems.clj_kondo import CLJ_KONDO_ENV, CljKondo
 from pants_backend_clojure.utils.namespace_parser import provides_namespace
 
 
@@ -185,6 +185,8 @@ async def clojure_namespace_analysis_process(
                 " :output {:analysis {:java-class-usages true} :format :json}}",
             ],
             input_digest=input_digest,
+            # Without this a config in the user's home directory could change what is inferred.
+            env=CLJ_KONDO_ENV,
             description=f"Analyze {pluralize(len(request.snapshot.files), 'Clojure file')} with clj-kondo",
             level=LogLevel.DEBUG,
         )

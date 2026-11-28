@@ -5,6 +5,16 @@ from __future__ import annotations
 from pants.core.util_rules.external_tool import ExternalTool
 from pants.engine.platform import Platform
 from pants.option.option_types import ArgsListOption, BoolOption, SkipOption
+from pants.util.frozendict import FrozenDict
+
+# The environment for every clj-kondo process.
+#
+# Besides the `.clj-kondo/` directory it runs in, clj-kondo reads a configuration of the
+# user's own, from `$XDG_CONFIG_HOME/clj-kondo` or else from `.config/clj-kondo` in the home
+# directory, which it finds without the help of `$HOME`. A process's result must not depend
+# on a file in somebody's home directory: Pants caches it, and may share it. The variable is
+# therefore set, to a directory that does not exist.
+CLJ_KONDO_ENV = FrozenDict({"XDG_CONFIG_HOME": "__no_clj_kondo_config_home"})
 
 
 class CljKondo(ExternalTool):
@@ -34,13 +44,15 @@ class CljKondo(ExternalTool):
     config_discovery = BoolOption(
         default=True,
         help=(
-            "If true, Pants will search for configuration files "
-            "(.clj-kondo/config.edn) in the workspace and include them "
-            "in the sandbox when running clj-kondo. This allows clj-kondo "
-            "to respect project-specific linter configurations.\n\n"
+            "If true, clj-kondo runs with the repository's `.clj-kondo/` directory: its "
+            "`config.edn`, its hooks, and any library configuration committed there. Where a "
+            "library's configuration is committed, that copy is used and not the one the "
+            "library ships.\n\n"
             "Note: You must tell Pants to include the `.clj-kondo` directory by "
             'adding `"!/.clj-kondo/"` to `[GLOBAL].pants_ignore.add` in your '
-            "`pants.toml`, since Pants ignores dotfile directories by default."
+            "`pants.toml`, since Pants ignores dotfile directories by default. Until you do, "
+            "your own configuration is not seen, and linting runs with clj-kondo's defaults "
+            "and with what the libraries ship."
         ),
     )
 
@@ -50,10 +62,17 @@ class CljKondo(ExternalTool):
         default=True,
         advanced=True,
         help=(
-            "Include the full JVM classpath (transitive dependencies) when linting. "
-            "This allows clj-kondo to resolve symbols from dependencies and detect "
-            "more issues. Highly recommended for accuracy. May increase first-run "
-            "time, but subsequent runs are fast due to caching."
+            "Let clj-kondo know the third-party dependencies of the code it lints. Before "
+            "linting, every JAR in the resolve's lockfile is analysed. A call into a library is "
+            "then checked against the library (the number of arguments, whether the var exists "
+            "or is private), and the clj-kondo configuration that libraries ship for their own "
+            "macros takes effect.\n\n"
+            "The JARs are analysed again only when the lockfile, your `.clj-kondo/` directory "
+            "or the clj-kondo version changes; Pants caches the result. It takes a few seconds "
+            "for a small resolve and under a minute for a thousand JARs.\n\n"
+            "If false, files are linted with no knowledge of dependencies: calls into them are "
+            "not checked, and macros that need a library's configuration are not understood. "
+            "Calls between your own namespaces are checked either way."
         ),
     )
 

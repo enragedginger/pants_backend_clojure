@@ -305,6 +305,38 @@ version = "0.16.2"
 version = "1.4.0"
 ```
 
+### Linting with clj-kondo
+
+`pants lint` runs clj-kondo on your Clojure files. Before it lints, it has clj-kondo analyse
+the JARs of the resolve and then all of the resolve's first-party Clojure code, so that a call
+into another namespace is checked against that namespace: the number of arguments, whether the
+var exists, whether it is private. Libraries that ship clj-kondo configuration for their macros
+(under `clj-kondo.exports/` in the JAR) have it applied without your copying it anywhere.
+
+What a file is told about other namespaces comes from their source as it is now, and from
+nothing kept between runs, so `pants lint path/to/file.clj` and `pants lint ::` say the same
+about a file.
+
+Your own configuration is the repository's `.clj-kondo/` directory: `config.edn`, hooks, and
+any library configuration that is there (`.clj-kondo/imports/<org>/<lib>/`), which is used in
+place of what the library ships. Editors and clojure-lsp write library configuration into that
+directory by themselves, so either commit it or put it in `.gitignore`: what is there on one
+machine and not on another makes the two lint differently. A configuration in your home
+directory (`~/.config/clj-kondo`) is not read. **Pants does not see `.clj-kondo/` unless you
+un-ignore it**, because it ignores every directory whose name starts with a dot:
+
+```toml
+[GLOBAL]
+pants_ignore.add = ["!/.clj-kondo/"]
+```
+
+To lint without any knowledge of third-party dependencies:
+
+```toml
+[clj-kondo]
+use_classpath = false
+```
+
 ### Skip linting/formatting/checking per target
 
 ```python
