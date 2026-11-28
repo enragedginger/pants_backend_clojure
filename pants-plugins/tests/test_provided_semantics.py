@@ -22,7 +22,7 @@ from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
 from pants.jvm.resolve import jvm_tool
 from pants.jvm.resolve.coordinate import Coordinate, Coordinates
-from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry
+from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, CoursierResolvedLockfile
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
@@ -41,7 +41,7 @@ from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
     ClojureSourceTarget,
 )
-from tests.clojure_test_fixtures import JVM_BASE_RULES, local_jar_artifacts
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, LOCKFILE_WITH_DATA_JSON, LOCKFILE_WITH_JSR305, local_jar_artifacts
 
 
 @pytest.fixture
@@ -509,6 +509,27 @@ def test_entries_that_list_less_than_their_direct_dependencies_lead_to() -> None
     ]
 
     assert lockfile_entries_with_missing_links(entries) == [lib("short")]
+
+
+def _entries_of(lockfile: str):
+    return CoursierResolvedLockfile.from_serialized(lockfile.encode()).entries
+
+
+def test_lockfile_written_by_a_fixed_coursier_has_no_missing_links() -> None:
+    """This fixture was generated with Coursier 2.1.27. The check must not fire on it, Clojure's cycle and all."""
+    assert lockfile_entries_with_missing_links(_entries_of(LOCKFILE_WITH_DATA_JSON)) == []
+
+
+@pytest.mark.parametrize("lockfile", [CLOJURE_LOCKFILE, LOCKFILE_WITH_JSR305], ids=["clojure", "jsr305"])
+def test_lockfile_written_by_an_older_coursier_is_recognised(lockfile: str) -> None:
+    """These fixtures are older, and show the fault in the wild.
+
+    `spec.alpha` depends on `clojure`, which depends on `core.specs.alpha`; yet the entry for
+    `spec.alpha` lists `clojure` alone. `core.specs.alpha` is short of `spec.alpha` likewise.
+    """
+    short = lockfile_entries_with_missing_links(_entries_of(lockfile))
+
+    assert short == [("org.clojure", "core.specs.alpha"), ("org.clojure", "spec.alpha")]
 
 
 _APP_USING_KEPT_LIBRARY = {

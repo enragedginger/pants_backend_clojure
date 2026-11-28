@@ -144,6 +144,14 @@ Provided dependencies are **available during AOT compilation**. The Pants backen
 2. The final JAR excludes provided dependencies
 3. Both source files and compiled `.class` files from provided dependencies are excluded
 
+Which compiled classes belong to a provided namespace is worked out after compilation, class by
+class, so providing `a.b` does not touch `a.b-client` or `a.b.impl`. A class with a name of its
+own (`:gen-class :name`, `gen-class`, `gen-interface`) is matched to the namespace whose file
+names it. Two limits: such a class is recognised only where it is named in the `ns` form or in a
+top-level form, not inside `do` or `when` or in what a macro expands to; and the named classes of
+provided third-party JARs are not recognised at all. A class that is not recognised is judged by
+where its file lies.
+
 ## Complete Example: Web Application
 
 Here's a complete example of a web application that uses provided dependencies:

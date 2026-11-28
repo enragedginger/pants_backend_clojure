@@ -96,26 +96,47 @@ def run_jar(rule_runner: RuleRunner, built: BuiltPackage, main_class: str, provi
     return rule_runner.request(FallibleProcessResult, [process])
 
 
-_API = '(ns platform.api)\n\n(defn greeting [] "hello from the platform")\n'
+_API = "(ns platform.api (:require [platform.internal :as internal]))\n\n(defn greeting [] (internal/words))\n"
+_INTERNAL = '(ns platform.internal)\n\n(defn words [] "hello from the platform")\n'
+
+
+def entries_of(rule_runner: RuleRunner, built: BuiltPackage) -> set[str]:
+    with open_built_jar(rule_runner, built) as jar:
+        return set(jar.namelist())
 
 
 def test_provided_first_party_target_leaves_clojure_in_the_jar_and_the_jar_starts(rule_runner: RuleRunner) -> None:
-    """The reported failure: `provided=[":api"]` took the Clojure runtime out of the jar.
+    """The reported failures, in the reported setup: `provided=[":api"]` with `platform.api-client` kept.
 
-    Every Clojure target depends on Clojure, the provided one included, and everything a
-    provided target depends on used to be left out. The jar was built without complaint and
-    died on start with `NoClassDefFoundError: clojure/lang/Var`.
+    First, the Clojure runtime went: every Clojure target depends on it, the provided one
+    included, and everything a provided target depended on used to be left out. The jar was
+    built without complaint and died on start with `NoClassDefFoundError: clojure/lang/Var`.
+
+    Second, the compiled classes of `platform.api-client` went: classes were left out by a
+    pattern on the provided namespace's path, `platform/api.*`, which is also how the path of
+    `platform.api-client` begins.
+
+    `platform.internal` is used by the provided namespace alone, so it goes too, classes and all.
     """
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "src/platform/BUILD": "clojure_source(name='api', source='api.clj')\n",
+            "src/platform/BUILD": dedent(
+                """\
+                clojure_source(name="api", source="api.clj")
+                clojure_source(name="api_client", source="api_client.clj")
+                clojure_source(name="internal", source="internal.clj")
+                """
+            ),
             "src/platform/api.clj": _API,
+            "src/platform/internal.clj": _INTERNAL,
+            "src/platform/api_client.clj": (
+                "(ns platform.api-client (:require [clojure.string :as str]))\n\n(defn shout [s] (str/upper-case s))\n"
+            ),
             "src/myapp/BUILD": dedent(
                 """\
                 clojure_source(name="core", source="core.clj")
-                clojure_source(name="text", source="text.clj")
 
                 clojure_deploy_jar(
                     name="jar",
@@ -125,16 +146,15 @@ def test_provided_first_party_target_leaves_clojure_in_the_jar_and_the_jar_start
                 )
                 """
             ),
-            "src/myapp/text.clj": "(ns myapp.text (:require [clojure.string :as str]))\n\n(defn shout [s] (str/upper-case s))\n",
             "src/myapp/core.clj": dedent(
                 """\
                 (ns myapp.core
-                  (:require [myapp.text :as text]
-                            [platform.api :as api])
+                  (:require [platform.api :as api]
+                            [platform.api-client :as client])
                   (:gen-class))
 
                 (defn -main [& args]
-                  (println (text/shout (api/greeting))))
+                  (println (client/shout (api/greeting))))
                 """
             ),
         }
@@ -149,11 +169,149 @@ def test_provided_first_party_target_leaves_clojure_in_the_jar_and_the_jar_start
     assert "clojure/lang/RT.class" in entries
     assert "clojure/core__init.class" in entries
     assert "myapp/core__init.class" in entries
-    assert "myapp/text__init.class" in entries
-    assert [entry for entry in entries if entry.startswith("platform/")] == []
     assert "Main-Class: myapp.core" in manifest
+    # The kept namespace whose name begins like the provided one: source and classes.
+    assert {"platform/api_client.clj", "platform/api_client__init.class", "platform/api_client$shout.class"} <= entries
+    # The provided namespace and the one only it uses: nothing of either.
+    assert (
+        sorted(entry for entry in entries if entry.startswith(("platform/api.", "platform/api$", "platform/api__", "platform/internal")))
+        == []
+    )
 
-    result = run_jar(rule_runner, built, "myapp.core", {"platform/api.clj": _API})
+    result = run_jar(rule_runner, built, "myapp.core", {"platform/api.clj": _API, "platform/internal.clj": _INTERNAL})
 
     assert result.exit_code == 0, result.stderr.decode()
     assert result.stdout.decode().strip() == "HELLO FROM THE PLATFORM"
+
+
+def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleRunner) -> None:
+    """`a.b` is provided. `a.b-c` and `a.b.c` are not, and neither is a class another namespace puts under `a/b/`.
+
+    A class file is left out when it belongs to a provided namespace, which is not the same as
+    its path starting like that namespace's:
+
+    - `a/b_c...` and `a/b/c...` belong to `a.b-c` and `a.b.c`.
+    - `a/b/Rec.class` is a record of `a.b` and goes, with the rest of `a.b`.
+    - `a/b/Generated.class` is the `:gen-class :name` of `gen.under`, a kept namespace, and stays.
+      So does `a/b/IGenerated.class`, from a `gen-interface` further down that file, past a
+      `::alias/keyword` that a reader without the file's aliases would stop at.
+    - `elsewhere/Named.class` is the `:gen-class :name` of `a.b` itself, and goes.
+    - `a/b/extra__init.class` is a file `a.b` brings in with `load`. Nothing else uses it, so it
+      is left out with `a.b`, and its loader class goes although no namespace is named `a.b.extra`.
+    """
+    rule_runner.write_files(
+        {
+            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            "src/BUILD": dedent(
+                """\
+                clojure_source(name="core", source="myapp/core.clj")
+                clojure_source(name="a_b", source="a/b.clj", dependencies=[":a_b_extra"])
+                clojure_source(name="a_b_extra", source="a/b/extra.clj")
+                clojure_source(name="a_b_c_dash", source="a/b_c.clj")
+                clojure_source(name="a_b_c_dot", source="a/b/c.clj")
+                clojure_source(name="gen_under", source="gen/under.clj")
+                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"], provided=[":a_b"])
+                """
+            ),
+            "src/a/b.clj": dedent(
+                """\
+                (ns a.b
+                  (:gen-class :name elsewhere.Named))
+
+                (defrecord Rec [x])
+                (defn f [] 1)
+                (defn -main [& args] nil)
+                (load "b/extra")
+                """
+            ),
+            "src/a/b/extra.clj": "(in-ns 'a.b)\n\n(defn from-extra [] 4)\n",
+            "src/a/b_c.clj": "(ns a.b-c)\n\n(defrecord DashRec [x])\n(defn f [] 2)\n",
+            "src/a/b/c.clj": "(ns a.b.c)\n\n(defn f [] 3)\n",
+            "src/gen/under.clj": dedent(
+                """\
+                (ns gen.under
+                  (:require [clojure.string :as str])
+                  (:gen-class :name a.b.Generated))
+
+                (def tagged ::str/keyword)
+                (gen-interface :name a.b.IGenerated :methods [[go [] void]])
+                (defn -main [& args] nil)
+                """
+            ),
+            "src/myapp/core.clj": dedent(
+                """\
+                (ns myapp.core
+                  (:require [a.b] [a.b-c] [a.b.c] [gen.under])
+                  (:gen-class))
+
+                (defn -main [& args]
+                  (println (+ (a.b-c/f) (a.b.c/f))))
+                """
+            ),
+        }
+    )
+
+    entries = entries_of(rule_runner, package(rule_runner, Address("src", target_name="jar")))
+
+    kept = {
+        "a/b_c__init.class",
+        "a/b_c$f.class",
+        "a/b_c/DashRec.class",
+        "a/b/c__init.class",
+        "a/b/c$f.class",
+        "a/b/Generated.class",
+        "a/b/IGenerated.class",
+        "gen/under__init.class",
+        "myapp/core__init.class",
+    }
+    assert kept <= entries, sorted(kept - entries)
+    left_out = {
+        "a/b__init.class",
+        "a/b$f.class",
+        "a/b$from_extra.class",
+        "a/b/Rec.class",
+        "a/b.clj",
+        "a/b/extra.clj",
+        "a/b/extra__init.class",
+        "elsewhere/Named.class",
+    }
+    assert not (left_out & entries), sorted(left_out & entries)
+    assert sorted(entry for entry in entries if entry.startswith(("a/b$", "a/b/Rec"))) == []
+
+
+def test_provided_namespace_above_the_main_namespace(rule_runner: RuleRunner) -> None:
+    """`my.app` is provided and the main namespace is `my.app.main`.
+
+    The pattern on `my/app.*` used to remove every class of the main namespace as well, and
+    the jar could not find its main class.
+    """
+    app = '(ns my.app)\n\n(defn banner [] "my app")\n'
+    rule_runner.write_files(
+        {
+            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            "src/BUILD": dedent(
+                """\
+                clojure_source(name="app", source="my/app.clj")
+                clojure_source(name="main", source="my/app/main.clj")
+                clojure_deploy_jar(name="jar", main="my.app.main", dependencies=[":main"], provided=[":app"])
+                """
+            ),
+            "src/my/app.clj": app,
+            "src/my/app/main.clj": (
+                "(ns my.app.main\n  (:require [my.app :as app])\n  (:gen-class))\n\n(defn -main [& args]\n  (println (app/banner)))\n"
+            ),
+        }
+    )
+
+    built = package(rule_runner, Address("src", target_name="jar"))
+    entries = entries_of(rule_runner, built)
+
+    assert {"my/app/main.class", "my/app/main__init.class", "my/app/main$_main.class"} <= entries
+    assert sorted(entry for entry in entries if entry.startswith(("my/app__", "my/app$", "my/app."))) == []
+
+    result = run_jar(rule_runner, built, "my.app.main", {"my/app.clj": app})
+
+    assert result.exit_code == 0, result.stderr.decode()
+    assert result.stdout.decode().strip() == "my app"
