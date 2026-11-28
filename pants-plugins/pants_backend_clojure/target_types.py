@@ -145,7 +145,7 @@ class ClojureSourcesOverridesField(OverridesField):
         """
         overrides={
             "generated.clj": {"skip_cljfmt": True, "skip_clj_kondo": True},
-            "server.clj": {"skip_clojure_check": True},
+            "serve.clj": {"skip_clojure_check": True},
             ("legacy_a.clj", "legacy_b.clj"): {"tags": ["legacy"]},
         }
         """,

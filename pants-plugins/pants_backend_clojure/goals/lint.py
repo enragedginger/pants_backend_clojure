@@ -29,7 +29,6 @@ from dataclasses import dataclass
 
 from pants.base.glob_match_error_behavior import GlobMatchErrorBehavior
 from pants.core.goals.lint import LintResult, LintTargetsRequest
-from pants.core.util_rules.config_files import ConfigFilesRequest, find_config_file
 from pants.core.util_rules.external_tool import (
     DownloadedExternalTool,
     download_external_tool,
@@ -41,6 +40,7 @@ from pants.core.util_rules.partitions import (
 )
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.engine.fs import EMPTY_DIGEST, CreateDigest, Digest, DigestSubset, Directory, MergeDigests, PathGlobs
+from pants.engine.internals.graph import find_all_targets
 from pants.engine.intrinsics import (
     create_digest,
     digest_subset_to_digest,
@@ -52,7 +52,7 @@ from pants.engine.intrinsics import (
 from pants.engine.platform import Platform
 from pants.engine.process import FallibleProcessResult, Process
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import AllTargets, Target
+from pants.engine.target import Target
 from pants.jvm.resolve.coursier_fetch import (
     coursier_fetch_lockfile,
     get_coursier_lockfile_for_resolve,
@@ -87,6 +87,9 @@ _MAX_FILE_ARGUMENTS = 200_000
 # clj-kondo's exit codes for "no findings", "warnings" and "errors". Any other is clj-kondo
 # itself failing.
 _LINTED = (0, 2, 3)
+
+# Options that `[clj-kondo].args` may not have: see `clj_kondo_lint`.
+_ARGS_THAT_DEFEAT_THE_LINT = frozenset({"--dependencies", "--skip-lint", "--cache", "--cache-dir"})
 
 # How clj-kondo's output begins when it has printed its version or its usage text and done
 # nothing else. It does that, and exits 0, for `--help` and `--version`, and whenever `--lint`
@@ -302,7 +305,6 @@ async def _analysis_for_resolve(
 @rule
 async def partition_clj_kondo_by_resolve(
     request: CljKondoRequest.PartitionRequest,
-    all_targets: AllTargets,
     jvm: JvmSubsystem,
     clj_kondo: CljKondo,
     platform: Platform,
@@ -322,8 +324,11 @@ async def partition_clj_kondo_by_resolve(
     if not resolves_to_field_sets:
         return Partitions()
 
+    # Every target of the repository is asked for only now. Pants makes this request on every
+    # `pants lint`, with Clojure files to lint or without, and none of that is worth doing (or
+    # worth failing over, if a BUILD file somewhere is broken) when nothing is to be linted.
     first_party_by_resolve: dict[str, list[Target]] = defaultdict(list)
-    for target in all_targets:
+    for target in await find_all_targets(**implicitly()):
         if target.has_field(ClojureSourceField) and target.has_field(JvmResolveField):
             first_party_by_resolve[target[JvmResolveField].normalized_value(jvm)].append(target)
 
@@ -361,16 +366,20 @@ async def clj_kondo_lint(
     """Lint a batch of Clojure source files with clj-kondo, against the cache of their resolve."""
     downloaded_clj_kondo = await download_external_tool(clj_kondo.get_request(platform))
 
-    # The root config file, through Pants' own discovery, which also says when one was expected
-    # and not found; and then the whole `.clj-kondo/` tree, which holds it again together with
-    # the hooks and library configuration that it leaves out.
-    config_files = await find_config_file(
-        ConfigFilesRequest(
-            discovery=clj_kondo.config_discovery,
-            check_existence=[f"{_CONFIG_DIR}/config.edn"],
-        ),
-    )
+    refused = [arg for arg in clj_kondo.args if arg.split("=")[0] in _ARGS_THAT_DEFEAT_THE_LINT]
+    if refused:
+        raise ValueError(
+            f"`[clj-kondo].args` has {', '.join(refused)}, which `pants lint` cannot be run with. Options that have "
+            "clj-kondo analyse without reporting (`--dependencies`, `--skip-lint`) would make every lint pass; options "
+            "that move or switch off its cache (`--cache`, `--cache-dir`) would take away what it has been told about "
+            "the dependencies and the other files. Remove the option."
+        )
+
+    # The repository's `.clj-kondo/` tree: its config file, hooks and library configuration.
+    # And a `.clj-kondo` directory in any case: without one where it runs, clj-kondo goes
+    # looking in the directories above, which are the machine's and not the repository's.
     user_config_tree = await _user_config_tree(clj_kondo)
+    own_config_directory = await create_digest(CreateDigest([Directory(_CONFIG_DIR)]))
 
     source_files = await determine_source_files(
         SourceFilesRequest(element.sources for element in request.elements),
@@ -388,7 +397,7 @@ async def clj_kondo_lint(
             [
                 source_files.snapshot.digest,
                 downloaded_clj_kondo.digest,
-                config_files.snapshot.digest,
+                own_config_directory,
                 user_config_tree,
                 analysis_digest,
             ]
