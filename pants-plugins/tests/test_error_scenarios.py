@@ -8,7 +8,7 @@ import pytest
 from pants.core.goals.check import CheckResults
 from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
-from pants.core.goals.test import rules as test_goal_rules
+from pants.core.goals.test import rules as core_test_rules
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.jvm.dependency_inference import artifact_mapper
@@ -17,7 +17,7 @@ from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunn
 from pants_backend_clojure.goals import check as check_goal
 from pants_backend_clojure.goals.check import ClojureCheckFieldSet, ClojureCheckRequest
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
-from pants_backend_clojure.goals.test import rules as test_runner_rules
+from pants_backend_clojure.goals.test import rules as clojure_test_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
@@ -37,8 +37,8 @@ def rule_runner() -> RuleRunner:
             *external_tool.rules(),
             *namespace_analysis_rules(),
             *check_goal.rules(),
-            *test_runner_rules(),
-            *test_goal_rules(),
+            *clojure_test_rules(),
+            *core_test_rules(),
             *package_rules(),
             QueryRule(CheckResults, [ClojureCheckRequest]),
             QueryRule(TestResult, [ClojureTestRequest.Batch]),
@@ -223,8 +223,11 @@ def test_empty_namespace_declaration(rule_runner: RuleRunner) -> None:
     assert results.results[0] is not None
 
 
-def test_test_with_invalid_test_syntax(rule_runner: RuleRunner) -> None:
-    """Test runner handling of tests with invalid clojure.test syntax."""
+def test_deftest_with_no_body_is_a_test_that_passes(rule_runner: RuleRunner) -> None:
+    """`(deftest name)` is a test, to clojure.test, with nothing in it: it runs, and asserts nothing.
+
+    It is not a file that runs no tests, which would fail.
+    """
     write_clojure_project(
         rule_runner,
         {
@@ -234,7 +237,6 @@ def test_test_with_invalid_test_syntax(rule_runner: RuleRunner) -> None:
                 (ns invalid-test
                   (:require [clojure.test :refer [deftest is]]))
 
-                ; Invalid: deftest without a body
                 (deftest incomplete-test)
                 """
             ),
@@ -253,9 +255,8 @@ def test_test_with_invalid_test_syntax(rule_runner: RuleRunner) -> None:
         [ClojureTestRequest.Batch("", (field_set,), partition_metadata=None)],
     )
 
-    # Should handle incomplete test gracefully
-    # May pass (empty test) or fail depending on runner behavior
-    assert result is not None
+    assert result.exit_code == 0
+    assert "Ran 1 tests containing 0 assertions." in result.stdout_bytes.decode()
 
 
 def test_check_with_unicode_characters(rule_runner: RuleRunner) -> None:
