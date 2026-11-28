@@ -57,8 +57,11 @@ class ProvidedDependencies:
             as the targets it generates, which is what other targets depend on; a generic
             `target` is here with the targets it groups.
         addresses: Every target left out: the roots, and the targets reachable only through
-            them. First-party sources among these are compiled against but not packaged.
-        coordinates: The (group, artifact) of every lockfile entry left out.
+            them. First-party targets among these are compiled against but not packaged:
+            Clojure sources as sources, and other targets (Java, resources) as the JARs Pants
+            builds from them.
+        coordinates: The (group, artifact) of every lockfile entry left out. Packaging does not
+            go by these: a JAR is left out by its exact file name, from `lockfile_entries`.
         lockfile_entries: Those lockfile entries. `file_name` is the name the JAR has on the
             classpath.
     """

@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from pants.core.environments.target_types import EnvironmentField
@@ -11,6 +11,12 @@ from pants.core.goals.package import (
     BuiltPackageArtifact,
     OutputPathField,
     PackageFieldSet,
+)
+from pants.core.target_types import (
+    FilesGeneratingSourcesField,
+    FileSourceField,
+    RelocatedFilesOriginalTargetsField,
+    ResourcesGeneratingSourcesField,
 )
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.core.util_rules.stripped_source_files import strip_source_roots
@@ -23,11 +29,19 @@ from pants.engine.fs import (
 from pants.engine.internals.graph import resolve_coarsened_targets, transitive_targets
 from pants.engine.intrinsics import create_digest, get_digest_contents
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import CoarsenedTargets, TransitiveTargetsRequest
+from pants.engine.target import CoarsenedTarget, CoarsenedTargets, TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
 from pants.jvm.classpath import Classpath
 from pants.jvm.classpath import classpath as classpath_get
-from pants.jvm.compile import ClasspathEntryRequestFactory
+from pants.jvm.compile import (
+    ClasspathEntry,
+    ClasspathEntryRequest,
+    ClasspathEntryRequestFactory,
+    ClasspathRootOnlyWasInner,
+    ClasspathSourceAmbiguity,
+    ClasspathSourceMissing,
+    get_fallible_classpath_entry,
+)
 from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
 from pants.jvm.strip_jar import strip_jar as strip_jar_rules
 from pants.jvm.strip_jar.strip_jar import StripJarRequest, strip_jar
@@ -42,6 +56,7 @@ from pants_backend_clojure.namespace_analysis import (
     analyze_clojure_namespaces,
 )
 from pants_backend_clojure.provided_dependencies import (
+    ProvidedDependencies,
     ResolveProvidedDependenciesRequest,
     resolve_provided_dependencies,
 )
@@ -145,6 +160,194 @@ def _jar_order(targets_in_order: Iterable[Address], roots: CoarsenedTargets, cla
     return tuple(dict.fromkeys(name for address in targets_in_order for name in own_jars.get(address, ()) if name.endswith(".jar")))
 
 
+def _is_file_only(component: CoarsenedTarget) -> bool:
+    """Whether Pants leaves this dependency off a classpath: `file`, `files` and `relocated_files` targets."""
+    return all(
+        member.has_field(FileSourceField)
+        or member.has_field(FilesGeneratingSourcesField)
+        or member.has_field(RelocatedFilesOriginalTargetsField)
+        for member in component.members
+    )
+
+
+@dataclass(frozen=True)
+class _ClasspathEntries:
+    """The classpath entry of every target that a classpath reaches, by target.
+
+    `unknown` are the targets that belong on the classpath but whose entry could not be had
+    here. What their JARs are called is then not known, and nothing is concluded from it.
+    """
+
+    entry_of: Mapping[CoarsenedTarget, ClasspathEntry]
+    unknown: frozenset[CoarsenedTarget]
+
+
+async def _classpath_entries(roots: CoarsenedTargets, classpath: Classpath, factory: ClasspathEntryRequestFactory) -> _ClasspathEntries:
+    """The classpath entries of the roots of `classpath` and of everything they depend on.
+
+    `classpath` has one entry per root, in step with `roots`. The entries of what the roots
+    depend on are asked for here in the way Pants asked for them when it built the classpath
+    (see `classpath_dependency_requests` in pants.jvm.compile), so they are already made.
+    """
+    entry_of = dict(zip(roots, classpath.entries, strict=True))
+    others: list[CoarsenedTarget] = []
+    seen = set(entry_of)
+    pending = [dependency for component in roots for dependency in component.dependencies]
+    while pending:
+        component = pending.pop()
+        if component in seen or _is_file_only(component):
+            continue
+        seen.add(component)
+        others.append(component)
+        pending.extend(component.dependencies)
+
+    unknown: set[CoarsenedTarget] = set()
+    requests = []
+    for component in others:
+        try:
+            requests.append((component, factory.for_targets(component=component, resolve=classpath.resolve)))
+        except (ClasspathSourceMissing, ClasspathSourceAmbiguity, ClasspathRootOnlyWasInner):
+            unknown.add(component)
+    results = await concurrently(get_fallible_classpath_entry(**implicitly({request: ClasspathEntryRequest})) for _, request in requests)
+    for (component, _), result in zip(requests, results):
+        if result.output is None:
+            unknown.add(component)
+        else:
+            entry_of[component] = result.output
+    return _ClasspathEntries(entry_of, frozenset(unknown))
+
+
+def _own_jars(entries: _ClasspathEntries) -> dict[CoarsenedTarget, tuple[str, ...]]:
+    """For each target with a classpath entry, the JARs that are that target's own.
+
+    The entry of a target can name more than the JAR built from it: a `resources` target's
+    names its dependencies' JARs as well, and a `java_sources` generator's names those of the
+    files it generates targets for. Those are other targets' JARs, and are taken off here, so
+    that leaving a target out does not leave out what it depends on.
+
+    A target with a dependency whose entry is unknown is not in the result: which of the JARs
+    it names are its own cannot be told.
+    """
+    own: dict[CoarsenedTarget, tuple[str, ...]] = {}
+    for component, entry in entries.entry_of.items():
+        dependencies = [dependency for dependency in component.dependencies if not _is_file_only(dependency)]
+        if any(dependency not in entries.entry_of for dependency in dependencies):
+            continue
+        brought = {name for dependency in dependencies for name in entries.entry_of[dependency].filenames}
+        own[component] = tuple(name for name in entry.filenames if name.endswith(".jar") and name not in brought)
+    return own
+
+
+@dataclass(frozen=True)
+class _CompiledTogether:
+    """Provided targets that share a JAR with kept ones, so that `provided` cannot take effect."""
+
+    provided: tuple[Address, ...]
+    kept: tuple[Address, ...]
+    jars: tuple[str, ...]
+
+
+def _left_out_jars(
+    entries: _ClasspathEntries, provided: ProvidedDependencies, third_party_jars: frozenset[str]
+) -> tuple[frozenset[str], tuple[_CompiledTogether, ...]]:
+    """The file names of the JARs that are left out of a deploy jar, each named exactly.
+
+    - Third-party: the JARs of the lockfile entries that `provided` leaves out.
+    - First-party (compiled Java, resources, anything else that puts a JAR on the classpath):
+      the own JARs of the provided targets.
+    - The JAR of a `resources(...)` target generator. Pants builds one, with all the files in
+      it, for a dependency on the generator's name, besides the one it builds for each file.
+      The files' JARs are what the deploy jar is made of, each kept or provided for itself;
+      the generator's holds the same files again, the provided ones among them.
+
+    Targets that depend on each other are compiled as one unit into one JAR. When some of a
+    unit are provided and some are kept, the JAR cannot be split: it stays, and the second
+    value says so, for a warning. Keeping too much is the safe direction, and for the same
+    reason a JAR that none of the above accounts for stays.
+
+    `entries` are those of the classpath of the targets the jar keeps. A provided target that
+    kept code depends on is on that classpath too, which is why this is needed at all.
+    """
+    left_out = {entry.file_name for entry in provided.lockfile_entries}
+    compiled_together = []
+    for component, jars in _own_jars(entries).items():
+        # A third-party JAR is the lockfile's business, above: an artifact's entry names its
+        # dependencies' JARs too, and whether those go is not decided by who names them.
+        first_party = tuple(jar for jar in jars if jar not in third_party_jars)
+        if not first_party:
+            continue
+        if all(member.has_field(ResourcesGeneratingSourcesField) for member in component.members):
+            left_out.update(first_party)
+            continue
+        addresses = sorted(member.address for member in component.members)
+        provided_members = tuple(address for address in addresses if address in provided.addresses)
+        kept_members = tuple(address for address in addresses if address not in provided.addresses)
+        if provided_members and kept_members:
+            compiled_together.append(_CompiledTogether(provided_members, kept_members, first_party))
+        elif provided_members:
+            left_out.update(first_party)
+    return frozenset(left_out), tuple(compiled_together)
+
+
+@dataclass(frozen=True)
+class _DeployJarClasspaths:
+    compile: Classpath  # Every target of the deploy jar, provided or not. The runtime one again when nothing is compiled.
+    runtime: Classpath  # The targets the jar keeps. What they depend on is on it too, provided or not.
+    third_party_jars: frozenset[str]
+    jar_order: tuple[str, ...]
+    left_out_jars: frozenset[str]
+
+
+async def _deploy_jar_classpaths(
+    deploy_jar: Address,
+    all_addresses: Addresses,
+    targets_in_order: Iterable[Address],
+    provided: ProvidedDependencies,
+    factory: ClasspathEntryRequestFactory,
+    *,
+    aot: bool,
+) -> _DeployJarClasspaths:
+    """The classpaths of a deploy jar, and what is known about the JARs on them.
+
+    The compile classpath, of every target, is only asked for when something is compiled: a
+    source-only jar has no use for targets that only provided ones lead to.
+    """
+    runtime_addresses = Addresses(address for address in all_addresses if address not in provided.addresses)
+    # The roots of a classpath are asked for as well: they say which entry of the classpath is
+    # which target's. (Pants has them already; the classpath is built from them.)
+    runtime_classpath, runtime_roots = await concurrently(
+        classpath_get(**implicitly({runtime_addresses: Addresses})),
+        resolve_coarsened_targets(**implicitly({runtime_addresses: Addresses})),
+    )
+    if aot:
+        compile_classpath, compile_roots = await concurrently(
+            classpath_get(**implicitly({all_addresses: Addresses})),
+            resolve_coarsened_targets(**implicitly({all_addresses: Addresses})),
+        )
+    else:
+        compile_classpath, compile_roots = runtime_classpath, runtime_roots
+
+    third_party_jars, entries = await concurrently(
+        _third_party_jars(runtime_classpath),
+        _classpath_entries(runtime_roots, runtime_classpath, factory),
+    )
+    left_out_jars, compiled_together = _left_out_jars(entries, provided, third_party_jars)
+    for unit in compiled_together:
+        logger.warning(
+            f"`provided` cannot leave {', '.join(map(str, unit.provided))} out of {deploy_jar}'s jar. Pants compiles "
+            f"{'it' if len(unit.provided) == 1 else 'them'} together with {', '.join(map(str, unit.kept))}, which the jar keeps, "
+            f"into one JAR ({', '.join(unit.jars)}): targets that depend on each other are one compile unit. The whole JAR "
+            "stays in the jar. To leave it out, make every target of the unit `provided`, or break the dependency cycle."
+        )
+    return _DeployJarClasspaths(
+        compile=compile_classpath,
+        runtime=runtime_classpath,
+        third_party_jars=third_party_jars,
+        jar_order=_jar_order(targets_in_order, compile_roots, compile_classpath),
+        left_out_jars=left_out_jars,
+    )
+
+
 async def _built_package(result: ToolsBuildUberjarResult, output_filename: str, reproducible: bool) -> BuiltPackage:
     """The jar tools.build wrote, under the name the target asks for.
 
@@ -222,6 +425,8 @@ async def package_clojure_deploy_jar(
         ResolveProvidedDependenciesRequest(field_set.address, field_set.provided, resolve_name), **implicitly()
     )
     targets_in_order = [tgt.address for tgt in trans_targets.dependencies]
+    # Every target that contributes to a classpath, including the non-Clojure ones.
+    all_source_addresses = Addresses([tgt.address for tgt in clojure_source_targets] + extra_classpath_addresses)
 
     # Determine output filename
     output_filename = field_set.output_path.value_or_default(file_ending="jar")
@@ -234,15 +439,9 @@ async def package_clojure_deploy_jar(
         # together by the same tools.build `uber` call as a compiled jar, which merges what
         # several JARs have a file for (META-INF/services, data_readers, notices) and drops
         # what must not be carried over (signatures).
-        runtime_source_addresses = Addresses(
-            [tgt.address for tgt in clojure_source_targets if tgt.address not in provided_deps.addresses]
-            + [address for address in extra_classpath_addresses if address not in provided_deps.addresses]
+        classpaths = await _deploy_jar_classpaths(
+            field_set.address, all_source_addresses, targets_in_order, provided_deps, classpath_entry_request_factory, aot=False
         )
-        runtime_classpath, runtime_roots = await concurrently(
-            classpath_get(**implicitly({runtime_source_addresses: Addresses})),
-            resolve_coarsened_targets(**implicitly({runtime_source_addresses: Addresses})),
-        )
-        third_party_jars = await _third_party_jars(runtime_classpath)
 
         first_party_source_fields = [
             tgt[ClojureSourceField] if tgt.has_field(ClojureSourceField) else tgt[ClojureTestSourceField]
@@ -265,16 +464,16 @@ async def package_clojure_deploy_jar(
             ToolsBuildUberjarRequest(
                 main_namespace="clojure.main",
                 main_class="clojure.main",
-                compile_classpath=runtime_classpath,
-                runtime_classpath=runtime_classpath,
+                compile_classpath=classpaths.runtime,
+                runtime_classpath=classpaths.runtime,
                 source_digest=source_digest,
                 provided_source_digest=EMPTY_DIGEST,
                 provided_namespaces=(),
-                provided_jar_prefixes=tuple(f"{group}_{artifact}_" for group, artifact in provided_deps.coordinates),
                 jdk=field_set.jdk,
                 aot=False,
-                third_party_jars=third_party_jars,
-                jar_order=_jar_order(targets_in_order, runtime_roots, runtime_classpath),
+                third_party_jars=classpaths.third_party_jars,
+                jar_order=classpaths.jar_order,
+                left_out_jars=classpaths.left_out_jars,
             ),
             **implicitly(),
         )
@@ -349,22 +548,12 @@ async def package_clojure_deploy_jar(
             f'  (println "Hello, World!"))'
         )
 
-    # Build address sets for classpaths, including non-Clojure classpath targets
-    all_source_addresses = Addresses([tgt.address for tgt in clojure_source_targets] + extra_classpath_addresses)
-    runtime_source_addresses = Addresses([addr for addr in all_source_addresses if addr not in provided_deps.addresses])
-
-    # Get both classpaths:
-    # - compile_classpath: ALL deps including provided (for AOT compilation)
-    # - runtime_classpath: Only runtime deps excluding provided (for packaging)
-    # The roots of the compile classpath are asked for as well: they tell `_jar_order` which
-    # entry of that classpath is which target's. (Pants has them already; the classpath is
-    # built from them.) Everything on the runtime classpath is on the compile classpath too.
-    compile_classpath, runtime_classpath, compile_roots = await concurrently(
-        classpath_get(**implicitly({all_source_addresses: Addresses})),
-        classpath_get(**implicitly({runtime_source_addresses: Addresses})),
-        resolve_coarsened_targets(**implicitly({all_source_addresses: Addresses})),
+    # Both classpaths:
+    # - compile: ALL deps including provided (for AOT compilation)
+    # - runtime: only what the jar keeps (for packaging)
+    classpaths = await _deploy_jar_classpaths(
+        field_set.address, all_source_addresses, targets_in_order, provided_deps, classpath_entry_request_factory, aot=True
     )
-    third_party_jars = await _third_party_jars(compile_classpath)
 
     # Get stripped source files for RUNTIME first-party code (excluding provided)
     runtime_source_fields = [
@@ -440,25 +629,21 @@ async def package_clojure_deploy_jar(
         sorted({namespace for listing in provided_jar_listings for namespace in namespaces_for_jar_entries(listing.entries)})
     )
 
-    # Compute JAR prefixes for provided third-party dependencies
-    # Format: "groupId_artifactId_" (matches Coursier JAR naming)
-    provided_jar_prefixes = tuple(f"{group}_{artifact}_" for group, artifact in provided_deps.coordinates)
-
     # Build uberjar with tools.build
     result = await build_uberjar_with_tools_build(
         ToolsBuildUberjarRequest(
             main_namespace=main_namespace,
             main_class=main_class,
-            compile_classpath=compile_classpath,
-            runtime_classpath=runtime_classpath,
+            compile_classpath=classpaths.compile,
+            runtime_classpath=classpaths.runtime,
             source_digest=runtime_source_digest,
             provided_source_digest=provided_source_digest,
             provided_namespaces=provided_namespaces,
             provided_jar_namespaces=provided_jar_namespaces,
-            provided_jar_prefixes=provided_jar_prefixes,
             jdk=field_set.jdk,
-            third_party_jars=third_party_jars,
-            jar_order=_jar_order(targets_in_order, compile_roots, compile_classpath),
+            third_party_jars=classpaths.third_party_jars,
+            jar_order=classpaths.jar_order,
+            left_out_jars=classpaths.left_out_jars,
         ),
         **implicitly(),
     )

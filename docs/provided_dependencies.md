@@ -53,8 +53,8 @@ The JAR holds everything that can be reached from the `clojure_deploy_jar` **wit
 a provided target**. The provided targets themselves, and whatever can be reached only through
 them, are left out.
 
-This holds for Pants targets (your own code and `jvm_artifact` targets) and for the dependencies
-that exist only in the lockfile.
+This holds for your Clojure sources, your Java sources, `resources` and `jvm_artifact` targets, and
+for the dependencies that exist only in the lockfile.
 
 Three examples show what it means.
 
@@ -122,9 +122,43 @@ If a target named in `provided` is none of those, it has no effect, and Pants wa
 A target generator in `provided` (a `clojure_sources`) stands for every file it generates, and a
 generic `target(...)` stands for the targets it groups.
 
-### Coordinate-Based Matching
+### Provided targets that are not Clojure
 
-For `jvm_artifact` targets, matching is based on Maven **groupId:artifactId** (version is ignored). This means if you mark `org.example:lib:1.0` as provided, any version of `org.example:lib` will be excluded from the JAR.
+A provided Java target or `resources` target is left out in the same way and by the same rule.
+Pants puts such a target on the classpath as a JAR of its own (the compiled classes of a
+`java_sources`, the files of a `resources`), and it is that JAR which is left out:
+
+```python
+java_sources(name="platform-api")          # src/platform/Api.java, supplied where the JAR runs
+
+clojure_deploy_jar(
+    name="app",
+    main="myapp.core",
+    dependencies=[":core"],                # core imports platform.Api
+    provided=["src/platform:platform-api"],
+)
+# In the JAR: myapp.core and what else it uses.
+# Left out:   platform/Api.class.
+```
+
+Your code is still compiled against a provided target, so it has to be supplied where the JAR
+runs, exactly as a provided library has to be.
+
+One file of a `java_sources` or `resources` target can be provided by its own address
+(`src/platform/Api.java`), also when your code depends on the target by its name: the other
+files stay.
+
+Java files that depend on each other are compiled together, into one JAR. If some of them are
+provided and others are kept, that JAR cannot be split: it stays in the deploy JAR whole, and
+Pants warns and names the targets. Provide all of them (naming the `java_sources` target
+does, when they are all files of that one target), or break the cycle.
+
+### Which JAR an artifact is
+
+A provided `jvm_artifact` is found in the lockfile by its **groupId:artifactId**, at whatever
+version the lockfile pins, and the JAR left out is exactly that entry's. An artifact whose name
+only begins the same way is another artifact: providing `org.example:lib` leaves
+`org.example:lib_2.13` alone.
 
 ### Lockfiles from older Coursier versions
 

@@ -1,0 +1,308 @@
+"""End-to-end tests for `provided` targets that are not Clojure sources or plain artifacts.
+
+A provided Java target or `resources` target reaches a deploy jar the way a library does: as a
+JAR on the classpath (`...javac.jar`, `...resources.jar`), pulled in by the kept code that
+depends on it. Leaving it out means leaving that JAR out, and it has to be exactly that JAR:
+not one whose name merely starts the same way.
+
+Each case is built both compiled and source-only. Compiling still sees everything that is
+provided; only the jar's contents change.
+"""
+
+from __future__ import annotations
+
+import logging
+from textwrap import dedent
+
+import pytest
+from pants.backend.java.compile.javac import rules as javac_rules
+from pants.backend.java.target_types import JavaSourcesGeneratorTarget, JavaSourceTarget
+from pants.backend.java.target_types import rules as java_target_types_rules
+from pants.build_graph.address import Address
+from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
+from pants.jvm import resources
+from pants.jvm.util_rules import rules as jvm_util_rules
+from pants.testutil.rule_runner import RuleRunner
+from tests.clojure_test_fixtures import (
+    CLOJURE_3RDPARTY_BUILD,
+    CLOJURE_LOCKFILE,
+    built_jar_entries,
+    deploy_jar_rule_runner,
+    local_jar_artifacts,
+    package_deploy_jar,
+)
+
+_JAR = Address("src/myapp", target_name="jar")
+_MODES = pytest.mark.parametrize("main", ["myapp.core", "clojure.main"], ids=["compiled", "source_only"])
+
+
+@pytest.fixture
+def rule_runner() -> RuleRunner:
+    return deploy_jar_rule_runner(
+        extra_rules=[*javac_rules(), *java_target_types_rules(), *jvm_util_rules(), *resources.rules()],
+        extra_target_types=[JavaSourceTarget, JavaSourcesGeneratorTarget, ResourceTarget, ResourcesGeneratorTarget],
+    )
+
+
+def _warnings(caplog) -> list[str]:
+    return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
+
+
+def _libraries(jars: dict[str, dict[str, str]] | None = None, **kwargs) -> dict:
+    return {
+        "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+        **local_jar_artifacts(
+            jars or {},
+            resolve="java17",
+            directory="3rdparty/local",
+            lockfile="locks/jvm/java17.lock.jsonc",
+            extra_lockfile=CLOJURE_LOCKFILE,
+            **kwargs,
+        ),
+    }
+
+
+_USES_THE_PLATFORM_CLASS = dedent(
+    """\
+    (ns myapp.core
+      (:import (plat Api))
+      (:gen-class))
+
+    (defn -main [& args]
+      (println (Api/greet)))
+    """
+)
+
+
+@_MODES
+def test_provided_java_target_is_left_out_though_kept_clojure_code_uses_it(rule_runner: RuleRunner, main: str) -> None:
+    """The platform's Java API: compiled against, not shipped."""
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            "src/plat/BUILD": "java_sources(name='plat')\n",
+            "src/plat/Api.java": 'package plat;\n\npublic class Api {\n  public static String greet() { return "hello"; }\n}\n',
+            "src/kept/BUILD": "java_sources(name='kept')\n",
+            "src/kept/Helper.java": "package kept;\n\npublic class Helper {}\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["src/plat", "src/kept"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"], provided=["src/plat"])
+                """
+            ),
+            "src/myapp/core.clj": _USES_THE_PLATFORM_CLASS,
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert {"myapp/core.clj", "kept/Helper.class"} <= entries
+    assert "plat/Api.class" not in entries
+
+
+@_MODES
+def test_provided_resources_target_is_left_out_though_kept_code_depends_on_it(rule_runner: RuleRunner, main: str) -> None:
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            "src/platform_config/BUILD": "resources(name='res', sources=['*.edn'])\n",
+            "src/platform_config/platform.edn": "{:from :platform}\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                resources(name="config", sources=["config.edn"])
+                clojure_source(name="core", source="core.clj", dependencies=[":config", "src/platform_config:res"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"], provided=["src/platform_config:res"])
+                """
+            ),
+            "src/myapp/core.clj": "(ns myapp.core (:gen-class))\n\n(defn -main [& args])\n",
+            "src/myapp/config.edn": "{:from :application}\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert {"myapp/core.clj", "myapp/config.edn"} <= entries
+    assert "platform_config/platform.edn" not in entries
+
+
+@_MODES
+def test_provided_artifact_does_not_take_one_whose_name_starts_the_same_way(rule_runner: RuleRunner, main: str) -> None:
+    """`com.x:lib` is provided. `com.x:lib_2.13` is another artifact, and stays.
+
+    Their JARs are `com.x_lib_1.0.jar` and `com.x_lib_2.13_1.0.jar`: the first one's name up to
+    the version is how the second one's begins.
+    """
+    rule_runner.write_files(
+        {
+            **_libraries(
+                {"lib": {"lib/plain.txt": "plain"}, "lib-scala": {"lib/scala.txt": "scala"}},
+                coordinates={"lib": ("com.x", "lib"), "lib-scala": ("com.x", "lib_2.13")},
+            ),
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["3rdparty/local:lib", "3rdparty/local:lib-scala"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"], provided=["3rdparty/local:lib"])
+                """
+            ),
+            "src/myapp/core.clj": "(ns myapp.core (:gen-class))\n\n(defn -main [& args])\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "lib/scala.txt" in entries
+    assert "lib/plain.txt" not in entries
+
+
+@_MODES
+def test_provided_resources_do_not_take_a_kept_target_they_depend_on(rule_runner: RuleRunner, main: str) -> None:
+    """A provided `resources` target depends on a Java target that the application also uses itself.
+
+    Pants lists a resources target's dependencies' JARs with its own, so "the JARs of the
+    provided target" has to mean the one it builds and not the ones it brings.
+    """
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            "src/kept/BUILD": "java_sources(name='kept')\n",
+            "src/kept/Helper.java": "package kept;\n\npublic class Helper {}\n",
+            "src/platform_config/BUILD": "resources(name='res', sources=['*.edn'], dependencies=['src/kept'])\n",
+            "src/platform_config/platform.edn": "{:from :platform}\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["src/kept", "src/platform_config:res"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"], provided=["src/platform_config:res"])
+                """
+            ),
+            "src/myapp/core.clj": "(ns myapp.core (:gen-class))\n\n(defn -main [& args])\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "kept/Helper.class" in entries
+    assert "platform_config/platform.edn" not in entries
+
+
+@_MODES
+def test_one_provided_file_of_a_resources_target_is_left_out_and_the_rest_stay(rule_runner: RuleRunner, main: str) -> None:
+    """The code depends on `resources(name="res")` by that name, and one of its two files is provided.
+
+    Pants builds a JAR for each file and, for a dependency on the name, one more with all the
+    files in it. That one would bring the provided file back; the deploy jar is made from the
+    files' own JARs.
+    """
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            "src/conf/BUILD": "resources(name='res', sources=['*.edn'])\n",
+            "src/conf/platform.edn": "{:from :platform}\n",
+            "src/conf/app.edn": "{:from :application}\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["src/conf:res"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"], provided=["src/conf/platform.edn:res"])
+                """
+            ),
+            "src/myapp/core.clj": "(ns myapp.core (:gen-class))\n\n(defn -main [& args])\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "conf/app.edn" in entries
+    assert "conf/platform.edn" not in entries
+
+
+@_MODES
+def test_resources_target_depended_on_by_name_with_nothing_provided_keeps_every_file(rule_runner: RuleRunner, main: str) -> None:
+    """The guard for leaving the generator's own JAR out: the files' JARs carry everything."""
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            "src/conf/BUILD": "resources(name='res', sources=['*.edn'])\n",
+            "src/conf/platform.edn": "{:from :platform}\n",
+            "src/conf/app.edn": "{:from :application}\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["src/conf:res"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"])
+                """
+            ),
+            "src/myapp/core.clj": "(ns myapp.core (:gen-class))\n\n(defn -main [& args])\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert {"conf/app.edn", "conf/platform.edn"} <= entries
+
+
+@_MODES
+def test_one_provided_file_of_a_java_target_is_left_out_and_the_rest_stay(rule_runner: RuleRunner, main: str) -> None:
+    """The code depends on `java_sources(name="plat")` by that name, and one of its two files is provided."""
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            "src/plat/BUILD": "java_sources(name='plat')\n",
+            "src/plat/Api.java": 'package plat;\n\npublic class Api {\n  public static String greet() { return "hello"; }\n}\n',
+            "src/plat/Other.java": "package plat;\n\npublic class Other {}\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["src/plat"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"], provided=["src/plat/Api.java"])
+                """
+            ),
+            "src/myapp/core.clj": _USES_THE_PLATFORM_CLASS,
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "plat/Other.class" in entries
+    assert "plat/Api.class" not in entries
+
+
+@_MODES
+def test_provided_java_target_compiled_together_with_a_kept_one_stays_with_a_warning(rule_runner: RuleRunner, main: str, caplog) -> None:
+    """Two Java files that depend on each other are compiled as one unit, into one JAR.
+
+    If one is provided and the other is not, the JAR cannot be split. It stays, since leaving
+    out a class the application needs is worse than shipping one it does not, and a warning
+    names the targets.
+    """
+    rule_runner.write_files(
+        {
+            **_libraries(),
+            # File-level targets, as dependency inference makes them: Pants allows a cycle
+            # between those, and Java files in one package commonly have one.
+            # Each file's target depends on both files: `Api.java` on `Impl.java` and the other
+            # way round, which is the cycle.
+            "src/plat/BUILD": 'java_sources(name="plat", dependencies=["./Api.java:plat", "./Impl.java:plat"])\n',
+            "src/plat/Api.java": "package plat;\n\npublic class Api {\n  public static String greet() { return Impl.text(); }\n}\n",
+            "src/plat/Impl.java": dedent(
+                """\
+                package plat;
+
+                public class Impl {
+                  public static String text() { return "hello"; }
+                  static Class<?> api() { return Api.class; }
+                }
+                """
+            ),
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["src/plat/Impl.java:plat"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"], provided=["src/plat/Api.java:plat"])
+                """
+            ),
+            "src/myapp/core.clj": _USES_THE_PLATFORM_CLASS,
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert {"plat/Api.class", "plat/Impl.class"} <= entries
+    [warning] = [w for w in _warnings(caplog) if "cannot leave src/plat/Api.java out" in w]
+    assert "together with src/plat/Impl.java" in warning
+    assert "src/myapp:jar" in warning
