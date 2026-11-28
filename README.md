@@ -366,7 +366,23 @@ clojure_source(
 ```
 
 All three fields can also be set on `clojure_sources` and `clojure_tests`, where they apply to
-every file the target generates.
+every file the target generates. To set one for a single file of such a target, use `overrides`,
+which takes any field of the generated targets (`dependencies`, `jdk`, and for tests `timeout`
+and `extra_env_vars` as well):
+
+```python
+clojure_sources(
+    overrides={
+        "generated.clj": {"skip_cljfmt": True, "skip_clj_kondo": True},
+        "serve.clj": {"skip_clojure_check": True},
+    },
+)
+
+clojure_tests(
+    name="tests",
+    overrides={"slow_test.clj": {"timeout": 600}},
+)
+```
 
 To keep a file that hangs when loaded from stopping `pants check`, set a time limit. A target
 that has not finished loading by then is stopped and reported as a failed check. The time
