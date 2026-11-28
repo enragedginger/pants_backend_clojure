@@ -503,12 +503,15 @@ def test_entries_that_list_less_than_their_direct_dependencies_lead_to() -> None
         _entry("short", ["mid"], ["mid"]),
         _entry("mid", ["leaf"]),
         _entry("leaf", []),
-        # A cycle: each is under itself through the other, and an entry never lists itself.
-        _entry("ping", ["pong"], ["pong"]),
+        # A cycle: its members are not judged, even one whose list is short (`pong` lacks `tail`).
+        _entry("ping", ["pong", "tail"], ["pong", "tail"]),
         _entry("pong", ["ping"], ["ping"]),
+        _entry("tail", []),
+        # Above a cycle but not in it, and short of one of its members: judged.
+        _entry("above", ["ping"], ["ping", "tail"]),
     ]
 
-    assert lockfile_entries_with_missing_links(entries) == [lib("short")]
+    assert lockfile_entries_with_missing_links(entries) == [lib("above"), lib("short")]
 
 
 def _entries_of(lockfile: str):
@@ -521,15 +524,20 @@ def test_lockfile_written_by_a_fixed_coursier_has_no_missing_links() -> None:
 
 
 @pytest.mark.parametrize("lockfile", [CLOJURE_LOCKFILE, LOCKFILE_WITH_JSR305], ids=["clojure", "jsr305"])
-def test_lockfile_written_by_an_older_coursier_is_recognised(lockfile: str) -> None:
-    """These fixtures are older, and show the fault in the wild.
+def test_lockfile_whose_only_short_lists_are_in_a_cycle_is_not_warned_about(lockfile: str) -> None:
+    """These fixtures are older, and were written by a Coursier with the fault.
 
     `spec.alpha` depends on `clojure`, which depends on `core.specs.alpha`; yet the entry for
-    `spec.alpha` lists `clojure` alone. `core.specs.alpha` is short of `spec.alpha` likewise.
+    `spec.alpha` lists `clojure` alone, and `core.specs.alpha` is short of `spec.alpha` likewise.
+    The three depend on each other in a circle, and members of a cycle are not judged: what one
+    lacks is another member, which the direct links reach all the same. Otherwise nearly every
+    Clojure lockfile from such a Coursier would be warned about.
     """
-    short = lockfile_entries_with_missing_links(_entries_of(lockfile))
+    entries = _entries_of(lockfile)
+    listed = {entry.coord.artifact: {dependency.artifact for dependency in entry.dependencies} for entry in entries}
+    assert listed["spec.alpha"] == {"clojure"}
 
-    assert short == [("org.clojure", "core.specs.alpha"), ("org.clojure", "spec.alpha")]
+    assert lockfile_entries_with_missing_links(entries) == []
 
 
 _APP_USING_KEPT_LIBRARY = {
