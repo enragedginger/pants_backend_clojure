@@ -302,7 +302,7 @@ version = "0.16.2"
 version = "1.4.0"
 ```
 
-### Skip linting/formatting per target
+### Skip linting/formatting/checking per target
 
 ```python
 clojure_source(
@@ -312,6 +312,20 @@ clojure_source(
     skip_clj_kondo=True,
 )
 ```
+
+`pants check` loads each Clojure file, which runs its top-level forms. Set `skip_clojure_check=True`
+on a file that must not be run that way, such as a script that starts a server or exits when loaded:
+
+```python
+clojure_source(
+    name="serve",
+    source="serve.clj",
+    skip_clojure_check=True,
+)
+```
+
+All three fields can also be set on `clojure_sources` and `clojure_tests`, where they apply to
+every file the target generates.
 
 ## System Requirements
 
