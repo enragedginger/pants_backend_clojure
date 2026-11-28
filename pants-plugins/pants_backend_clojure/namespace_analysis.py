@@ -1,7 +1,7 @@
 """Clojure namespace analysis using clj-kondo.
 
 This module provides a Pants rule that uses clj-kondo to analyze Clojure source files
-and extract namespace metadata (namespace name, requires, and imports). It properly
+and extract namespace metadata (namespace name, requires, and Java classes). It properly
 uses the Pants-managed clj-kondo ExternalTool rather than relying on a system-installed
 binary.
 """
@@ -89,8 +89,11 @@ class ClojureNamespaceAnalysis:
     namespace_definitions: FrozenDict[str, tuple[str, ...]]
     # Maps file path -> tuple of required namespaces
     requires: FrozenDict[str, tuple[str, ...]]
-    # Maps file path -> tuple of imported Java classes
-    imports: FrozenDict[str, tuple[str, ...]]
+    # Maps file path -> every Java class the file names, whether in an `:import` or by its full
+    # name where it is used (`(org.acme.Thing.)`, `org.acme.Thing/CONSTANT`, a type hint, ...).
+    # Names are as clj-kondo resolves them: `String` is `java.lang.String`, and a nested class
+    # keeps its `$` (`java.util.Map$Entry`). Most are JDK or Clojure classes.
+    java_classes: FrozenDict[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -201,7 +204,7 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
             namespaces=FrozenDict({}),
             namespace_definitions=FrozenDict({}),
             requires=FrozenDict({}),
-            imports=FrozenDict({}),
+            java_classes=FrozenDict({}),
         )
 
     analysis_process = await clojure_namespace_analysis_process(request, **implicitly())
@@ -246,7 +249,7 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
     namespaces: dict[str, str] = {}
     definitions: dict[str, dict[str, None]] = {}  # per file, an insertion-ordered set of names
     requires_dict: dict[str, list[str]] = {}
-    imports_dict: dict[str, list[str]] = {}
+    java_classes_dict: dict[str, list[str]] = {}
 
     for ns_def in filter(_read_by_clojure, analysis.get("namespace-definitions", [])):
         # clj-kondo returns paths relative to working directory
@@ -258,16 +261,17 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
         path = ns_usage["filename"]
         requires_dict.setdefault(path, []).append(ns_usage["to"])
 
+    # Every usage counts, not only those clj-kondo marks as an `:import`: a class used by its
+    # full name needs its provider on the classpath just the same.
     for java_usage in filter(_read_by_clojure, analysis.get("java-class-usages", [])):
-        if java_usage.get("import"):
-            path = java_usage["filename"]
-            imports_dict.setdefault(path, []).append(java_usage["class"])
+        path = java_usage["filename"]
+        java_classes_dict.setdefault(path, []).append(java_usage["class"])
 
     return ClojureNamespaceAnalysis(
         namespaces=FrozenDict(namespaces),
         namespace_definitions=FrozenDict({path: tuple(names) for path, names in definitions.items()}),
         requires=FrozenDict({k: tuple(sorted(set(v))) for k, v in requires_dict.items()}),
-        imports=FrozenDict({k: tuple(sorted(set(v))) for k, v in imports_dict.items()}),
+        java_classes=FrozenDict({k: tuple(sorted(set(v))) for k, v in java_classes_dict.items()}),
     )
 
 

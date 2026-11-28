@@ -146,11 +146,56 @@ def test_imports_extraction(rule_runner: RuleRunner) -> None:
         },
     )
 
-    assert "example.clj" in analysis.imports
-    imports = analysis.imports["example.clj"]
+    assert "example.clj" in analysis.java_classes
+    imports = analysis.java_classes["example.clj"]
     assert "java.util.Date" in imports
     assert "java.util.UUID" in imports
     assert "java.io.File" in imports
+
+
+def test_java_classes_named_without_an_import_are_collected(rule_runner: RuleRunner) -> None:
+    """Every class the file names counts, once, however it is named and however often.
+
+    Only classes in an `:import` used to be kept. `String` and `Thread` are resolved by clj-kondo
+    to their `java.lang` names, and a nested class keeps its `$`.
+    """
+    analysis = analyze_files(
+        rule_runner,
+        {
+            "example.clj": dedent(
+                """\
+                (ns example.core
+                  (:import (java.util Date Map$Entry)))
+
+                (def log (org.slf4j.LoggerFactory/getLogger "example"))
+                (def also-log (org.slf4j.LoggerFactory/getLogger "again"))
+                (def thing (org.acme.Thing.))
+                (def other (new org.acme.Other 1))
+                (def limit org.acme.Outer$Inner/MAX)
+                (defn f [^org.acme.Hinted x ^String s]
+                  (Thread/sleep 1)
+                  (instance? org.acme.Checked x))
+                """
+            ),
+        },
+    )
+
+    assert analysis.java_classes == FrozenDict(
+        {
+            "example.clj": (
+                "java.lang.String",
+                "java.lang.Thread",
+                "java.util.Date",
+                "java.util.Map$Entry",
+                "org.acme.Checked",
+                "org.acme.Hinted",
+                "org.acme.Other",
+                "org.acme.Outer$Inner",
+                "org.acme.Thing",
+                "org.slf4j.LoggerFactory",
+            )
+        }
+    )
 
 
 def test_multiple_files_batch(rule_runner: RuleRunner) -> None:
@@ -189,7 +234,7 @@ def test_multiple_files_batch(rule_runner: RuleRunner) -> None:
     assert "file2.clj" in analysis.namespaces
     assert analysis.namespaces["file2.clj"] == "example.file2"
     assert "clojure.set" in analysis.requires.get("file2.clj", ())
-    assert "java.util.Date" in analysis.imports.get("file2.clj", ())
+    assert "java.util.Date" in analysis.java_classes.get("file2.clj", ())
 
 
 def test_empty_file_handling(rule_runner: RuleRunner) -> None:
@@ -264,7 +309,7 @@ def test_empty_snapshot(rule_runner: RuleRunner) -> None:
 
     assert len(analysis.namespaces) == 0
     assert len(analysis.requires) == 0
-    assert len(analysis.imports) == 0
+    assert len(analysis.java_classes) == 0
 
 
 def test_cljc_file(rule_runner: RuleRunner) -> None:
@@ -657,7 +702,7 @@ def test_cljc_unconditional_require_and_import_are_reported_once(rule_runner: Ru
     )
 
     assert analysis.requires == FrozenDict({"uncond.cljc": ("clojure.string",)})
-    assert analysis.imports == FrozenDict({"uncond.cljc": ("java.util.Date",)})
+    assert analysis.java_classes == FrozenDict({"uncond.cljc": ("java.util.Date",)})
     assert analysis.namespace_definitions == FrozenDict({"uncond.cljc": ("uncond",)})
 
 
@@ -668,7 +713,7 @@ def test_cljc_imports_of_the_cljs_branch_are_left_out(rule_runner: RuleRunner) -
         {"imports.cljc": "(ns imports #?(:clj (:import (java.util Date)) :cljs (:import [goog.date DateTime] (goog Uri))))\n"},
     )
 
-    assert analysis.imports == FrozenDict({"imports.cljc": ("java.util.Date",)})
+    assert analysis.java_classes == FrozenDict({"imports.cljc": ("java.util.Date",)})
 
 
 def test_cljc_namespace_named_per_language(rule_runner: RuleRunner) -> None:
@@ -723,6 +768,7 @@ def test_entries_marked_cljs_are_left_out(rule_runner: RuleRunner) -> None:
                 "java-class-usages": [
                     {"filename": "a.clj", "class": "java.util.Date", "import": True, "lang": "clj"},
                     {"filename": "a.clj", "class": "java.util.UUID", "import": True},
+                    {"filename": "a.clj", "class": "java.io.Reader", "call": True, "lang": "clj"},
                     {"filename": "b.cljc", "class": "java.io.File", "import": True, "lang": "clj"},
                     {"filename": "b.cljc", "class": "goog.Uri", "import": True, "lang": "cljs"},
                 ],
@@ -735,4 +781,6 @@ def test_entries_marked_cljs_are_left_out(rule_runner: RuleRunner) -> None:
     assert analysis.namespaces == FrozenDict({"a.clj": "a", "b.cljc": "b.jvm"})
     assert analysis.namespace_definitions == FrozenDict({"a.clj": ("a",), "b.cljc": ("b.jvm",)})
     assert analysis.requires == FrozenDict({"a.clj": ("plain.dep",), "b.cljc": ("jvm.dep",)})
-    assert analysis.imports == FrozenDict({"a.clj": ("java.util.Date", "java.util.UUID"), "b.cljc": ("java.io.File",)})
+    assert analysis.java_classes == FrozenDict(
+        {"a.clj": ("java.io.Reader", "java.util.Date", "java.util.UUID"), "b.cljc": ("java.io.File",)}
+    )

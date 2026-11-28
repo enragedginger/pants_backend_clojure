@@ -48,7 +48,7 @@ Anyhow, back to your regularly scheduled AI generated readme doc:
 
 ## Features
 
-- **Dependency Inference**: Automatically discovers dependencies from `require` and `import` forms
+- **Dependency Inference**: Automatically discovers dependencies from `require` and `import` forms, and from Java classes used by their full name
 - **REPL**: Interactive development with nREPL support and rebel-readline
 - **Testing**: Run tests with `clojure.test` via `pants test`
 - **Linting**: Static analysis with [clj-kondo](https://github.com/clj-kondo/clj-kondo)
