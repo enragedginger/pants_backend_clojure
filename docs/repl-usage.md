@@ -78,6 +78,8 @@ pants repl --shell=rebel projects/example/project-a/src:java17
 
 - Syntax highlighting, multi-line editing, completion
 - Needs a real terminal
+- Keeps its history in `.rebel_readline_history`, in the build root: keep that out of version
+  control too
 
 ## What a REPL Can Load
 
