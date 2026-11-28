@@ -145,9 +145,8 @@ async def clj_kondo_lint(
     # ConfigFilesRequest captures individual files, not directories, so capture
     # the whole tree here so imported configs and hooks resolve in the sandbox
     # exactly as they do for an editor or a bare `clj-kondo` invocation. The
-    # runtime cache (.clj-kondo/.cache) is excluded: it is large, changes every
-    # run (which would bust this action's cache), and is supplied separately as
-    # an append-only cache below.
+    # cache a developer's own clj-kondo keeps there (.clj-kondo/.cache) is
+    # excluded: what it holds depends on what was linted before, on that machine.
     #
     # NOTE: like Step 2, this only sees anything if the workspace un-ignores the
     # dotdir, e.g. `[GLOBAL].pants_ignore.add = ["!/.clj-kondo/"]`.
@@ -185,39 +184,35 @@ async def clj_kondo_lint(
         ),
     )
 
-    # Step 6: Build cache arguments
-    cache_args = []
-    cache_mapping = {}
-
-    if clj_kondo.use_cache:
-        cache_args = ["--cache-dir", ".clj-kondo/.cache"]
-        cache_mapping = {"clj_kondo_cache": ".clj-kondo/.cache"}
-
-    # Step 7: Build command line.
+    # Step 6: Build command line.
+    #
+    # No cache directory is shared between runs. clj-kondo keeps what it has learned about
+    # each namespace in a cache, and judges calls into other namespaces by it; a cache that
+    # outlives the process makes a file's findings depend on what was linted earlier, and
+    # Pants would cache the result with none of that in its key. Within one run clj-kondo
+    # knows every file it is given, cache or no cache.
     # User args go before `--lint`: an option placed between `--lint` and the file paths leaves
     # `--lint` with no paths (the paths become that option's values), and clj-kondo then prints
     # its usage text and exits 0 without linting anything.
     argv = [
         downloaded_clj_kondo.exe,
-        *cache_args,  # --cache-dir .clj-kondo/.cache (if enabled)
         *clj_kondo.args,
         "--lint",  # lint source files only (first-party)
         *source_files.snapshot.files,
     ]
 
-    # Step 8: Execute clj-kondo (with cache mapping)
+    # Step 7: Execute clj-kondo
     result = await execute_process(
         Process(
             argv=argv,
             input_digest=input_digest,
-            append_only_caches=cache_mapping,
             description=f"Run clj-kondo on {pluralize(len(source_files.snapshot.files), 'file')}.",
             level=LogLevel.DEBUG,
         ),
         **implicitly(),
     )
 
-    # Step 9: Return result with partition description
+    # Step 8: Return result with partition description
     return LintResult(
         exit_code=result.exit_code,
         stdout=result.stdout.decode(),

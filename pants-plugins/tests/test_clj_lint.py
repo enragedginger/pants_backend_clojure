@@ -23,9 +23,9 @@ from pants_backend_clojure.target_types import (
 from pants_backend_clojure.target_types import rules as target_types_rules
 
 
-@pytest.fixture
-def rule_runner() -> RuleRunner:
+def _rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
     rule_runner = RuleRunner(
+        bootstrap_args=bootstrap_args,
         rules=[
             *classpath.rules(),
             *config_files.rules(),
@@ -50,6 +50,11 @@ def rule_runner() -> RuleRunner:
     return rule_runner
 
 
+@pytest.fixture
+def rule_runner() -> RuleRunner:
+    return _rule_runner()
+
+
 def run_clj_kondo(
     rule_runner: RuleRunner,
     targets: list[Address],
@@ -60,7 +65,6 @@ def run_clj_kondo(
         [
             "--backend-packages=pants_backend_clojure",
             "--no-clj-kondo-use-classpath",  # Disable classpath support in tests for now
-            "--no-clj-kondo-use-cache",  # Disable cache support in tests for now
             *(extra_args or []),
         ],
         env_inherit={"PATH", "PYENV_ROOT", "HOME"},
@@ -564,3 +568,33 @@ def test_clj_kondo_args_are_passed_as_options(rule_runner: RuleRunner) -> None:
     assert "unused binding y" in lint_result.stdout
     # The option took effect: a warning no longer fails the lint.
     assert lint_result.exit_code == 0
+
+
+def test_linting_leaves_nothing_in_a_cache_shared_between_runs(tmp_path) -> None:
+    """clj-kondo keeps what it learns about each namespace in a cache directory.
+
+    That directory used to be one of Pants' named caches: one for the whole machine, shared by
+    every repository. What a file was told about the namespaces it uses then depended on what
+    had been linted before, here or elsewhere. Now there is no such directory.
+    """
+    named_caches = tmp_path / "named_caches"
+    rule_runner = _rule_runner(bootstrap_args=(f"--named-caches-dir={named_caches}",))
+    rule_runner.write_files(
+        {
+            "BUILD": "clojure_sources()",
+            "a.clj": "(ns a)\n\n(defn f [x] x)\n",
+            "b.clj": "(ns b (:require [a]))\n\n(a/f 1)\n",
+        }
+    )
+    rule_runner.set_options(
+        ["--backend-packages=pants_backend_clojure", "--no-clj-kondo-use-classpath"],
+        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
+    )
+    field_sets = [
+        CljKondoRequest.field_set_type.create(rule_runner.get_target(Address("", relative_file_path=name))) for name in ("a.clj", "b.clj")
+    ]
+
+    result = rule_runner.request(LintResult, [CljKondoRequest.Batch("", tuple(field_sets), partition_metadata=None)])
+
+    assert result.exit_code == 0, result.stdout
+    assert not (named_caches / "clj_kondo_cache").exists()
