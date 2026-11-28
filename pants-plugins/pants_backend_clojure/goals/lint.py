@@ -1,14 +1,37 @@
-"""Linter for Clojure code using clj-kondo."""
+"""Linter for Clojure code using clj-kondo.
+
+clj-kondo judges a file partly by what it knows of the namespaces the file uses: how many
+arguments a function takes, whether a var is private or exists at all. It knows that from a
+cache, one file per namespace, which it fills as it analyses code. So before any file is
+linted, the cache it will be linted against is built, once for each resolve and in two stages:
+
+1. The JARs of the resolve are analysed. This also brings out the clj-kondo configuration
+   that libraries ship for their own macros.
+2. The first-party Clojure sources of the resolve are analysed, on top of that.
+
+Every batch of files is then linted with that cache, and with nothing else: no cache directory
+outlives a process. What a file is told about another namespace therefore depends on that
+namespace's source and on nothing that happened before.
+
+What a macro says in its own metadata about how it is to be read, clj-kondo writes down in
+the run that analyses the macro and applies from its next run on. A stage that found such
+configuration is therefore run a second time, so that what it leaves is what clj-kondo would
+settle on, and does not depend on how many times it happened to have been run. (What a library
+ships under `clj-kondo.exports/` needs no second run: it is in force in the run that copies it.)
+"""
 
 from __future__ import annotations
 
+import glob
 from collections import defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pants.base.glob_match_error_behavior import GlobMatchErrorBehavior
 from pants.core.goals.lint import LintResult, LintTargetsRequest
 from pants.core.util_rules.config_files import ConfigFilesRequest, find_config_file
 from pants.core.util_rules.external_tool import (
+    DownloadedExternalTool,
     download_external_tool,
 )
 from pants.core.util_rules.partitions import (
@@ -17,22 +40,53 @@ from pants.core.util_rules.partitions import (
     Partitions,
 )
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
-from pants.engine.fs import EMPTY_DIGEST, Digest, MergeDigests, PathGlobs
-from pants.engine.intrinsics import execute_process, merge_digests, path_globs_to_digest
+from pants.engine.fs import EMPTY_DIGEST, CreateDigest, Digest, DigestSubset, Directory, MergeDigests, PathGlobs
+from pants.engine.intrinsics import (
+    create_digest,
+    digest_subset_to_digest,
+    digest_to_snapshot,
+    execute_process,
+    merge_digests,
+    path_globs_to_digest,
+)
 from pants.engine.platform import Platform
-from pants.engine.process import Process
-from pants.engine.rules import collect_rules, implicitly, rule
+from pants.engine.process import FallibleProcessResult, Process
+from pants.engine.rules import collect_rules, concurrently, implicitly, rule
+from pants.engine.target import AllTargets, Target
 from pants.jvm.resolve.coursier_fetch import (
     coursier_fetch_lockfile,
     get_coursier_lockfile_for_resolve,
 )
 from pants.jvm.resolve.key import CoursierResolveKey
 from pants.jvm.subsystems import JvmSubsystem
+from pants.jvm.target_types import JvmResolveField
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
-from pants_backend_clojure.subsystems.clj_kondo import CljKondo
-from pants_backend_clojure.target_types import CljKondoFieldSet
+from pants_backend_clojure.subsystems.clj_kondo import CLJ_KONDO_ENV, CljKondo
+from pants_backend_clojure.target_types import CljKondoFieldSet, ClojureSourceField
+
+# Where clj-kondo keeps its cache and the configuration it copies out of libraries, relative to
+# the directory it runs in. It writes more into the cache directory than is taken from it here:
+# markers for the JARs it has seen, whose names differ from run to run, and a lock file.
+_CONFIG_DIR = ".clj-kondo"
+_CACHE_DIR = f"{_CONFIG_DIR}/.cache"
+_CACHED_ANALYSIS = tuple(f"{_CACHE_DIR}/v1/{language}" for language in ("clj", "cljc", "cljs"))
+# Configuration that libraries ship in their JARs, copied out by `--copy-configs`.
+_IMPORTED_CONFIGS = f"{_CONFIG_DIR}/imports"
+# Configuration that macros carry in their own metadata (`:clj-kondo/lint-as` and the like),
+# which clj-kondo writes here when it analyses the macro, and applies from the next run on.
+_INLINE_CONFIGS = f"{_CONFIG_DIR}/inline-configs"
+# What one run of clj-kondo leaves for the next.
+_ANALYSIS = (*_CACHED_ANALYSIS, _INLINE_CONFIGS)
+
+# Above this many characters of file names, clj-kondo is given directories to analyse and not
+# the files one by one: a command line has only so much room.
+_MAX_FILE_ARGUMENTS = 200_000
+
+# clj-kondo's exit codes for "no findings", "warnings" and "errors". Any other is clj-kondo
+# itself failing.
+_LINTED = (0, 2, 3)
 
 
 class CljKondoRequest(LintTargetsRequest):
@@ -43,72 +97,246 @@ class CljKondoRequest(LintTargetsRequest):
 
 @dataclass(frozen=True)
 class CljKondoPartitionMetadata:
-    """Metadata for a clj-kondo partition."""
+    """What every batch of a resolve is linted with."""
 
     resolve: str
-    classpath_digest: Digest
+    # clj-kondo's cache, filled with the analysis of the resolve's JARs and of its first-party
+    # sources, and the configuration that the libraries ship: all under `.clj-kondo/`.
+    analysis_digest: Digest
 
     @property
     def description(self) -> str:
         return f"clj-kondo (resolve: {self.resolve})"
 
 
-@rule
-async def partition_clj_kondo_by_resolve(
-    request: CljKondoRequest.PartitionRequest,
-    jvm: JvmSubsystem,
-    clj_kondo: CljKondo,
-) -> Partitions:
-    """Partition clj-kondo lint targets by JVM resolve.
+def libraries_configured_in(config_tree_files: Iterable[str]) -> set[tuple[str, str]]:
+    """The libraries, as (organisation, name), that a `.clj-kondo` tree has configuration for.
 
-    Each resolve has its own set of third-party dependencies, so we must lint
-    them separately. The classpath (third-party JARs only) is resolved once per
-    partition here, rather than per-batch, to avoid redundant work and enable
-    parallelism when --lint-batch-size is lowered.
+    clj-kondo copies a library's configuration to `.clj-kondo/imports/<org>/<lib>/`, and before
+    that copied it to `.clj-kondo/<org>/<lib>/`. It reads both, and people commit either.
     """
-    # Group field sets by resolve
-    resolves_to_field_sets: dict[str, list[CljKondoFieldSet]] = defaultdict(list)
+    libraries = set()
+    for path in config_tree_files:
+        parts = path.split("/")
+        if parts[0] != _CONFIG_DIR:
+            continue
+        if len(parts) >= 5 and parts[1] == "imports":
+            libraries.add((parts[2], parts[3]))
+        elif len(parts) >= 4 and parts[1] not in ("imports", ".cache"):
+            libraries.add((parts[1], parts[2]))
+    return libraries
 
-    for field_set in request.field_sets:
-        resolve = field_set.resolve.normalized_value(jvm)
-        resolves_to_field_sets[resolve].append(field_set)
 
-    # Create one partition per resolve, pre-resolving third-party JARs if needed
-    partitions = []
-    for resolve, field_sets in sorted(resolves_to_field_sets.items()):
-        classpath_digest = EMPTY_DIGEST
+# These helpers must stay above the rules that await them: Pants reads a rule's awaited calls
+# when the rule is declared, and takes a helper defined further down for a rule of its own.
+async def _user_config_tree(clj_kondo: CljKondo) -> Digest:
+    """The repository's `.clj-kondo/` directory: its `config.edn`, hooks, and the library
+    configuration committed there.
 
-        if clj_kondo.use_classpath:
-            # Construct CoursierResolveKey directly from the resolve name,
-            # avoiding CoarsenedTargets which would trigger first-party compilation.
-            # This mirrors select_coursier_resolve_for_targets (coursier_fetch.py:722-731).
-            resolve_path = jvm.resolves[resolve]
-            lockfile_source = PathGlobs(
-                [resolve_path],
+    Pants only sees it if the repository un-ignores the directory, since Pants ignores every
+    directory whose name starts with a dot: `[GLOBAL].pants_ignore.add = ["!/.clj-kondo/"]`.
+
+    What a developer's own clj-kondo has written there is left out: its cache, and the
+    configuration it has collected from macros. Both depend on what was linted before, on that
+    machine, and both are made afresh here from the sources.
+    """
+    if not clj_kondo.config_discovery:
+        return EMPTY_DIGEST
+    return await path_globs_to_digest(
+        PathGlobs(
+            [f"{_CONFIG_DIR}/**", f"!{_CACHE_DIR}/**", f"!{_INLINE_CONFIGS}/**"],
+            glob_match_error_behavior=GlobMatchErrorBehavior.ignore,
+        ),
+    )
+
+
+def clj_kondo_process(argv: Iterable[str], input_digest: Digest, description: str, output_directories: tuple[str, ...] = ()) -> Process:
+    """A clj-kondo process as this goal runs it: every one is made here."""
+    return Process(
+        argv=tuple(argv),
+        input_digest=input_digest,
+        output_directories=output_directories,
+        env=CLJ_KONDO_ENV,
+        description=description,
+        level=LogLevel.DEBUG,
+    )
+
+
+def _raise_unless_linted(result: FallibleProcessResult, description: str) -> None:
+    if result.exit_code not in _LINTED:
+        raise Exception(
+            f"clj-kondo failed (exit code {result.exit_code}) when asked to: {description}\n\n"
+            f"Stdout:\n{result.stdout.decode(errors='replace')}\n\nStderr:\n{result.stderr.decode(errors='replace')}"
+        )
+
+
+async def _analysis_of(description: str, argv: tuple[str, ...], input_digest: Digest, output_directories: tuple[str, ...]) -> Digest:
+    """Run clj-kondo to fill its cache, and return what it wrote to `output_directories`."""
+    result = await execute_process(clj_kondo_process(argv, input_digest, description, output_directories), **implicitly())
+    _raise_unless_linted(result, description)
+    return result.output_digest
+
+
+async def _subset(digest: Digest, globs: Iterable[str]) -> Digest:
+    return await digest_subset_to_digest(DigestSubset(digest, PathGlobs(globs)))
+
+
+async def _has_files(digest: Digest) -> bool:
+    return bool((await digest_to_snapshot(digest)).files)
+
+
+async def _analysis_for_resolve(
+    resolve: str,
+    first_party: Iterable[Target],
+    clj_kondo: CljKondo,
+    jvm: JvmSubsystem,
+    downloaded_clj_kondo: DownloadedExternalTool,
+    user_config_tree: Digest,
+    libraries_user_configures: set[tuple[str, str]],
+) -> Digest:
+    """clj-kondo's cache for one resolve, and the configuration to lint with.
+
+    clj-kondo is not asked to work in parallel in either stage. Where two JARs, or two files,
+    define one namespace, it keeps what it analysed last, and in parallel which that is
+    changes from run to run. Here it is always the same one: the last in the order given.
+    """
+    # clj-kondo must find a `.clj-kondo` directory where it runs. Without one it copies no
+    # configuration, and when told where its cache is it fails outright (a NullPointerException,
+    # as of 2026.01.19) without analysing anything.
+    scaffold = await create_digest(CreateDigest([Directory(_CACHE_DIR)]))
+    tool_and_config = await merge_digests(MergeDigests([downloaded_clj_kondo.digest, scaffold, user_config_tree]))
+    analyse = (downloaded_clj_kondo.exe, "--dependencies", "--cache-dir", _CACHE_DIR)  # Fill the cache; report nothing.
+
+    # Stage 1: the JARs.
+    analysis = EMPTY_DIGEST  # The cache, and the configuration found in macros.
+    library_configs = EMPTY_DIGEST  # The configuration that libraries ship.
+    if clj_kondo.use_classpath:
+        # The resolve key is made from the resolve's name. Asking for it by way of targets
+        # would have Pants compile first-party code.
+        lockfile_path = jvm.resolves[resolve]
+        lockfile_digest = await path_globs_to_digest(
+            PathGlobs(
+                [lockfile_path],
                 glob_match_error_behavior=GlobMatchErrorBehavior.error,
                 description_of_origin=f"The resolve `{resolve}` from `[jvm].resolves`",
             )
-            resolve_digest = await path_globs_to_digest(lockfile_source)
-            resolve_key = CoursierResolveKey(resolve, resolve_path, resolve_digest)
-
-            # Fetch all third-party JARs from the lockfile (no compilation triggered)
-            lockfile = await get_coursier_lockfile_for_resolve(resolve_key)
-            resolved_entries = await coursier_fetch_lockfile(lockfile)
-
-            # Merge all JAR digests into a single digest for the partition
-            classpath_digest = await merge_digests(MergeDigests(entry.digest for entry in resolved_entries))
-
-        partitions.append(
-            Partition(
-                tuple(field_sets),
-                CljKondoPartitionMetadata(
-                    resolve=resolve,
-                    classpath_digest=classpath_digest,
-                ),
+        )
+        lockfile = await get_coursier_lockfile_for_resolve(CoursierResolveKey(resolve, lockfile_path, lockfile_digest))
+        # Every JAR of the resolve, not only those of artifacts that are declared: code can call
+        # into a library that came along as another's dependency.
+        jars = await coursier_fetch_lockfile(lockfile)
+        jar_names = sorted({name for jar in jars for name in jar.filenames})
+        if jar_names:
+            description = f"Analyse the {pluralize(len(jar_names), 'JAR')} of the resolve `{resolve}` for clj-kondo"
+            # The repository's own configuration is there while the libraries are analysed:
+            # its `:lint-as` and hooks say how to read macros, the libraries' included.
+            with_jars = await merge_digests(MergeDigests([tool_and_config, *(jar.digest for jar in jars)]))
+            first = await _analysis_of(
+                description,
+                (*analyse, "--copy-configs", "--lint", *jar_names),  # --copy-configs: copy out what libraries ship.
+                with_jars,
+                (*_ANALYSIS, _IMPORTED_CONFIGS),
             )
+            # clj-kondo writes a library's configuration over what the repository has for that
+            # library. What is committed is what its owner wants, so those copies are dropped.
+            library_configs = await _subset(
+                first,
+                [
+                    f"{_IMPORTED_CONFIGS}/**",
+                    *(
+                        f"!{_IMPORTED_CONFIGS}/{glob.escape(organisation)}/{glob.escape(library)}/**"
+                        for organisation, library in sorted(libraries_user_configures)
+                    ),
+                ],
+            )
+            analysis = await _subset(first, [f"{_CACHE_DIR}/**", f"{_INLINE_CONFIGS}/**"])
+            if await _has_files(await _subset(first, [f"{_INLINE_CONFIGS}/**"])):
+                # A library's macro says how it is to be read. The library's own files that use
+                # it were analysed before that was known.
+                analysis = await _analysis_of(
+                    f"{description}, with the configuration of their macros",
+                    (*analyse, "--lint", *jar_names),
+                    await merge_digests(MergeDigests([with_jars, library_configs, analysis])),
+                    _ANALYSIS,
+                )
+
+    # Stage 2: the first-party sources of the resolve. All of them, whichever files were asked
+    # to be linted: what a file is told about the namespaces it uses must not depend on what
+    # else was on the command line.
+    sources = await determine_source_files(SourceFilesRequest(target[ClojureSourceField] for target in first_party))
+    files = sources.snapshot.files
+    if sum(len(file) + 1 for file in files) <= _MAX_FILE_ARGUMENTS:
+        to_analyse = files  # In order of name.
+    else:
+        # The directories they are in, then. The sandbox holds no Clojure but these files; and
+        # clj-kondo's own directory is not one of them, whatever lives there.
+        to_analyse = tuple(sorted({file.split("/")[0] for file in files} - {_CONFIG_DIR}))
+    description = f"Analyse the {pluralize(len(files), 'first-party Clojure file')} of the resolve `{resolve}` for clj-kondo"
+    with_sources = await merge_digests(MergeDigests([tool_and_config, library_configs, sources.snapshot.digest]))
+    macro_configs_before = await _subset(analysis, [f"{_INLINE_CONFIGS}/**"])
+    analysis = await _analysis_of(
+        description, (*analyse, "--lint", *to_analyse), await merge_digests(MergeDigests([with_sources, analysis])), _ANALYSIS
+    )
+    if await _subset(analysis, [f"{_INLINE_CONFIGS}/**"]) != macro_configs_before:
+        # A first-party macro says how it is to be read. The files that use it were analysed
+        # before that was known.
+        analysis = await _analysis_of(
+            f"{description}, with the configuration of its macros",
+            (*analyse, "--lint", *to_analyse),
+            await merge_digests(MergeDigests([with_sources, analysis])),
+            _ANALYSIS,
         )
 
-    return Partitions(partitions)
+    return await merge_digests(MergeDigests([scaffold, analysis, library_configs]))
+
+
+@rule
+async def partition_clj_kondo_by_resolve(
+    request: CljKondoRequest.PartitionRequest,
+    all_targets: AllTargets,
+    jvm: JvmSubsystem,
+    clj_kondo: CljKondo,
+    platform: Platform,
+) -> Partitions:
+    """Partition clj-kondo lint targets by JVM resolve, and build each resolve's cache.
+
+    Each resolve has its own third-party dependencies, so files are linted resolve by resolve.
+    The cache is built here, once for a resolve, and handed to every batch of it.
+    """
+    resolves_to_field_sets: dict[str, list[CljKondoFieldSet]] = defaultdict(list)
+    for field_set in request.field_sets:
+        resolves_to_field_sets[field_set.resolve.normalized_value(jvm)].append(field_set)
+    if not resolves_to_field_sets:
+        return Partitions()
+
+    first_party_by_resolve: dict[str, list[Target]] = defaultdict(list)
+    for target in all_targets:
+        if target.has_field(ClojureSourceField) and target.has_field(JvmResolveField):
+            first_party_by_resolve[target[JvmResolveField].normalized_value(jvm)].append(target)
+
+    downloaded_clj_kondo, user_config_tree = await concurrently(
+        download_external_tool(clj_kondo.get_request(platform)),
+        _user_config_tree(clj_kondo),
+    )
+    libraries_user_configures = libraries_configured_in((await digest_to_snapshot(user_config_tree)).files)
+
+    resolves = sorted(resolves_to_field_sets)
+    analyses = await concurrently(
+        _analysis_for_resolve(
+            resolve,
+            first_party_by_resolve[resolve],
+            clj_kondo,
+            jvm,
+            downloaded_clj_kondo,
+            user_config_tree,
+            libraries_user_configures,
+        )
+        for resolve in resolves
+    )
+    return Partitions(
+        Partition(tuple(resolves_to_field_sets[resolve]), CljKondoPartitionMetadata(resolve=resolve, analysis_digest=analysis))
+        for resolve, analysis in zip(resolves, analyses)
+    )
 
 
 @rule(desc="Lint with clj-kondo", level=LogLevel.DEBUG)
@@ -117,108 +345,65 @@ async def clj_kondo_lint(
     clj_kondo: CljKondo,
     platform: Platform,
 ) -> LintResult:
-    """Lint Clojure source files using clj-kondo.
-
-    This rule downloads the clj-kondo native binary, finds any config files,
-    and runs `clj-kondo --lint` on the source files. Third-party dependency JARs
-    for symbol resolution are pre-resolved at the partition level.
-    """
-    # Step 1: Download clj-kondo binary
+    """Lint a batch of Clojure source files with clj-kondo, against the cache of their resolve."""
     downloaded_clj_kondo = await download_external_tool(clj_kondo.get_request(platform))
 
-    # Step 2: Find config files if discovery is enabled
+    # The root config file, through Pants' own discovery, which also says when one was expected
+    # and not found; and then the whole `.clj-kondo/` tree, which holds it again together with
+    # the hooks and library configuration that it leaves out.
     config_files = await find_config_file(
         ConfigFilesRequest(
             discovery=clj_kondo.config_discovery,
-            check_existence=[".clj-kondo/config.edn"],
+            check_existence=[f"{_CONFIG_DIR}/config.edn"],
         ),
     )
+    user_config_tree = await _user_config_tree(clj_kondo)
 
-    # Step 2b: Capture the rest of the .clj-kondo/ config tree.
-    #
-    # ConfigFilesRequest (Step 2) only captures the root .clj-kondo/config.edn.
-    # clj-kondo also reads, relative to .clj-kondo/:
-    #   - custom hook code under hooks/, and
-    #   - imported library configs under <group-id>/<artifact-id>/ (the standard
-    #     `clj-kondo --copy-configs --dependencies` layout), each of which can
-    #     carry its own config.edn plus hook namespaces.
-    # ConfigFilesRequest captures individual files, not directories, so capture
-    # the whole tree here so imported configs and hooks resolve in the sandbox
-    # exactly as they do for an editor or a bare `clj-kondo` invocation. The
-    # cache a developer's own clj-kondo keeps there (.clj-kondo/.cache) is
-    # excluded: what it holds depends on what was linted before, on that machine.
-    #
-    # NOTE: like Step 2, this only sees anything if the workspace un-ignores the
-    # dotdir, e.g. `[GLOBAL].pants_ignore.add = ["!/.clj-kondo/"]`.
-    clj_kondo_tree_digest = EMPTY_DIGEST
-    if clj_kondo.config_discovery:
-        clj_kondo_tree_digest = await path_globs_to_digest(
-            PathGlobs(
-                [".clj-kondo/**", "!.clj-kondo/.cache/**"],
-                glob_match_error_behavior=GlobMatchErrorBehavior.ignore,
-            ),
-        )
-
-    # Step 3: Get source files
     source_files = await determine_source_files(
         SourceFilesRequest(element.sources for element in request.elements),
     )
 
-    # Step 4: Use pre-resolved classpath from partition metadata
-    # Third-party JARs are resolved once per resolve in the partitioner,
-    # avoiding redundant work across batches and skipping first-party compilation.
-    classpath_digests = []
-    if clj_kondo.use_classpath and request.partition_metadata:
-        classpath_digests = [request.partition_metadata.classpath_digest]
+    # The cache and the libraries' configuration, from the partition. A file is told about the
+    # namespaces it uses by this cache and by nothing else, so the cache is named to clj-kondo
+    # only where there is one: without a `.clj-kondo` directory it cannot be given a cache.
+    metadata = request.partition_metadata
+    analysis_digest = metadata.analysis_digest if metadata else EMPTY_DIGEST
+    cache_args = ("--cache-dir", _CACHE_DIR) if metadata else ()
 
-    # Step 5: Merge all inputs
     input_digest = await merge_digests(
         MergeDigests(
             [
                 source_files.snapshot.digest,
                 downloaded_clj_kondo.digest,
                 config_files.snapshot.digest,
-                clj_kondo_tree_digest,
-                *classpath_digests,
+                user_config_tree,
+                analysis_digest,
             ]
         ),
     )
 
-    # Step 6: Build command line.
-    #
-    # No cache directory is shared between runs. clj-kondo keeps what it has learned about
-    # each namespace in a cache, and judges calls into other namespaces by it; a cache that
-    # outlives the process makes a file's findings depend on what was linted earlier, and
-    # Pants would cache the result with none of that in its key. Within one run clj-kondo
-    # knows every file it is given, cache or no cache.
     # User args go before `--lint`: an option placed between `--lint` and the file paths leaves
     # `--lint` with no paths (the paths become that option's values), and clj-kondo then prints
     # its usage text and exits 0 without linting anything.
     argv = [
         downloaded_clj_kondo.exe,
+        *cache_args,
         *clj_kondo.args,
-        "--lint",  # lint source files only (first-party)
+        "--lint",
         *source_files.snapshot.files,
     ]
 
-    # Step 7: Execute clj-kondo
     result = await execute_process(
-        Process(
-            argv=argv,
-            input_digest=input_digest,
-            description=f"Run clj-kondo on {pluralize(len(source_files.snapshot.files), 'file')}.",
-            level=LogLevel.DEBUG,
-        ),
+        clj_kondo_process(argv, input_digest, f"Run clj-kondo on {pluralize(len(source_files.snapshot.files), 'file')}."),
         **implicitly(),
     )
 
-    # Step 8: Return result with partition description
     return LintResult(
         exit_code=result.exit_code,
         stdout=result.stdout.decode(),
         stderr=result.stderr.decode(),
         linter_name="clj-kondo",
-        partition_description=request.partition_metadata.description if request.partition_metadata else None,
+        partition_description=metadata.description if metadata else None,
     )
 
 

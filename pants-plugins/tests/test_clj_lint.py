@@ -5,6 +5,7 @@ from textwrap import dedent
 import pytest
 from pants.core.goals.lint import LintResult
 from pants.core.util_rules import config_files, external_tool, source_files
+from pants.core.util_rules.partitions import Partitions
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
 from pants.jvm import classpath, jvm_common, non_jvm_dependencies
@@ -38,6 +39,7 @@ def _rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
             *non_jvm_dependencies.rules(),
             *source_files.rules(),
             *target_types_rules(),
+            QueryRule(Partitions, [CljKondoRequest.PartitionRequest]),
             QueryRule(LintResult, [CljKondoRequest.Batch]),
         ],
         target_types=[
@@ -61,26 +63,23 @@ def run_clj_kondo(
     *,
     extra_args: list[str] | None = None,
 ) -> LintResult:
+    """Lint `targets` as `pants lint` does: the partition rule first, then the batch it makes.
+
+    These tests are not about dependencies, and write no lockfile, so the JARs of the resolve
+    are left out of it. test_clj_lint_analysis.py has the tests of what clj-kondo knows about
+    other namespaces, dependencies included.
+    """
     rule_runner.set_options(
         [
             "--backend-packages=pants_backend_clojure",
-            "--no-clj-kondo-use-classpath",  # Disable classpath support in tests for now
+            "--no-clj-kondo-use-classpath",
             *(extra_args or []),
         ],
         env_inherit={"PATH", "PYENV_ROOT", "HOME"},
     )
     field_sets = [CljKondoRequest.field_set_type.create(rule_runner.get_target(address)) for address in targets]
-    lint_result = rule_runner.request(
-        LintResult,
-        [
-            CljKondoRequest.Batch(
-                "",
-                tuple(field_sets),
-                partition_metadata=None,
-            )
-        ],
-    )
-    return lint_result
+    [partition] = rule_runner.request(Partitions, [CljKondoRequest.PartitionRequest(tuple(field_sets))])
+    return rule_runner.request(LintResult, [CljKondoRequest.Batch("", tuple(partition.elements), partition_metadata=partition.metadata)])
 
 
 def test_lint_with_issues(rule_runner: RuleRunner) -> None:
@@ -586,15 +585,9 @@ def test_linting_leaves_nothing_in_a_cache_shared_between_runs(tmp_path) -> None
             "b.clj": "(ns b (:require [a]))\n\n(a/f 1)\n",
         }
     )
-    rule_runner.set_options(
-        ["--backend-packages=pants_backend_clojure", "--no-clj-kondo-use-classpath"],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
-    )
-    field_sets = [
-        CljKondoRequest.field_set_type.create(rule_runner.get_target(Address("", relative_file_path=name))) for name in ("a.clj", "b.clj")
-    ]
 
-    result = rule_runner.request(LintResult, [CljKondoRequest.Batch("", tuple(field_sets), partition_metadata=None)])
+    result = run_clj_kondo(rule_runner, [Address("", relative_file_path=name) for name in ("a.clj", "b.clj")])
 
     assert result.exit_code == 0, result.stdout
+    # clj-kondo did have a cache to work with, in its sandbox; nothing was kept of it.
     assert not (named_caches / "clj_kondo_cache").exists()
