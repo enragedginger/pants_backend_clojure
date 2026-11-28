@@ -25,6 +25,7 @@ from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
 from pants_backend_clojure.subsystems.clj_kondo import CljKondo
+from pants_backend_clojure.utils.namespace_parser import provides_namespace
 
 
 class ClojureNamespaceAnalysisError(Exception):
@@ -82,7 +83,10 @@ class ClojureNamespaceAnalysis:
     All file paths are relative paths matching those in the input Snapshot.
     """
 
-    # Maps file path -> namespace name. One name per file: the last one the file declares.
+    # Maps file path -> namespace name. One name per file: the one `require` loads the file
+    # for, which is the one declared at a path that matches the file's (see
+    # `provides_namespace`). A file that declares none at its own path gets the first it
+    # declares. A file with no `ns` form has no entry.
     namespaces: FrozenDict[str, str]
     # Maps file path -> every namespace the file declares with an `ns` form, in file order. A
     # file with no `ns` form has no entry (`in-ns` is not reported by clj-kondo).
@@ -253,9 +257,9 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
 
     for ns_def in filter(_read_by_clojure, analysis.get("namespace-definitions", [])):
         # clj-kondo returns paths relative to working directory
-        path = ns_def["filename"]
-        namespaces[path] = ns_def["name"]
-        definitions.setdefault(path, {})[ns_def["name"]] = None
+        definitions.setdefault(ns_def["filename"], {})[ns_def["name"]] = None
+    for path, names in definitions.items():
+        namespaces[path] = next((name for name in names if provides_namespace(path, name)), next(iter(names)))
 
     for ns_usage in filter(_read_by_clojure, analysis.get("namespace-usages", [])):
         path = ns_usage["filename"]

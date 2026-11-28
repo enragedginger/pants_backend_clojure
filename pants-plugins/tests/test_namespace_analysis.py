@@ -405,8 +405,9 @@ def test_multiple_namespace_declarations(rule_runner: RuleRunner) -> None:
     )
 
     assert analysis.namespace_definitions == FrozenDict({"example.clj": ("example.first", "example.second")})
-    # `namespaces` holds one name per file: the last one declared.
-    assert analysis.namespaces == FrozenDict({"example.clj": "example.second"})
+    # `namespaces` holds one name per file. Neither name here is at the file's path
+    # (`example/first.clj`, `example/second.clj`), so it is the first one declared.
+    assert analysis.namespaces == FrozenDict({"example.clj": "example.first"})
 
 
 def test_deduplicated_requires(rule_runner: RuleRunner) -> None:
@@ -610,6 +611,34 @@ def test_namespace_definitions_are_grouped_by_file_in_order_without_repeats(rule
 
     assert analysis.namespace_definitions == FrozenDict({"a.cljc": ("a.core",), "b.clj": ("b.second", "b.first")})
     assert analysis.namespaces == FrozenDict({"a.cljc": "a.core", "b.clj": "b.second"})
+
+
+def test_file_with_several_ns_forms_is_named_by_the_one_at_its_path(rule_runner: RuleRunner) -> None:
+    """`.namespaces` holds the namespace `require` loads the file for; failing that, the first.
+
+    It used to hold the last one declared.
+    """
+    stdout = json.dumps(
+        {
+            "analysis": {
+                "namespace-definitions": [
+                    {"filename": "src/my/app.clj", "name": "my.app"},
+                    {"filename": "src/my/app.clj", "name": "my.app.extra"},
+                    {"filename": "src/my/late.clj", "name": "scratch"},
+                    {"filename": "src/my/late.clj", "name": "my.late"},
+                    {"filename": "src/elsewhere.clj", "name": "first.declared"},
+                    {"filename": "src/elsewhere.clj", "name": "second.declared"},
+                ]
+            }
+        }
+    ).encode()
+
+    analysis = _analyze_with_canned_result(rule_runner, exit_code=0, stdout=stdout)
+
+    assert analysis.namespaces == FrozenDict(
+        {"src/my/app.clj": "my.app", "src/my/late.clj": "my.late", "src/elsewhere.clj": "first.declared"}
+    )
+    assert analysis.namespace_definitions["src/my/late.clj"] == ("scratch", "my.late")
 
 
 @pytest.mark.parametrize("exit_code", [0, 2, 3])
