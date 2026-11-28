@@ -219,6 +219,37 @@ window, defeating the point of the feature.
 
 Slot count is governed by `[GLOBAL].process_execution_local_parallelism`.
 
+#### Test reports (JUnit XML)
+
+`pants test --test-report ::` (or `[test].report = true` in `pants.toml`) writes one JUnit XML
+report for each test file, under `dist/test/reports` unless `[test].report_dir` says otherwise.
+For `src/app/core_test.clj`, of a `clojure_tests(name="tests")` in `src/app`:
+
+```
+dist/test/reports/
+  src.app.core_test.clj.tests/TEST-app.core-test.xml
+```
+
+Each test target has a directory of its own, named after its address, so a file that is run
+under two resolves has two reports. Point your CI system's test report collector at
+`dist/test/reports/**/*.xml`.
+
+In a report:
+
+- The `<testsuite>` is the namespace, with `tests`, `failures`, `errors` and `time` (seconds, to
+  the millisecond, loading the namespace included).
+- Each `deftest` is a `<testcase>`. Every assertion of it that failed is a `<failure>`, and an
+  exception that it threw is an `<error>`, each with the text that the console shows for it.
+- `tests`, `failures` and `errors` count test cases, as JUnit reports do. The console counts
+  assertions, so a `deftest` with two failed assertions is "2 failures" there and one failed
+  test case here. A test case with both a failure and an error is counted as an error.
+- A run that `clojure.test` could not finish still has a report: a fixture that threw, or a
+  namespace that did not load, is a test case of its own with the exception as its `<error>`.
+  So is a test file with no namespace, and so is anything reported outside a `deftest`, such as
+  a failed assertion in a fixture. A JVM that died or timed out leaves no report.
+
+What `pants test` prints, and how it exits, is the same with reports on or off.
+
 ### `clojure_deploy_jar`
 
 An executable uberjar with AOT compilation.

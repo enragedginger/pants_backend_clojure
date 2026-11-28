@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass, replace
 from typing import Any
+from xml.sax.saxutils import escape, quoteattr
 
 from pants.core.goals.test import (
     TestDebugRequest,
@@ -16,9 +18,16 @@ from pants.core.util_rules.source_files import SourceFilesRequest, determine_sou
 from pants.core.util_rules.system_binaries import BashBinary
 from pants.engine.addresses import Addresses
 from pants.engine.env_vars import EnvironmentVarsRequest
-from pants.engine.fs import CreateDigest, FileContent, MergeDigests
+from pants.engine.fs import CreateDigest, DigestSubset, FileContent, MergeDigests, PathGlobs, RemovePrefix, Snapshot
 from pants.engine.internals.graph import transitive_targets
-from pants.engine.intrinsics import create_digest, execute_process, execute_process_with_retry, merge_digests
+from pants.engine.intrinsics import (
+    create_digest,
+    digest_subset_to_digest,
+    digest_to_snapshot,
+    execute_process,
+    execute_process_with_retry,
+    merge_digests,
+)
 from pants.engine.process import (
     InteractiveProcess,
     Process,
@@ -42,20 +51,198 @@ from pants_backend_clojure.target_types import (
     ClojureTestSourceField,
 )
 
-# The script that runs the tests of one namespace and exits 0 if they all pass.
+# The script that runs the tests of one namespace, writes a JUnit XML report of them, and exits 0
+# if they all pass.
 #
-# The namespace is given to it as an argument, and made a symbol there. It is never written into
-# the script: a namespace is named by whoever wrote the test file, and no name, however odd, is
-# to be read as code.
+# Its arguments are the namespace and the path of the report. The namespace is made a symbol
+# there. It is never written into the script: a namespace is named by whoever wrote the test
+# file, and no name, however odd, is to be read as code.
+#
+# What the run prints is what clojure.test prints, by its own `report` methods, untouched. The
+# script puts a method of its own in front of four of them (a test beginning, a test ending, a
+# failure, an error), which notes the event and then calls the one that was there. `report`
+# stays the multimethod it is, so an event of any other type, and a method that a library adds
+# for one, are dispatched as ever.
+#
+# The report is written by the script and not by `clojure.test.junit`, which leaves a file that
+# is not XML when a fixture throws, when the namespace does not load, and when a value holds a
+# character XML has no place for, and which counts and times nothing. Here the first two are a
+# test case of their own that failed, so that a report never says that nothing failed when
+# something did; and the exception is then thrown on, to be printed and exited on as before.
 _RUNNER = "__clojure_test_runner.clj"
-_RUNNER_SOURCE = """\
-(require 'clojure.test)
+_RUNNER_SOURCE = r"""(require 'clojure.test 'clojure.stacktrace 'clojure.string 'clojure.java.io)
 
-(let [test-ns (symbol (first *command-line-args*))]
-  (require test-ns)
-  (let [result (clojure.test/run-tests test-ns)]
-    (System/exit (if (clojure.test/successful? result) 0 1))))
+(let [[ns-name report-path] *command-line-args*
+      test-ns (symbol ns-name)
+      report clojure.test/report
+      ;; :cases are the tests that have ended. :running are those that have not, the innermost
+      ;; last: a test may call another. :loose is what was reported outside any test.
+      run (atom {:cases [] :running [] :loose []})
+      phase (volatile! "loading the namespace")
+      begun (System/nanoTime)
+
+      brief (fn [text] (if (< 300 (count text)) (str (subs text 0 300) "...") text))
+      problem (fn [event text]
+                (let [actual (:actual event)
+                      thrown (when (instance? Throwable actual) actual)]
+                  {:tag (if (= :fail (:type event)) "failure" "error")
+                   :type (when thrown (.getName (class thrown)))
+                   :message (brief (cond
+                                     thrown (or (.getMessage ^Throwable thrown) (.getName (class thrown)))
+                                     (:message event) (str (:message event))
+                                     :else (binding [*print-length* 20 *print-level* 5] (pr-str actual))))
+                   :text (clojure.string/triml text)}))
+      ;; The test that an event belongs to is the one clojure.test names for it, which is also
+      ;; what it prints; failing that, the innermost.
+      of-var (fn [running var] (or (last (filter #(= var (:var %)) running)) (peek running)))
+      note (fn [problem]
+             (let [var (first clojure.test/*testing-vars*)]
+               (swap! run (fn [{:keys [running] :as so-far}]
+                            (if-let [case (of-var running var)]
+                              (assoc so-far :running (mapv #(if (identical? case %) (update % :problems conj problem) %) running))
+                              (update so-far :loose conj problem))))))
+      end-case (fn [{:keys [running] :as so-far} var]
+                 (if-let [case (of-var running var)]
+                   (-> so-far
+                       (assoc :running (vec (remove #(identical? case %) running)))
+                       (update :cases conj {:name (:name case)
+                                            :nanos (- (System/nanoTime) (:begun case))
+                                            :problems (:problems case)}))
+                   so-far))
+      watch (fn [type around]
+              (let [stock (or (get-method report type) (get-method report :default))]
+                (.addMethod ^clojure.lang.MultiFn report type (fn [event] (around stock event)))))
+      watch-the-run (fn []
+                      (watch :begin-test-var
+                             (fn [stock event]
+                               (swap! run update :running conj
+                                      {:var (:var event)
+                                       :name (str (:name (meta (:var event))))
+                                       :begun (System/nanoTime)
+                                       :problems []})
+                               (stock event)))
+                      (watch :end-test-var
+                             (fn [stock event]
+                               (try (stock event) (finally (swap! run end-case (:var event))))))
+                      (doseq [type [:fail :error]]
+                        (watch type
+                               (fn [stock event]
+                                 ;; What is printed for the event is caught, handed on to where it
+                                 ;; was going, and kept for the report.
+                                 (let [out clojure.test/*test-out*
+                                       text (java.io.StringWriter.)]
+                                   (try
+                                     (binding [clojure.test/*test-out* text] (stock event))
+                                     (finally
+                                       (.write ^java.io.Writer out (str text))
+                                       (.flush ^java.io.Writer out)
+                                       (note (problem event (str text))))))))))
+
+      crashed (fn [^Throwable thrown]
+                (let [cause (clojure.stacktrace/root-cause thrown)
+                      crash {:tag "error"
+                             :type (.getName (class cause))
+                             :message (brief (or (.getMessage ^Throwable cause) (.getName (class cause))))
+                             :text (with-out-str (clojure.stacktrace/print-cause-trace thrown))}]
+                  (swap! run (fn [so-far]
+                               (if (seq (:running so-far))
+                                 (loop [so-far (update so-far :running (fn [running] (mapv #(update % :problems conj crash) running)))]
+                                   (if (seq (:running so-far)) (recur (end-case so-far nil)) so-far))
+                                 (update so-far :cases conj {:name (str "(" @phase ")") :nanos 0 :problems [crash]}))))))
+
+      ;; XML 1.0 has no way to hold most control characters, escaped or not.
+      sound (fn [text]
+              (let [builder (StringBuilder.)]
+                (doseq [point (.toArray (.codePoints (str text)))]
+                  (.appendCodePoint builder
+                                    (int (if (or (= 9 point) (= 10 point) (= 13 point)
+                                                 (<= 0x20 point 0xD7FF) (<= 0xE000 point 0xFFFD) (<= 0x10000 point 0x10FFFF))
+                                           point
+                                           0xFFFD))))
+                (str builder)))
+      in-text (fn [text]
+                (-> (sound text)
+                    (clojure.string/replace "&" "&amp;")
+                    (clojure.string/replace "<" "&lt;")
+                    (clojure.string/replace ">" "&gt;")
+                    (clojure.string/replace "\r" "&#13;")))
+      in-attribute (fn [text]
+                     (-> (in-text text)
+                         (clojure.string/replace "\"" "&quot;")
+                         (clojure.string/replace "\n" "&#10;")
+                         (clojure.string/replace "\t" "&#9;")))
+      seconds (fn [nanos] (String/format java.util.Locale/ROOT "%.3f" (object-array [(/ nanos 1e9)])))
+      has (fn [tag case] (some #(= tag (:tag %)) (:problems case)))
+      xml (fn []
+            (let [{:keys [cases loose]} @run
+                  cases (cond-> cases (seq loose) (conj {:name "(outside any test)" :nanos 0 :problems loose}))]
+              (str "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                   "<testsuite name=\"" (in-attribute ns-name) "\""
+                   " tests=\"" (count cases) "\""
+                   " failures=\"" (count (filter #(and (has "failure" %) (not (has "error" %))) cases)) "\""
+                   " errors=\"" (count (filter #(has "error" %) cases)) "\""
+                   " time=\"" (seconds (- (System/nanoTime) begun)) "\">\n"
+                   (apply str
+                          (for [{:keys [name nanos problems]} cases]
+                            (str "  <testcase name=\"" (in-attribute name) "\" classname=\"" (in-attribute ns-name) "\""
+                                 " time=\"" (seconds nanos) "\""
+                                 (if (empty? problems)
+                                   "/>\n"
+                                   (str ">\n"
+                                        (apply str
+                                               (for [{:keys [tag type message text]} problems]
+                                                 (str "    <" tag " message=\"" (in-attribute message) "\""
+                                                      (when type (str " type=\"" (in-attribute type) "\""))
+                                                      ">" (in-text text) "</" tag ">\n")))
+                                        "  </testcase>\n")))))
+                   "</testsuite>\n")))
+
+      ;; Test code can take a method of `report` away again while the tests run, by defining
+      ;; its own for failures, or bind `report` to something else. What is reported then is
+      ;; counted by clojure.test and printed, and not seen here. The report says so, as a test
+      ;; case that failed: it must not say that all is well.
+      unseen (fn [counted]
+               (let [problems (mapcat :problems (conj (:cases @run) {:problems (:loose @run)}))
+                     seen (fn [tag] (count (filter #(= tag (:tag %)) problems)))
+                     missing (+ (max 0 (- (:fail counted 0) (seen "failure"))) (max 0 (- (:error counted 0) (seen "error"))))]
+                 (when (pos? missing)
+                   (let [text (str missing " failed assertion(s) or error(s) were reported by clojure.test in a way that this"
+                                   " report has no record of. What the tests printed has them.")]
+                     (swap! run update :cases conj
+                            {:name "(not recorded in this report)" :nanos 0 :problems [{:tag "error" :message text :text text}]})))))
+
+      outcome (try
+                (require test-ns)
+                (vreset! phase "running the tests")
+                (watch-the-run)
+                (clojure.test/run-tests test-ns)
+                (catch Throwable thrown
+                  (try (crashed thrown) (catch Throwable _))
+                  thrown))]
+  ;; A report that cannot be written is no reason for the tests to have another outcome.
+  (try
+    (when (map? outcome) (unseen outcome))
+    (clojure.java.io/make-parents report-path)
+    (spit report-path (xml) :encoding "UTF-8")
+    (catch Throwable thrown
+      (try (.delete (clojure.java.io/file report-path)) (catch Throwable _))
+      (binding [*out* *err*]
+        (println "The test report could not be written to" report-path "-" (str thrown)))))
+  (if (instance? Throwable outcome)
+    (throw outcome)
+    (System/exit (if (clojure.test/successful? outcome) 0 1))))
 """
+
+# Where the reports of a run are written, each test target in a directory of its own.
+_REPORTS = "__reports"
+
+
+def _report_file_name(suite: str) -> str:
+    """The name of the report of a test suite: `TEST-<suite>.xml`, as JUnit's own are named.
+
+    A namespace may be named with characters that a file had better not be.
+    """
+    return f"TEST-{re.sub(r'[^A-Za-z0-9._-]', '_', suite)}.xml"
 
 
 class ClojureTestSubsystem(Subsystem):
@@ -116,7 +303,6 @@ class TestSetupRequest:
 @dataclass(frozen=True)
 class TestSetup:
     process: JvmProcess
-    reports_dir: str
 
 
 # Awaited by the rules below, and so defined above them.
@@ -144,6 +330,24 @@ def _no_namespace_message(path: str) -> str:
         f"namespace and running the tests defined there.{only_clojurescript}\n\n"
         "Give the file an `ns` form, such as `(ns my.app-test (:require [clojure.test :refer [deftest is]]))`. "
         "If the file holds no tests, it should not belong to a `clojure_tests` or `clojure_test` target.\n"
+    )
+
+
+def _xml_report_of_no_namespace(path: str) -> str:
+    """The report of a test file with no namespace: one test case, which failed for that reason.
+
+    A report with no test in it would have a failed target shown as nothing having failed.
+    """
+    message = _no_namespace_message(path)
+    # Report readers take what follows the last dot of a class name for the class.
+    classname = path.rpartition(".")[0].replace("/", ".") or path
+    return (
+        '<?xml version="1.0" encoding="UTF-8"?>\n'
+        f'<testsuite name={quoteattr(path)} tests="1" failures="0" errors="1" time="0.000">\n'
+        f'  <testcase name="(finding the namespace)" classname={quoteattr(classname)} time="0.000">\n'
+        f"    <error message={quoteattr(message.splitlines()[0])}>{escape(message)}</error>\n"
+        "  </testcase>\n"
+        "</testsuite>\n"
     )
 
 
@@ -214,8 +418,9 @@ async def setup_clojure_test_for_target(
     )
     extra_env = {**test_extra_env.env, **field_set_extra_env}
 
-    # Output directory for test results (for future XML reports)
-    reports_dir = f"__reports/{request.field_set.address.path_safe_spec}"
+    # The report is written whether or not `[test].report` asks for it, as Pants' own JUnit rule
+    # has it: the process is then the same either way, and so is what Pants keeps of it.
+    reports_dir = f"{_REPORTS}/{request.field_set.address.path_safe_spec}"
 
     # Cache test runs only if successful, or not at all if --test-force
     cache_scope = ProcessCacheScope.PER_SESSION if test_subsystem.force else ProcessCacheScope.SUCCESSFUL
@@ -233,6 +438,7 @@ async def setup_clojure_test_for_target(
             "clojure.main",
             _RUNNER,
             request.namespace,
+            f"{reports_dir}/{_report_file_name(request.namespace)}",
         ],
         input_digest=input_digest,
         extra_env=extra_env,
@@ -247,7 +453,7 @@ async def setup_clojure_test_for_target(
         use_nailgun=False,
     )
 
-    return TestSetup(process=process, reports_dir=reports_dir)
+    return TestSetup(process=process)
 
 
 @rule(desc="Run Clojure tests", level=LogLevel.DEBUG)
@@ -262,10 +468,15 @@ async def run_clojure_test(
     path, namespace = await _namespace_to_test(field_set)
     if namespace is None:
         report = await execute_process(_report_of_no_namespace(bash, path), **implicitly())
+        report_path = f"{field_set.address.path_safe_spec}/{_report_file_name(path.replace('/', '.'))}"
+        xml_report: Snapshot = await digest_to_snapshot(
+            **implicitly(CreateDigest([FileContent(report_path, _xml_report_of_no_namespace(path).encode())]))
+        )
         return TestResult.from_fallible_process_result(
             process_results=(report,),
             address=field_set.address,
             output_setting=test_subsystem.output,
+            xml_results=xml_report,
         )
 
     # Setup test process
@@ -279,10 +490,19 @@ async def run_clojure_test(
     # Execute with retry support
     process_results = await execute_process_with_retry(ProcessWithRetries(process, test_subsystem.attempts_default), **implicitly())
 
+    # The report of the last attempt, with the directory that only the process knew it by taken
+    # off: what is left is `<the target>/TEST-<namespace>.xml`, which no other target has, so
+    # that Pants can put the reports of a whole run into one directory. A process that died
+    # before it could write one leaves none, and that is no error here.
+    in_reports = await digest_subset_to_digest(DigestSubset(process_results.last.output_digest, PathGlobs([f"{_REPORTS}/**"])))
+    reports = await digest_to_snapshot(in_reports)
+    xml_results = await digest_to_snapshot(**implicitly(RemovePrefix(in_reports, _REPORTS))) if reports.files else None
+
     return TestResult.from_fallible_process_result(
         process_results=process_results.results,
         address=field_set.address,
         output_setting=test_subsystem.output,
+        xml_results=xml_results,
     )
 
 
