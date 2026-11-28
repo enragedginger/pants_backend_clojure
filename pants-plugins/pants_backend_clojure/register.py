@@ -17,7 +17,7 @@ from pants_backend_clojure.goals import (
     repl,
     test,
 )
-from pants_backend_clojure.subsystems import clojure_infer, tools_build
+from pants_backend_clojure.subsystems import tools_build
 from pants_backend_clojure.target_types import (
     ClojureDeployJarTarget,
     ClojureSourcesGeneratorTarget,
@@ -59,5 +59,4 @@ def rules():
         *namespace_analysis.rules(),
         *tools_build.rules(),
         *tools_build_uberjar.rules(),
-        *clojure_infer.rules(),
     ]

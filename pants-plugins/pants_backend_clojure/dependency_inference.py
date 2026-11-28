@@ -40,7 +40,6 @@ from pants.jvm.dependency_inference.artifact_mapper import (
 from pants.jvm.dependency_inference.symbol_mapper import SymbolMapping
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmDependenciesField, JvmResolveField
-from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.ordered_set import OrderedSet
 
@@ -77,19 +76,6 @@ class InferClojureSourceDependencies(InferDependenciesRequest):
     """Request to infer dependencies for Clojure source and test files."""
 
     infer_from = ClojureSourceDependenciesInferenceFieldSet
-
-
-@dataclass(frozen=True)
-class ClojureMapping:
-    """Mapping from Clojure namespaces to target addresses.
-
-    Used for dependency inference.
-    """
-
-    # Maps (namespace, resolve) -> Address
-    mapping: FrozenDict[tuple[str, str], Address]
-    # Tracks namespaces with multiple providers per resolve
-    ambiguous_modules: FrozenDict[tuple[str, str], tuple[Address, ...]]
 
 
 @rule(desc="Infer Clojure dependencies", level=LogLevel.DEBUG)
