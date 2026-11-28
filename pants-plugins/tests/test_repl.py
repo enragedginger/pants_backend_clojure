@@ -632,10 +632,7 @@ def test_which_repls_take_arguments_after_the_targets() -> None:
     assert ClojureRebelRepl.supports_args is True
 
 
-# NOTE: No test requests the Rebel Readline REPL. Coursier hangs fetching
-# com.bhauman:rebel-readline in the test environment (the nREPL jar, also on Clojars, fetches
-# fine; see test_repl_nrepl_load_resolve_sources). Rebel can be tried by hand with:
-#   pants repl --repl-shell=rebel <target-spec>
+# The Rebel Readline REPL has its tests in test_repl_rebel.py.
 
 
 def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -> None:

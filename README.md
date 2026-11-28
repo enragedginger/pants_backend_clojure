@@ -435,7 +435,7 @@ its own, which you generate once and commit:
 ```toml
 [clojure-tools-build]
 version = "0.10.9"
-lockfile = "locks/tools-build.lock"
+lockfile = "locks/clojure-tools-build.lock"
 ```
 
 ```bash
@@ -444,6 +444,11 @@ pants generate-lockfiles --resolve=clojure-tools-build
 
 With `version` set to anything but the default and no `lockfile`, building a deploy jar stops
 and says this.
+
+Rebel Readline, the REPL of `pants repl --shell=rebel`, is the same: seventeen JARs, a lockfile
+that comes with the plugin, and for another version a lockfile of your own
+(`[rebel-repl].version`, `[rebel-repl].lockfile`, and
+`pants generate-lockfiles --resolve=rebel-repl`).
 
 ### Linting with clj-kondo
 
