@@ -4,6 +4,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pants.core.goals.repl import ReplImplementation, ReplRequest
+from pants.core.goals.resolves import ExportableTool
 from pants.core.util_rules.system_binaries import BashBinary
 from pants.engine.addresses import Address, Addresses
 from pants.engine.fs import MergeDigests
@@ -15,16 +16,20 @@ from pants.engine.unions import UnionRule
 from pants.jvm.classpath import Classpath
 from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, prepare_jdk_environment
+from pants.jvm.resolve import jvm_tool
 from pants.jvm.resolve.common import ArtifactRequirement, ArtifactRequirements, Coordinate
 from pants.jvm.resolve.coursier_fetch import ToolClasspathRequest, materialize_classpath_for_tool
+from pants.jvm.resolve.jvm_tool import JvmToolBase
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.option.option_types import BoolOption, IntOption, StrListOption, StrOption
 from pants.option.subsystem import Subsystem
 from pants.source.source_root import SourceRootsRequest, get_source_roots
 from pants.util.logging import LogLevel
+from pants.util.meta import classproperty
 from pants.util.strutil import softwrap
 
+from pants_backend_clojure.subsystems.shipped_lockfile import SHIPPED_LOCKFILES, classpath_request_of, shipped_lockfile_url
 from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureSourceTarget,
@@ -157,17 +162,31 @@ class NReplSubsystem(Subsystem):
     )
 
 
-class RebelSubsystem(Subsystem):
-    """Configuration for Rebel Readline REPL."""
+class RebelSubsystem(JvmToolBase):
+    """Configuration for Rebel Readline REPL.
+
+    A JVM tool as Pants has them: its JARs are those of a lockfile, each with its checksum. The
+    lockfile for the default version is shipped with the plugin.
+    """
 
     options_scope = "rebel-repl"
     name = "Rebel Readline"
-    help = "Rebel Readline REPL configuration for enhanced Clojure REPL experience."
+    help = softwrap(
+        """
+        Rebel Readline REPL configuration for enhanced Clojure REPL experience.
 
-    version = StrOption(
-        default="0.1.4",
-        help="Rebel Readline version to use.",
+        `[rebel-repl].jvm_options` are added to those of `[clojure-repl].jvm_options`, which are
+        for a REPL of whichever shell.
+        """
     )
+
+    default_version = "0.1.4"
+    default_artifacts = ("com.bhauman:rebel-readline:{version}",)
+    default_lockfile_resource = (SHIPPED_LOCKFILES, "rebel_readline.lock")
+
+    @classproperty
+    def default_lockfile_url(cls) -> str:
+        return shipped_lockfile_url(cls)
 
 
 async def _get_all_clojure_targets_in_resolve(all_targets: AllTargets, jvm: JvmSubsystem, resolve_name: str) -> tuple[Address, ...]:
@@ -459,21 +478,10 @@ async def create_rebel_repl_request(
         jvm,
     )
 
-    # Get Rebel Readline artifact requirement
-    rebel_artifact = ArtifactRequirement(
-        coordinate=Coordinate(
-            group="com.bhauman",
-            artifact="rebel-readline",
-            version=rebel_subsystem.version,
-        )
-    )
-
-    # Get Rebel classpath
-    rebel_classpath = await materialize_classpath_for_tool(
-        ToolClasspathRequest(
-            artifact_requirements=ArtifactRequirements([rebel_artifact]),
-        ),
-    )
+    # The JARs of Rebel Readline, as its lockfile has them. They come after the JARs of the
+    # targets on the classpath, so the Clojure that Rebel Readline was built with gives way to
+    # the one the code uses.
+    rebel_classpath = await materialize_classpath_for_tool(classpath_request_of(rebel_subsystem))
 
     # For run_in_workspace=True, don't include source files in digest - they'll be
     # loaded from the workspace. Only include classpath JARs and Rebel Readline.
@@ -491,7 +499,13 @@ async def create_rebel_repl_request(
 
     return ReplRequest(
         digest=input_digest,
-        args=_repl_argv(setup, bash, rebel_classpath.classpath_entries(_CHROOT), clojure_repl_subsystem.jvm_options, main),
+        args=_repl_argv(
+            setup,
+            bash,
+            rebel_classpath.classpath_entries(_CHROOT),
+            (*clojure_repl_subsystem.jvm_options, *rebel_subsystem.jvm_options),
+            main,
+        ),
         extra_env=_repl_env(setup.jdk),
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
@@ -504,7 +518,9 @@ async def create_rebel_repl_request(
 def rules():
     return [
         *collect_rules(),
+        *jvm_tool.rules(),
         UnionRule(ReplImplementation, ClojureRepl),
         UnionRule(ReplImplementation, ClojureNRepl),
         UnionRule(ReplImplementation, ClojureRebelRepl),
+        UnionRule(ExportableTool, RebelSubsystem),
     ]

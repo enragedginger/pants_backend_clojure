@@ -80,6 +80,8 @@ pants repl --shell=rebel projects/example/project-a/src:java17
 - Needs a real terminal
 - Keeps its history in `.rebel_readline_history`, in the build root: keep that out of version
   control too
+- Some of its JARs are only on Clojars, so `https://repo.clojars.org/` has to be among
+  `[coursier].repos`
 
 ## What a REPL Can Load
 
@@ -91,7 +93,9 @@ The classpath of a REPL is, in this order:
 2. **The JARs** those targets depend on, as they were when the REPL started: third-party
    libraries from the lockfile, first-party Java compiled by Pants, and resources. A change to
    any of these needs a new REPL.
-3. The JARs of nREPL or Rebel Readline, for those shells.
+3. The JARs of nREPL or Rebel Readline, for those shells. They come last, so a library that
+   the code and the shell both have is the code's. Rebel Readline brings the Clojure it was
+   built with, 1.8.0, and the REPL runs the Clojure of your resolve all the same.
 
 Which targets are loaded depends on `[clojure-repl].load_resolve_sources`:
 
@@ -132,7 +136,9 @@ with a loaded target can be found, and then fails only if a library it needs is 
 
 So a namespace that loads in a REPL may still be one that a BUILD file does not declare a
 dependency on. `pants check` and `pants test` run in a sandbox with declared and inferred
-dependencies only, and are what tells you.
+dependencies only, and are what tells you. The same goes for a library that is there only
+because the shell brought it: under `--shell=rebel`, `clojure.data.json`, `clojure.tools.reader`
+and ClojureScript can be required, whether or not your code depends on them.
 
 The directories come before the JARs: a file in the workspace wins over one of the same path
 in a JAR.
@@ -196,10 +202,27 @@ pants help nrepl
 
 ```bash
 # View all options
-pants help rebel-repl
+pants help-advanced rebel-repl
 ```
 
-- `--rebel-repl-version=<version>`: Rebel Readline version (default: 0.1.4)
+- `--rebel-repl-jvm-options=<options>`: JVM options for this shell only, after those of
+  `[clojure-repl].jvm_options`
+- `--rebel-repl-version=<version>`: Rebel Readline version (default: 0.1.4). The plugin comes
+  with a lockfile for the default version, which names each of Rebel Readline's JARs with its
+  checksum. Another version needs a lockfile of its own, generated once and committed:
+
+  ```toml
+  [rebel-repl]
+  version = "0.1.5"
+  lockfile = "locks/rebel-repl.lock"
+  ```
+
+  ```bash
+  pants generate-lockfiles --resolve=rebel-repl
+  ```
+
+  With `version` set to anything but the default and no `lockfile`, the REPL does not start,
+  and says this.
 
 ## Troubleshooting
 

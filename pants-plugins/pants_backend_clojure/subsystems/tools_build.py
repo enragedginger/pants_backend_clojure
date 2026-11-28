@@ -4,22 +4,17 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from pants.core.goals.generate_lockfiles import DEFAULT_TOOL_LOCKFILE
 from pants.core.goals.resolves import ExportableTool
 from pants.engine.rules import collect_rules, rule
 from pants.engine.unions import UnionRule
 from pants.jvm.resolve import jvm_tool
-from pants.jvm.resolve.coursier_fetch import (
-    ToolClasspath,
-    ToolClasspathRequest,
-    materialize_classpath_for_tool,
-)
-from pants.jvm.resolve.jvm_tool import GenerateJvmLockfileFromTool, JvmToolBase
+from pants.jvm.resolve.coursier_fetch import ToolClasspath, materialize_classpath_for_tool
+from pants.jvm.resolve.jvm_tool import JvmToolBase
 from pants.option.option_types import IntOption, StrListOption
 from pants.util.meta import classproperty
 from pants.util.strutil import softwrap
 
-_REPOSITORY = "https://github.com/enragedginger/pants_backend_clojure"
+from pants_backend_clojure.subsystems.shipped_lockfile import SHIPPED_LOCKFILES, classpath_request_of, shipped_lockfile_url
 
 
 class ToolsBuildSubsystem(JvmToolBase):
@@ -46,12 +41,11 @@ class ToolsBuildSubsystem(JvmToolBase):
 
     default_version = "0.10.11"
     default_artifacts = ("io.github.clojure:tools.build:{version}",)
-    default_lockfile_resource = ("pants_backend_clojure.subsystems", "tools_build.lock")
+    default_lockfile_resource = (SHIPPED_LOCKFILES, "tools_build.lock")
 
     @classproperty
     def default_lockfile_url(cls) -> str:
-        # What the help of `lockfile` links to. Pants' own would look for the file in Pants.
-        return f"{_REPOSITORY}/blob/main/pants-plugins/pants_backend_clojure/subsystems/{cls.default_lockfile_resource[1]}"
+        return shipped_lockfile_url(cls)
 
     compile_jvm_options = StrListOption(
         help=softwrap(
@@ -106,25 +100,7 @@ async def get_tools_build_classpath(
     tools_build: ToolsBuildSubsystem,
 ) -> ToolClasspath:
     """The JARs of tools.build, as its lockfile has them."""
-    # The lockfile shipped with the plugin is for the default version. With another version and
-    # no lockfile for it, Pants would say that the lockfile "was generated with different
-    # requirements than are currently set via `[clojure-tools-build].artifacts`", of an option
-    # the user never set. This says what was set and what to do.
-    if tools_build.lockfile == DEFAULT_TOOL_LOCKFILE and tools_build.version != tools_build.default_version:
-        raise ValueError(
-            softwrap(
-                f"""
-                `[clojure-tools-build].version` is set to {tools_build.version}, and the lockfile that
-                comes with the plugin is for tools.build {tools_build.default_version}. A lockfile is what
-                says which JARs tools.build is made of, so another version needs one of its own.
-
-                Set `[clojure-tools-build].lockfile` to a path in the repository, such as
-                `locks/tools-build.lock`, and run `pants generate-lockfiles --resolve=clojure-tools-build`.
-                Or leave `version` unset to use {tools_build.default_version}.
-                """
-            )
-        )
-    return await materialize_classpath_for_tool(ToolClasspathRequest(lockfile=GenerateJvmLockfileFromTool.create(tools_build)))
+    return await materialize_classpath_for_tool(classpath_request_of(tools_build))
 
 
 def rules():
