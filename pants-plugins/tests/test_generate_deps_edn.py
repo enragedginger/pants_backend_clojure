@@ -1,823 +1,355 @@
+"""Tests of the `generate-deps-edn` goal, run as a user runs it.
+
+What the file's parts look like, one by one, is tested in test_deps_edn_format.py.
+"""
+
 from __future__ import annotations
 
-from textwrap import dedent
+import logging
+import re
+from pathlib import Path
 
 import pytest
-from pants.backend.java.target_types import JavaSourcesGeneratorTarget
-from pants.core.util_rules import external_tool
+from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
+from pants.engine.fs import PathGlobs, Snapshot
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.engine.target import AllTargets
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.goals.generate_deps import (
-    GenerateDepsEdn,
-    LockFileEntry,
-    _repo_name_from_url,
-    format_deps_edn,
-    format_deps_edn_deps,
-    format_mvn_repos,
-    parse_lock_file,
-)
+from pants.jvm.target_types import JvmArtifactExclusion
+from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, GoalRuleResult, RuleRunner
+from pants_backend_clojure.goals.generate_deps import GENERATED_HEADER, GenerateDepsEdn
 from pants_backend_clojure.goals.generate_deps import rules as generate_deps_edn_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
-)
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, write_clojure_project
+from pants_backend_clojure.target_types import ClojureTestsGeneratorTarget, ClojureTestTarget
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, deploy_jar_rule_runner, write_clojure_project
+
+_RESOLVES = ["--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock'}", "--jvm-default-resolve=jvm-default"]
+_TARGET_TYPES = [ClojureTestTarget, ClojureTestsGeneratorTarget, ResourcesGeneratorTarget, ResourceTarget]
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        preserve_tmpdirs=True,
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *generate_deps_edn_rules(),
-            *namespace_analysis_rules(),
-            # Additional rule imports needed for integration tests
-            QueryRule(AllTargets, []),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            ClojureTestsGeneratorTarget,
-            JvmArtifactTarget,
-            JavaSourcesGeneratorTarget,
-        ],
-    )
-    return rule_runner
-
-
-_JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-    "java21": "locks/jvm/java21.lock",
-}
-
-
-def test_parse_lock_file() -> None:
-    """Test parsing a Pants TOML lock file."""
-    entries = parse_lock_file(CLOJURE_LOCKFILE)
-
-    assert len(entries) == 3
-
-    # Check first entry
-    assert entries[0].group == "org.clojure"
-    assert entries[0].artifact == "clojure"
-    assert entries[0].version == "1.12.3"
-    assert entries[0].packaging == "jar"
-
-    # Check that all expected artifacts are present
-    artifacts = {(e.group, e.artifact) for e in entries}
-    assert ("org.clojure", "clojure") in artifacts
-    assert ("org.clojure", "core.specs.alpha") in artifacts
-    assert ("org.clojure", "spec.alpha") in artifacts
-
-
-def test_parse_lock_file_with_minimal_entry() -> None:
-    """Test parsing lock file with minimal required fields."""
-    minimal_lock = dedent(
-        """\
-        [[entries]]
-        [entries.coord]
-        group = "com.example"
-        artifact = "test"
-        version = "1.0.0"
-        """
-    )
-
-    entries = parse_lock_file(minimal_lock)
-    assert len(entries) == 1
-    assert entries[0].group == "com.example"
-    assert entries[0].artifact == "test"
-    assert entries[0].version == "1.0.0"
-    assert entries[0].packaging == "jar"
-
-
-def test_parse_lock_file_empty() -> None:
-    """Test parsing an empty lock file."""
-    empty_lock = "# Empty lock file\n"
-    entries = parse_lock_file(empty_lock)
-    assert len(entries) == 0
-
-
-def test_format_deps_edn_deps() -> None:
-    """Test formatting lock entries as deps.edn :deps map."""
-    entries = [
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),
-        LockFileEntry(group="com.google.guava", artifact="guava", version="33.0.0-jre"),
-    ]
-
-    result = format_deps_edn_deps(entries)
-
-    # Check structure
-    assert result.startswith("{")
-    assert result.endswith("}")
-
-    # Check content (order is alphabetical by group/artifact)
-    assert 'com.google.guava/guava {:mvn/version "33.0.0-jre" :exclusions [*/*]}' in result
-    assert 'org.clojure/clojure {:mvn/version "1.12.3" :exclusions [*/*]}' in result
-
-    # Verify :exclusions [*/*] is present
-    assert ":exclusions [*/*]" in result
-
-
-def test_format_deps_edn_deps_empty() -> None:
-    """Test formatting empty deps list."""
-    result = format_deps_edn_deps([])
-    assert result == "{}"
-
-
-def test_format_deps_edn_deps_sorting() -> None:
-    """Test that dependencies are sorted alphabetically."""
-    entries = [
-        LockFileEntry(group="zzz", artifact="last", version="1.0.0"),
-        LockFileEntry(group="aaa", artifact="first", version="1.0.0"),
-        LockFileEntry(group="mmm", artifact="middle", version="1.0.0"),
-    ]
-
-    result = format_deps_edn_deps(entries)
-    lines = result.split("\n")
-
-    # Extract dependency keys to verify order
-    dep_keys = [line.strip().split()[0] for line in lines if line.strip() and line.strip() not in ["{", "}"]]
-    assert dep_keys == ["aaa/first", "mmm/middle", "zzz/last"]
-
-
-def test_format_deps_edn_deps_handles_duplicate_artifacts() -> None:
-    """Test that duplicate group/artifact entries are deduplicated.
-
-    If duplicate entries exist (same group/artifact but different versions),
-    only the first one encountered after sorting should be kept.
-    This provides deterministic output.
-    """
-    entries = [
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.11.0"),  # Duplicate
-        LockFileEntry(group="com.google.guava", artifact="guava", version="33.0.0-jre"),
-        LockFileEntry(group="com.google.guava", artifact="guava", version="32.0.0-jre"),  # Duplicate
-    ]
-
-    result = format_deps_edn_deps(entries)
-
-    # Count occurrences of each dependency key
-    clojure_count = result.count("org.clojure/clojure")
-    guava_count = result.count("com.google.guava/guava")
-
-    assert clojure_count == 1, f"Expected 1 org.clojure/clojure entry, found {clojure_count}"
-    assert guava_count == 1, f"Expected 1 com.google.guava/guava entry, found {guava_count}"
-
-    # Verify that the first version (after sorting by group/artifact) is kept
-    # The sort is by (group, artifact) only, so within duplicates, original order is preserved
-    # (Python's sort is stable). We should have 1.12.3 for clojure (first in input)
-    # and 33.0.0-jre for guava (first in input)
-    assert "1.12.3" in result, "Expected version 1.12.3 (first occurrence in input list)"
-    assert "33.0.0-jre" in result, "Expected version 33.0.0-jre (first occurrence in input list)"
-    assert "1.11.0" not in result, "Should not contain duplicate version 1.11.0"
-    assert "32.0.0-jre" not in result, "Should not contain duplicate version 32.0.0-jre"
-
-
-def test_format_deps_edn_deps_duplicate_same_version() -> None:
-    """Test that duplicate entries with identical versions produce single entry."""
-    entries = [
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),  # Exact duplicate
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),  # Another duplicate
-    ]
-
-    result = format_deps_edn_deps(entries)
-
-    # Should have exactly one entry
-    clojure_count = result.count("org.clojure/clojure")
-    assert clojure_count == 1, f"Expected 1 org.clojure/clojure entry, found {clojure_count}"
-
-    # Verify the correct version is present
-    assert "1.12.3" in result
-
-
-def test_format_deps_edn_complete() -> None:
-    """Test formatting a complete deps.edn file."""
-    from pants_backend_clojure.goals.generate_deps import ClojureSourcesInfo
-
-    sources_info = ClojureSourcesInfo(
-        source_paths={"projects/foo/src", "projects/bar/src"},
-        test_paths={"projects/foo/test", "projects/bar/test"},
-    )
-
-    deps_entries = [
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),
-    ]
-
-    result = format_deps_edn(sources_info, deps_entries, "java21")
-
-    # Check structure
-    assert "Generated by Pants" in result
-    assert ":paths" in result
-    assert ":deps" in result
-    assert ":aliases" in result
-
-    # Check source paths
-    assert "projects/foo/src" in result or "projects/bar/src" in result
-
-    # Check test alias
-    assert ":test" in result
-    assert "projects/foo/test" in result or "projects/bar/test" in result
-
-    # Check nREPL alias
-    assert ":nrepl" in result
-    assert 'nrepl/nrepl {:mvn/version "1.4.0"' in result
-
-    # Check rebel alias
-    assert ":rebel" in result
-    assert 'com.bhauman/rebel-readline {:mvn/version "0.1.4"' in result
-
-    # Check dependency format
-    assert 'org.clojure/clojure {:mvn/version "1.12.3" :exclusions [*/*]}' in result
-
-
-def test_format_deps_edn_no_test_paths() -> None:
-    """Test formatting deps.edn when there are no test paths."""
-    from pants_backend_clojure.goals.generate_deps import ClojureSourcesInfo
-
-    sources_info = ClojureSourcesInfo(
-        source_paths={"src"},
-        test_paths=set(),
-    )
-
-    deps_entries = [
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),
-    ]
-
-    result = format_deps_edn(sources_info, deps_entries, "java21")
-
-    # Should still have :test alias, but with empty paths
-    assert ":test" in result
-    assert ":aliases" in result
-
-
-def test_format_deps_edn_no_source_paths() -> None:
-    """Test formatting deps.edn when there are no source paths."""
-    from pants_backend_clojure.goals.generate_deps import ClojureSourcesInfo
-
-    sources_info = ClojureSourcesInfo(
-        source_paths=set(),
-        test_paths={"test"},
-    )
-
-    deps_entries = []
-
-    result = format_deps_edn(sources_info, deps_entries, "java21")
-
-    # Should have empty :paths
-    assert ":paths []" in result
-
-    # Should have :test alias with test paths
-    assert ":test" in result
-    assert "test" in result
-
-
-def test_repo_name_from_url_clojars() -> None:
-    """Test that Clojars URLs get 'clojars' name."""
-    assert _repo_name_from_url("https://repo.clojars.org/") == "clojars"
-    assert _repo_name_from_url("https://clojars.org/repo/") == "clojars"
-    assert _repo_name_from_url("http://CLOJARS.org/") == "clojars"
-
-
-def test_repo_name_from_url_central() -> None:
-    """Test that Maven Central URLs get 'central' name."""
-    assert _repo_name_from_url("https://repo1.maven.org/maven2") == "central"
-    assert _repo_name_from_url("https://maven-central.storage-download.googleapis.com/maven2") == "central"
-    assert _repo_name_from_url("https://REPO1.MAVEN.ORG/maven2/") == "central"
-
-
-def test_repo_name_from_url_custom() -> None:
-    """Test that custom repo URLs use hostname."""
-    assert _repo_name_from_url("https://my-company.jfrog.io/artifactory/") == "my-company-jfrog-io"
-    assert _repo_name_from_url("https://nexus.example.com:8081/repository/maven/") == "nexus-example-com-8081"
-
-
-def test_format_mvn_repos_empty() -> None:
-    """Test that empty repos list returns empty map."""
-    assert format_mvn_repos([]) == "{}"
-    assert format_mvn_repos(()) == "{}"
-
-
-def test_format_mvn_repos_single() -> None:
-    """Test formatting a single repository."""
-    repos = ["https://repo.clojars.org/"]
-    result = format_mvn_repos(repos)
-
-    assert '"clojars"' in result
-    assert ':url "https://repo.clojars.org/"' in result
-
-
-def test_format_mvn_repos_multiple() -> None:
-    """Test formatting multiple repositories."""
-    repos = [
-        "https://repo.clojars.org/",
-        "https://repo1.maven.org/maven2",
-    ]
-    result = format_mvn_repos(repos)
-
-    assert '"clojars"' in result
-    assert '"central"' in result
-    assert ':url "https://repo.clojars.org/"' in result
-    assert ':url "https://repo1.maven.org/maven2"' in result
-
-
-def test_format_mvn_repos_collision_handling() -> None:
-    """Test that duplicate repo names get unique suffixes."""
-    repos = [
-        "https://repo1.maven.org/maven2",
-        "https://maven-central.storage-download.googleapis.com/maven2",
-    ]
-    result = format_mvn_repos(repos)
-
-    # First central gets "central", second gets "central-1"
-    assert '"central"' in result
-    assert '"central-1"' in result
-
-
-def test_format_deps_edn_with_repos() -> None:
-    """Test formatting deps.edn with repository configuration."""
-    from pants_backend_clojure.goals.generate_deps import ClojureSourcesInfo
-
-    sources_info = ClojureSourcesInfo(
-        source_paths={"src"},
-        test_paths=set(),
-    )
-
-    deps_entries = [
-        LockFileEntry(group="org.clojure", artifact="clojure", version="1.12.3"),
-    ]
-
-    repos = (
-        "https://repo.clojars.org/",
-        "https://repo1.maven.org/maven2",
-    )
-
-    result = format_deps_edn(sources_info, deps_entries, "java21", repos=repos)
-
-    # Check :mvn/repos section is present
-    assert ":mvn/repos" in result
-    assert '"clojars"' in result
-    assert '"central"' in result
-    assert ':url "https://repo.clojars.org/"' in result
-    assert ':url "https://repo1.maven.org/maven2"' in result
-
-
-def test_format_deps_edn_no_repos() -> None:
-    """Test that :mvn/repos is omitted when repos is None or empty."""
-    from pants_backend_clojure.goals.generate_deps import ClojureSourcesInfo
-
-    sources_info = ClojureSourcesInfo(
-        source_paths={"src"},
-        test_paths=set(),
-    )
-
-    deps_entries = []
-
-    # Test with None
-    result = format_deps_edn(sources_info, deps_entries, "java21", repos=None)
-    assert ":mvn/repos" not in result
-
-    # Test with empty list
-    result = format_deps_edn(sources_info, deps_entries, "java21", repos=[])
-    assert ":mvn/repos" not in result
-
-
-def test_lock_file_entry_defaults() -> None:
-    """Test LockFileEntry default values."""
-    entry = LockFileEntry(group="com.example", artifact="test", version="1.0.0")
-
-    assert entry.group == "com.example"
-    assert entry.artifact == "test"
-    assert entry.version == "1.0.0"
-    assert entry.packaging == "jar"
-
-
-def test_lock_file_entry_custom_packaging() -> None:
-    """Test LockFileEntry with custom packaging."""
-    entry = LockFileEntry(group="com.example", artifact="test", version="1.0.0", packaging="pom")
-
-    assert entry.packaging == "pom"
-
-
-# Integration test: Generate deps.edn for a simple project
-def test_generate_deps_edn_simple_project(rule_runner: RuleRunner) -> None:
-    """Test generating deps.edn for a simple Clojure project."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn greet [name]
-                  (str "Hello, " name "!"))
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    # Run the goal
-    result = rule_runner.run_goal_rule(
-        GenerateDepsEdn,
-        args=["--generate-deps-edn-resolve=jvm-default"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-
-    # Check that the goal succeeded
-    assert result.exit_code == 0
-
-
-# Integration test: Generate deps.edn with multiple source directories
-def test_generate_deps_edn_multiple_sources(rule_runner: RuleRunner) -> None:
-    """Test generating deps.edn with multiple source directories."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "foo/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "foo/foo.clj": dedent(
-                """\
-                (ns foo)
-
-                (defn foo-fn [] "foo")
-                """
-            ),
-            "bar/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "bar/bar.clj": dedent(
-                """\
-                (ns bar)
-
-                (defn bar-fn [] "bar")
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    # Run the goal
-    result = rule_runner.run_goal_rule(
-        GenerateDepsEdn,
-        args=["--generate-deps-edn-resolve=jvm-default"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-
-    # Check that the goal succeeded
-    assert result.exit_code == 0
-
-
-# Integration test: Generate deps.edn with test sources
-def test_generate_deps_edn_with_tests(rule_runner: RuleRunner) -> None:
-    """Test generating deps.edn that includes test sources."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "src/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "src/example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn greet [name]
-                  (str "Hello, " name "!"))
-                """
-            ),
-            "test/BUILD": dedent(
-                """\
-                clojure_tests(
-                    name='tests',
-                    dependencies=[
-                        'src:lib',
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "test/example_test.clj": dedent(
-                """\
-                (ns example-test
-                  (:require [clojure.test :refer [deftest is]]
-                            [example :refer [greet]]))
-
-                (deftest test-greet
-                  (is (= "Hello, World!" (greet "World"))))
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    # Run the goal
-    result = rule_runner.run_goal_rule(
-        GenerateDepsEdn,
-        args=["--generate-deps-edn-resolve=jvm-default"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-
-    # Check that the goal succeeded
-    assert result.exit_code == 0
-
-
-def test_parse_lock_file_invalid_toml() -> None:
-    """Test that parsing invalid TOML raises an error."""
-    invalid_lock = "this is not valid TOML [[["
-
-    with pytest.raises(ValueError, match="Failed to parse lock file"):
-        parse_lock_file(invalid_lock)
-
-
-def test_format_deps_edn_deps_special_characters() -> None:
-    """Test formatting dependencies with special characters in version."""
-    entries = [
-        LockFileEntry(group="com.example", artifact="lib", version="1.0.0-alpha+build.123"),
-    ]
-
-    result = format_deps_edn_deps(entries)
-
-    assert 'com.example/lib {:mvn/version "1.0.0-alpha+build.123" :exclusions [*/*]}' in result
-
-
-def test_generate_deps_edn_nested_source_dirs(rule_runner: RuleRunner) -> None:
-    """Test that source roots are correctly detected for nested directory structures.
-
-    This tests the bug where source roots were incorrectly set to the BUILD file's
-    directory instead of the actual source root (e.g., sub-project instead of sub-project/src).
-    """
-    import re
-
-    write_clojure_project(
-        rule_runner,
-        {
-            "sub-project/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    sources=["src/**/*.clj"],
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                clojure_tests(
-                    name='tests',
-                    sources=["test/**/*.clj"],
-                    dependencies=[
-                        ':lib',
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "sub-project/src/myapp/core.clj": dedent(
-                """\
-                (ns myapp.core)
-
-                (defn greet [name]
-                  (str "Hello, " name "!"))
-                """
-            ),
-            "sub-project/test/myapp/core_test.clj": dedent(
-                """\
-                (ns myapp.core-test
-                  (:require [clojure.test :refer [deftest is]]
-                            [myapp.core :refer [greet]]))
-
-                (deftest test-greet
-                  (is (= "Hello, World!" (greet "World"))))
-                """
-            ),
-        },
-    )
-
-    # Run the goal. Pants is told where the source roots are, as a repository with this layout
-    # tells it in pants.toml: the paths of deps.edn are Pants' source roots.
-    result = rule_runner.run_goal_rule(
-        GenerateDepsEdn,
-        global_args=[
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-            "--source-root-patterns=['src', 'test']",
-        ],
-        args=["--generate-deps-edn-resolve=jvm-default"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-
-    assert result.exit_code == 0
-
-    # Read and verify the generated deps.edn content
-    from pathlib import Path
-
-    deps_edn_path = Path(rule_runner.build_root) / "deps.edn"
-    deps_edn_content = deps_edn_path.read_text()
-
-    # Verify source paths contain the correct nested path
-    assert "sub-project/src" in deps_edn_content, f"Expected 'sub-project/src' in :paths, got: {deps_edn_content}"
-
-    # Verify test paths contain the correct nested path
-    assert "sub-project/test" in deps_edn_content, f"Expected 'sub-project/test' in :test :extra-paths, got: {deps_edn_content}"
-
-    # Verify we DON'T have the incorrect parent directory
-    # Check that "sub-project" alone (not followed by /src or /test) is not in paths
-    # Match "sub-project" that's not followed by /src or /test
-    incorrect_path_pattern = r'"sub-project"(?!/(?:src|test))'
-    assert not re.search(incorrect_path_pattern, deps_edn_content), (
-        f"Found incorrect path 'sub-project' without /src or /test suffix: {deps_edn_content}"
+    """A runner with dependency inference, as a repository that uses the plugin has it."""
+    return deploy_jar_rule_runner(extra_rules=generate_deps_edn_rules(), extra_target_types=_TARGET_TYPES)
+
+
+def _generate(
+    rule_runner: RuleRunner, files: dict[str, str] | None = None, options: tuple[str, ...] = (), at: str = "deps.edn"
+) -> GoalRuleResult:
+    """Run the goal in a repository of `files`, with `options` besides the resolve's."""
+    if files is not None:
+        write_clojure_project(rule_runner, files)
+    return rule_runner.run_goal_rule(
+        GenerateDepsEdn, global_args=[*_RESOLVES, *options], args=[f"--output-path={at}"], env_inherit=PYTHON_BOOTSTRAP_ENV
     )
 
 
-def test_generate_deps_edn_many_targets(rule_runner: RuleRunner) -> None:
-    """More than ten targets: there was a time when the eleventh was one too many.
-
-    The source files of the targets used to be asked for with `concurrently()`, whose form with
-    positional arguments takes ten at most. They are no longer asked for at all, and the test
-    stays for the number of targets.
-    """
-    num_sources = 8
-    num_tests = 5  # total = 13 > 10
-
-    files: dict[str, str] = {}
-
-    # Generate source targets
-    for i in range(num_sources):
-        files[f"src/ns{i}/BUILD"] = dedent(
-            """\
-            clojure_sources(
-                name='lib',
-                dependencies=[
-                    '3rdparty/jvm:org.clojure_clojure',
-                ],
-            )
-            """
-        )
-        files[f"src/ns{i}/ns{i}.clj"] = dedent(
-            f"""\
-            (ns ns{i})
-
-            (defn fn{i} [] "fn{i}")
-            """
-        )
-
-    # Generate test targets
-    for i in range(num_tests):
-        files[f"test/tns{i}/BUILD"] = dedent(
-            """\
-            clojure_tests(
-                name='tests',
-                dependencies=[
-                    '3rdparty/jvm:org.clojure_clojure',
-                ],
-            )
-            """
-        )
-        files[f"test/tns{i}/tns{i}_test.clj"] = dedent(
-            f"""\
-            (ns tns{i}-test
-              (:require [clojure.test :refer [deftest is]]))
-
-            (deftest test-{i}
-              (is (= 1 1)))
-            """
-        )
-
-    write_clojure_project(rule_runner, files)
-
-    args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    result = rule_runner.run_goal_rule(
-        GenerateDepsEdn,
-        args=["--generate-deps-edn-resolve=jvm-default"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-
-    assert result.exit_code == 0
+def _written(rule_runner: RuleRunner, at: str = "deps.edn") -> str:
+    return Path(rule_runner.build_root, at).read_text()
 
 
-# -----------------------------------------------------------------------------------------------
-# The paths of deps.edn are Pants' source roots (`[source]` in pants.toml), as the classpath of
-# `pants repl` has them and as `test`, `check` and `package` look namespaces up.
-# -----------------------------------------------------------------------------------------------
+def _strings(vector: str | None) -> list[str]:
+    return re.findall(r'"([^"]*)"', vector or "")
 
 
-def _paths(rule_runner: RuleRunner, files: dict[str, str], options: list[str]) -> tuple[list[str], list[str]]:
-    """Generate deps.edn for a repository of `files`, and return its `:paths` and the `:test` alias's `:extra-paths`."""
-    import re
-    from pathlib import Path
-
-    write_clojure_project(rule_runner, files)
-    result = rule_runner.run_goal_rule(
-        GenerateDepsEdn,
-        global_args=[f"--jvm-resolves={repr(_JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default", *options],
-        args=["--generate-deps-edn-resolve=jvm-default"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-    assert result.exit_code == 0
-    content = (Path(rule_runner.build_root) / "deps.edn").read_text()
-
-    def strings(vector: str | None) -> list[str]:
-        return re.findall(r'"([^"]*)"', vector or "")
-
+def _paths(content: str) -> tuple[list[str], list[str]]:
+    """The `:paths` of a deps.edn and the `:extra-paths` of its `:test` alias."""
     paths = re.search(r":paths \[(.*?)\]", content, re.DOTALL)
     extra_paths = re.search(r":test \{:extra-paths \[(.*?)\]", content, re.DOTALL)
-    return strings(paths.group(1) if paths else None), strings(extra_paths.group(1) if extra_paths else None)
+    return _strings(paths.group(1) if paths else None), _strings(extra_paths.group(1) if extra_paths else None)
 
 
+_REQUIRES = "(:require [clojure.test :refer [deftest is]])"
 _PROJECT = {
     "project/BUILD": (
         "clojure_sources(name='lib', sources=['src/**/*.clj'], dependencies=['3rdparty/jvm:org.clojure_clojure'])\n"
         "clojure_tests(name='tests', sources=['test/**/*.clj'], dependencies=[':lib', '3rdparty/jvm:org.clojure_clojure'])\n"
     ),
     "project/src/app/core.clj": "(ns app.core)\n",
+    "project/src/app/util.clj": "(ns app.util)\n",
     "project/src/scripts/run.clj": "(println :no-namespace-here)\n",
-    "project/test/app/core_test.clj": "(ns app.core-test\n  (:require [clojure.test :refer [deftest is]]))\n\n(deftest t\n  (is true))\n",
+    "project/test/app/core_test.clj": f"(ns app.core-test\n  {_REQUIRES})\n\n(deftest t\n  (is true))\n",
 }
+_ROOTS = "--source-root-patterns=['src', 'test', 'resources', 'test-resources']"
+
+
+# -----------------------------------------------------------------------------------------------
+# :paths
+# -----------------------------------------------------------------------------------------------
 
 
 def test_paths_are_the_source_roots_of_pants(rule_runner: RuleRunner) -> None:
     """One path for each root, however many files it has, and whether or not a file names a namespace."""
-    assert _paths(rule_runner, _PROJECT, ["--source-root-patterns=['src', 'test']"]) == (["project/src"], ["project/test"])
+    result = _generate(rule_runner, _PROJECT, (_ROOTS,))
+
+    assert result.exit_code == 0
+    assert _paths(_written(rule_runner)) == (["project/src"], ["project/test"])
 
 
-def test_paths_follow_pants_where_it_has_not_been_told_of_a_root(rule_runner: RuleRunner) -> None:
+def test_paths_follow_pants_where_it_has_not_been_told_of_a_root_and_pants_says_so(rule_runner: RuleRunner, caplog) -> None:
     """Pants knows a directory named `src` for a source root unless told otherwise, and not one named `test`.
 
     Where it knows of none, the root is the build root, and `pants test` looks namespaces up from
-    there too. The paths say what Pants has, and not what the namespaces would have it be.
+    there too. The paths say what Pants has, and not what the namespaces would have it be: and
+    the warning that every goal which loads code gives of such a repository is given here.
     """
-    assert _paths(rule_runner, _PROJECT, []) == (["project/src"], ["."])
+    _generate(rule_runner, _PROJECT)
+
+    assert _paths(_written(rule_runner)) == (["project/src"], ["."])
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and "source root" in r.getMessage()]
+    assert "project/test/app/core_test.clj declares `app.core-test`" in warning
+    assert 'root_patterns = ["/", "src", "test"]' in warning
 
 
 def test_file_that_pants_has_no_source_root_for_stops_the_goal(rule_runner: RuleRunner) -> None:
     """`root_patterns` that leave a Clojure file with no root: as `check` and `package` stop there, so does this."""
-    write_clojure_project(rule_runner, _PROJECT)
-
     with pytest.raises(ExecutionError) as raised:
-        rule_runner.run_goal_rule(
-            GenerateDepsEdn,
-            global_args=[f"--jvm-resolves={repr(_JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']"],
-            args=["--generate-deps-edn-resolve=jvm-default"],
-            env_inherit=PYTHON_BOOTSTRAP_ENV,
-        )
+        _generate(rule_runner, _PROJECT, ("--source-root-patterns=['src']",))
 
     assert "No source root found for `project/test/app/core_test.clj`" in str(raised.value)
+
+
+def test_paths_are_written_from_where_the_file_is(rule_runner: RuleRunner) -> None:
+    """tools.deps reads the paths of a deps.edn from the directory the file is in, not from the build root."""
+    result = _generate(rule_runner, _PROJECT, (_ROOTS,), at="ide/clojure/deps.edn")
+
+    assert result.exit_code == 0
+    content = _written(rule_runner, "ide/clojure/deps.edn")
+    assert _paths(content) == (["../../project/src"], ["../../project/test"])
+    # The command in its first line writes it there again, and not to the root.
+    assert content.splitlines()[0].endswith("(pants generate-deps-edn --resolve=jvm-default --output-path=ide/clojure/deps.edn)")
+    # It is for `clj` run in that directory, and the goal says so, and what `clj` will say of it.
+    assert "Run `clj` in ide/clojure, where the file is" in result.stdout
+    assert "deprecated" in result.stdout
+
+
+def test_file_that_is_not_named_deps_edn_is_one_the_clojure_cli_does_not_read(rule_runner: RuleRunner) -> None:
+    result = _generate(rule_runner, _PROJECT, (_ROOTS,), at="deps-java21.edn")
+
+    assert result.exit_code == 0
+    assert _written(rule_runner, "deps-java21.edn").startswith(GENERATED_HEADER)
+    assert "The Clojure CLI reads a file named deps.edn" in result.stdout
+    assert "clj -M:nrepl" not in result.stdout
+
+
+def test_resources_that_the_code_depends_on_are_paths(rule_runner: RuleRunner) -> None:
+    """`(io/resource "config.edn")` finds the file in `pants repl`, and is to find it in an editor's REPL.
+
+    A `resources` target has no resolve. Those of a resolve are the ones its Clojure code
+    depends on, by saying so or by the rule that `src` and `test` depend on a `resources`
+    directory beside them. Resources that only the tests depend on go with the tests.
+    """
+    files = {
+        "project/src/BUILD": "clojure_sources(sources=['**/*.clj'], dependencies=['3rdparty/jvm:org.clojure_clojure'])\n",
+        "project/src/app/core.clj": "(ns app.core)\n",
+        "project/resources/BUILD": "resources(name='resources', sources=['**/*.edn'])\n",
+        "project/resources/config.edn": "{}\n",
+        "project/test/BUILD": (
+            "clojure_tests(sources=['**/*_test.clj'], "
+            "dependencies=['project/test-resources:fixtures', '3rdparty/jvm:org.clojure_clojure'])\n"
+        ),
+        "project/test/app/core_test.clj": f"(ns app.core-test\n  {_REQUIRES})\n\n(deftest t\n  (is true))\n",
+        "project/test-resources/BUILD": "resources(name='fixtures', sources=['**/*.edn'])\n",
+        "project/test-resources/fixture.edn": "{}\n",
+        # Nothing depends on these.
+        "elsewhere/resources/BUILD": "resources(name='resources', sources=['**/*.edn'])\n",
+        "elsewhere/resources/other.edn": "{}\n",
+    }
+
+    result = _generate(rule_runner, files, (_ROOTS,))
+
+    assert result.exit_code == 0
+    assert _paths(_written(rule_runner)) == (["project/resources", "project/src"], ["project/test", "project/test-resources"])
+
+
+# -----------------------------------------------------------------------------------------------
+# :deps, :mvn/repos, :aliases
+# -----------------------------------------------------------------------------------------------
+
+
+def test_dependencies_are_the_jvm_artifacts_of_the_resolve(rule_runner: RuleRunner) -> None:
+    """The lockfile of the test repository has Clojure and the two JARs it brings. Clojure is what is declared."""
+    _generate(rule_runner, _PROJECT, (_ROOTS,))
+
+    content = _written(rule_runner)
+    assert ' :deps {org.clojure/clojure {:mvn/version "1.12.3"}}\n' in content
+    assert "spec.alpha" not in content
+    assert "*/*" not in content
+
+
+def test_dependencies_have_the_exclusions_of_their_jvm_artifact() -> None:
+    rule_runner = deploy_jar_rule_runner(
+        extra_rules=generate_deps_edn_rules(), extra_target_types=_TARGET_TYPES, objects={"jvm_exclude": JvmArtifactExclusion}
+    )
+    declared = (
+        "jvm_artifact(name='org.clojure_clojure', group='org.clojure', artifact='clojure', version='1.12.3',\n"
+        "    exclusions=[jvm_exclude(group='org.clojure', artifact='tools.unused'), jvm_exclude(group='org.slf4j')])\n"
+    )
+
+    # No Clojure code: Pants would otherwise resolve the artifact as declared, to infer from it.
+    result = _generate(rule_runner, {"3rdparty/jvm/BUILD": declared})
+
+    assert result.exit_code == 0
+    assert ' :deps {org.clojure/clojure {:mvn/version "1.12.3" :exclusions [org.clojure/tools.unused]}}\n' in _written(rule_runner)
+
+
+def test_what_is_of_another_resolve_is_not_in_the_file(rule_runner: RuleRunner) -> None:
+    """One file is for one resolve: the code, the tests and the artifacts of another are not in it."""
+    files = {
+        **_PROJECT,
+        "3rdparty/jvm/other.lock": CLOJURE_LOCKFILE,
+        "3rdparty/jvm/other/BUILD": (
+            "jvm_artifact(name='clojure', group='org.clojure', artifact='clojure', version='1.12.3', resolve='other')\n"
+            "jvm_artifact(name='guava', group='com.google.guava', artifact='guava', version='31.1-jre', resolve='other')\n"
+        ),
+        "elsewhere/src/BUILD": "clojure_sources(resolve='other', sources=['**/*.clj'], dependencies=['3rdparty/jvm/other:clojure'])\n",
+        "elsewhere/src/other/core.clj": "(ns other.core)\n",
+        "elsewhere/test/BUILD": "clojure_tests(resolve='other', sources=['**/*_test.clj'], dependencies=['3rdparty/jvm/other:clojure'])\n",
+        "elsewhere/test/other/core_test.clj": f"(ns other.core-test\n  {_REQUIRES})\n\n(deftest t\n  (is true))\n",
+    }
+    write_clojure_project(rule_runner, files)
+    resolves = [
+        "--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock', 'other': '3rdparty/jvm/other.lock'}",
+        "--jvm-default-resolve=jvm-default",
+    ]
+
+    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[*resolves, _ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
+
+    assert result.exit_code == 0
+    content = _written(rule_runner)
+    assert _paths(content) == (["project/src"], ["project/test"])
+    assert "guava" not in content and "elsewhere" not in content
+    assert "pants generate-deps-edn --resolve=jvm-default)" in content.splitlines()[0]
+
+
+def test_repositories_are_those_of_coursier_without_their_credentials(rule_runner: RuleRunner, caplog) -> None:
+    repos = "--coursier-repos=['https://repo.clojars.org/', 'https://deploy:s3cr3t@nexus.example.com/releases']"
+
+    # A repository with no Clojure code in it: with code, Pants would work out its dependencies,
+    # and go to these repositories for the JARs.
+    _generate(rule_runner, {}, (_ROOTS, repos))
+
+    content = _written(rule_runner)
+    assert (
+        ' :mvn/repos {"clojars" {:url "https://repo.clojars.org/"}\n             "nexus-example-com" {:url "https://nexus.example.com/releases"}}'
+        in content
+    )
+    assert "s3cr3t" not in content and "deploy" not in content
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and "password" in r.getMessage()]
+    assert "~/.m2/settings.xml" in warning
+
+
+def test_aliases_start_what_pants_repl_would_at_the_versions_set_for_it(rule_runner: RuleRunner) -> None:
+    """The aliases run nREPL's and Rebel Readline's own mains, at the versions of `[nrepl]` and `[rebel-repl]`.
+
+    `clj -M:nrepl -m nrepl.server`, which the goal used to suggest, ends in a NullPointerException:
+    that namespace has no `-main`. And an alias with no `:main-opts` starts a plain REPL.
+    """
+    result = _generate(rule_runner, _PROJECT, (_ROOTS, "--nrepl-version=1.3.1", "--rebel-repl-version=0.1.5"))
+
+    content = _written(rule_runner)
+    main_opts = "\n                   :main-opts "
+    assert f':nrepl {{:extra-deps {{nrepl/nrepl {{:mvn/version "1.3.1"}}}}{main_opts}["-m" "nrepl.cmdline"]}}' in content
+    assert (
+        f':rebel {{:extra-deps {{com.bhauman/rebel-readline {{:mvn/version "0.1.5"}}}}{main_opts}["-m" "rebel-readline.main"]}}' in content
+    )
+    assert "clj -M:nrepl " in result.stdout and "clj -M:rebel " in result.stdout
+    assert "nrepl.server" not in result.stdout
+
+
+# -----------------------------------------------------------------------------------------------
+# What is there already
+# -----------------------------------------------------------------------------------------------
+
+_BY_HAND = '{:paths ["src"]\n :deps {org.clojure/clojure {:mvn/version "1.11.1"}}}\n'
+
+
+def test_deps_edn_written_by_hand_is_left_alone(rule_runner: RuleRunner) -> None:
+    """A project that is moving to Pants has a deps.edn, and it is the project's own."""
+    result = _generate(rule_runner, {**_PROJECT, "deps.edn": _BY_HAND}, (_ROOTS,))
+
+    assert result.exit_code == 1
+    assert _written(rule_runner) == _BY_HAND
+    assert "deps.edn is there already, and was not generated by Pants" in result.stderr
+    assert "--generate-deps-edn-output-path" in result.stderr
+    assert "--generate-deps-edn-overwrite" in result.stderr
+
+
+def test_deps_edn_written_by_hand_is_replaced_when_asked(rule_runner: RuleRunner) -> None:
+    result = _generate(rule_runner, {**_PROJECT, "deps.edn": _BY_HAND}, (_ROOTS, "--generate-deps-edn-overwrite"))
+
+    assert result.exit_code == 0
+    assert _written(rule_runner).startswith(GENERATED_HEADER)
+
+
+def test_deps_edn_that_was_generated_is_generated_again(rule_runner: RuleRunner) -> None:
+    assert _generate(rule_runner, _PROJECT, (_ROOTS,)).exit_code == 0
+    first = _written(rule_runner)
+
+    assert _generate(rule_runner, {"project/src/more/thing.clj": "(ns more.thing)\n"}, (_ROOTS,)).exit_code == 0
+
+    assert _written(rule_runner) == first
+    assert first.startswith(GENERATED_HEADER)
+
+
+def test_deps_edn_that_pants_does_not_see_is_seen_all_the_same() -> None:
+    """Pants does not see a file that `.gitignore` or `pants_ignore` names, and a deps.edn is often one.
+
+    Asked through Pants whether the file is there, the goal would be told that it is not, and
+    would write over it.
+    """
+    # What Pants ignores is settled when it starts, so the runner is made with it.
+    rule_runner = deploy_jar_rule_runner(
+        extra_rules=[*generate_deps_edn_rules(), QueryRule(Snapshot, [PathGlobs])],
+        extra_target_types=_TARGET_TYPES,
+        bootstrap_args=["--pants-ignore=['/deps.edn']"],
+    )
+    write_clojure_project(rule_runner, {**_PROJECT, "deps.edn": _BY_HAND})
+    # The file is on the disk, and Pants, asked for it, has nothing.
+    assert Path(rule_runner.build_root, "deps.edn").is_file()
+    assert rule_runner.request(Snapshot, [PathGlobs(["deps.edn"])]).files == ()
+
+    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[*_RESOLVES, _ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
+
+    assert result.exit_code == 1
+    assert "deps.edn is there already" in result.stderr
+    assert _written(rule_runner) == _BY_HAND
+
+
+@pytest.mark.parametrize(
+    "path, said",
+    [
+        pytest.param("/tmp/deps.edn", "It has to be a path in the repository", id="a path that is not in the repository"),
+        pytest.param("../deps.edn", "It has to be a path in the repository", id="a path that leads out of the repository"),
+        pytest.param("project", "project is a directory", id="a directory"),
+    ],
+)
+def test_output_path_that_is_no_place_for_the_file(rule_runner: RuleRunner, path: str, said: str) -> None:
+    result = _generate(rule_runner, _PROJECT, (_ROOTS,), at=path)
+
+    assert result.exit_code == 1
+    assert said in result.stderr
+
+
+# -----------------------------------------------------------------------------------------------
+# What cannot be done
+# -----------------------------------------------------------------------------------------------
+
+
+def test_resolve_that_is_not_one(rule_runner: RuleRunner) -> None:
+    write_clojure_project(rule_runner, _PROJECT)
+
+    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=_RESOLVES, args=["--resolve=java99"], env_inherit=PYTHON_BOOTSTRAP_ENV)
+
+    assert result.exit_code == 1
+    assert "There is no JVM resolve named `java99`" in result.stderr
+    assert "jvm-default" in result.stderr
+
+
+def test_resolve_with_no_lockfile_yet(rule_runner: RuleRunner) -> None:
+    rule_runner.write_files(_PROJECT)
+
+    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[*_RESOLVES, _ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
+
+    assert result.exit_code == 1
+    assert "The lockfile `3rdparty/jvm/default.lock` of the resolve `jvm-default` does not exist" in result.stderr
+    assert "pants generate-lockfiles --resolve=jvm-default" in result.stderr
+    assert not Path(rule_runner.build_root, "deps.edn").exists()
