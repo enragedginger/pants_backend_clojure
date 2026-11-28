@@ -145,8 +145,8 @@ def test_simple_failing_test(rule_runner: RuleRunner) -> None:
     assert "FAIL" in output or "failed" in output.lower()
 
 
-def test_test_with_timeout(rule_runner: RuleRunner) -> None:
-    """Test that timeout field is respected."""
+def test_test_that_ends_within_its_timeout_passes(rule_runner: RuleRunner) -> None:
+    """A `timeout` that is not reached changes nothing. (One that is: test_test_runner_reports.py.)"""
     write_clojure_project(
         rule_runner,
         {

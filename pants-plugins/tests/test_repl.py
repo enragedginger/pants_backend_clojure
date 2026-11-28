@@ -882,6 +882,8 @@ def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunne
     args = [
         "--jvm-resolves={'resolve-a': '3rdparty/jvm/resolve-a.lock', 'resolve-b': '3rdparty/jvm/resolve-b.lock'}",
         "--jvm-default-resolve=resolve-a",
+        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+        "--source-marker-filenames=['BUILD']",
         # load_resolve_sources is enabled by default
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -892,9 +894,10 @@ def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunne
     repl = ClojureRepl(targets=(tgt,))
     request = rule_runner.request(ReplRequest, [repl])
 
-    # Verify REPL was created successfully
-    # The implementation should only load project_a (from resolve-a),
-    # not project_b (from resolve-b)
+    # Only project_a, of resolve-a, is loaded: project_b is of the other resolve.
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    assert [entry for entry in classpath if not entry.startswith("{chroot}/")] == ["project_a"]
+    assert any("org.clojure_clojure" in entry for entry in classpath)
     assert "clojure.main" in request.args
     assert request.run_in_workspace is True
 
