@@ -274,7 +274,7 @@ clojure_deploy_jar(
 ```
 
 - Provided deps are available during AOT compilation
-- Provided deps (and their Maven transitives) are excluded from the JAR
+- Provided deps, and what only they depend on, are left out of the JAR (see [provided_dependencies.md](provided_dependencies.md))
 - Matching is based on Maven coordinates (groupId:artifactId), version ignored
 
 ## Direct Linking

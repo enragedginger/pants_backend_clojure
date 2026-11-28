@@ -498,6 +498,10 @@ def local_jar_artifacts(
     resolve: str | None = None,
     directory: str = "3rdparty/jvm",
     lockfile: str = "3rdparty/jvm/default.lock",
+    coordinates: Mapping[str, tuple[str, str]] | None = None,
+    depends_on: Mapping[str, Iterable[str]] | None = None,
+    listed_dependencies: Mapping[str, Iterable[str]] | None = None,
+    undeclared: Iterable[str] = (),
 ) -> dict[str, str | bytes]:
     """Files for `jvm_artifact` targets whose jars are built here, with a lockfile that pins them.
 
@@ -511,11 +515,46 @@ def local_jar_artifacts(
 
     `packages` gives a target its `packages` field. `resolve`, `directory` and `lockfile` place
     the artifacts in another resolve; call once per resolve, with a directory for each.
+
+    `coordinates` gives an artifact another group and artifact name than `com.example:<name>`
+    (the Clojure runtime must be `org.clojure:clojure`).
+
+    `depends_on` gives the lockfile its dependency edges, by name: each entry's
+    `directDependencies` is what is given, and its `dependencies` is the transitive closure of
+    that, as Coursier writes it. `listed_dependencies` overrides an entry's `dependencies`, for a
+    lockfile whose two fields disagree. A name in `undeclared` gets its lockfile entry but no
+    `jvm_artifact` target: a dependency of a declared artifact that nothing declares.
     """
     packages = packages or {}
     assert packages.keys() <= jars.keys(), f"`packages` names artifacts that are not in `jars`: {sorted(packages.keys() - jars.keys())}"
+    coordinates = coordinates or {}
+    depends_on = {name: list(deps) for name, deps in (depends_on or {}).items()}
+    listed_dependencies = listed_dependencies or {}
+    undeclared = set(undeclared)
+    for mapping in (coordinates, depends_on, listed_dependencies):
+        assert mapping.keys() <= jars.keys(), f"not in `jars`: {sorted(mapping.keys() - jars.keys())}"
+    assert undeclared <= jars.keys(), f"`undeclared` names artifacts that are not in `jars`: {sorted(undeclared - jars.keys())}"
+    for mapping in (depends_on, listed_dependencies):
+        named = {dependency for dependencies in mapping.values() for dependency in dependencies}
+        assert named <= jars.keys(), f"dependencies that are not in `jars`: {sorted(named - jars.keys())}"
+
+    def coordinate(name: str) -> Coordinate:
+        group, artifact = coordinates.get(name, ("com.example", name))
+        return Coordinate(group=group, artifact=artifact, version="1.0")
+
+    def closure(name: str) -> list[str]:
+        seen: dict[str, None] = {}
+        todo = list(depends_on.get(name, ()))
+        while todo:
+            dependency = todo.pop(0)
+            if dependency != name and dependency not in seen:
+                seen[dependency] = None
+                todo.extend(depends_on.get(dependency, ()))
+        return list(seen)
+
     build_lines = []
     entries = []
+    requirements = []
     files: dict[str, str | bytes] = {}
     for name, jar_entries in jars.items():
         if isinstance(jar_entries, bytes):
@@ -526,26 +565,29 @@ def local_jar_artifacts(
                 for entry in jar_entries:
                     jar.writestr(entry, "")
             content = buffer.getvalue()
-        files[f"{directory}/{name}.jar"] = content
-
-        fields = [f"name={name!r}", "group='com.example'", f"artifact={name!r}", "version='1.0'", f"jar='{name}.jar'"]
-        if name in packages:
-            fields.append(f"packages={packages[name]!r}")
-        if resolve is not None:
-            fields.append(f"resolve={resolve!r}")
-        build_lines.append(f"jvm_artifact({', '.join(fields)})\n")
+        coord = coordinate(name)
+        declared = name not in undeclared
+        if declared:
+            files[f"{directory}/{name}.jar"] = content
+            fields = [f"name={name!r}", f"group={coord.group!r}", f"artifact={coord.artifact!r}", "version='1.0'", f"jar='{name}.jar'"]
+            if name in packages:
+                fields.append(f"packages={packages[name]!r}")
+            if resolve is not None:
+                fields.append(f"resolve={resolve!r}")
+            build_lines.append(f"jvm_artifact({', '.join(fields)})\n")
+            requirements.append(f"{coord.group}:{coord.artifact}:1.0,url=not_provided,jar={directory}:{name}")
 
         entries.append(
             CoursierLockfileEntry(
-                coord=Coordinate(group="com.example", artifact=name, version="1.0"),
-                file_name=f"com.example_{name}_1.0.jar",
-                direct_dependencies=Coordinates([]),
-                dependencies=Coordinates([]),
+                coord=coord,
+                file_name=f"{coord.group}_{coord.artifact}_1.0.jar",
+                direct_dependencies=Coordinates(coordinate(d) for d in depends_on.get(name, ())),
+                dependencies=Coordinates(coordinate(d) for d in listed_dependencies.get(name, closure(name))),
                 file_digest=FileDigest(hashlib.sha256(content).hexdigest(), len(content)),
-                pants_address=f"{directory}:{name}",
+                pants_address=f"{directory}:{name}" if declared else None,
             )
         )
 
     files[f"{directory}/BUILD"] = "".join(build_lines)
-    files[lockfile] = _lockfile(entries, (f"com.example:{name}:1.0,url=not_provided,jar={directory}:{name}" for name in jars))
+    files[lockfile] = _lockfile(entries, requirements)
     return files

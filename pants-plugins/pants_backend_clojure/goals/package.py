@@ -150,7 +150,7 @@ async def package_clojure_deploy_jar(
     # Get provided dependencies to exclude from the JAR
     resolve_name = field_set.resolve.normalized_value(jvm)
     provided_deps = await resolve_provided_dependencies(
-        ResolveProvidedDependenciesRequest(field_set.provided, resolve_name), **implicitly()
+        ResolveProvidedDependenciesRequest(field_set.address, field_set.provided, resolve_name), **implicitly()
     )
 
     # Determine output filename
