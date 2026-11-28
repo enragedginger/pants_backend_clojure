@@ -201,9 +201,13 @@ def test_multi_release_classes_notices_and_signatures_of_dependencies(rule_runne
     assert {"modern/Thing.class", "META-INF/versions/11/modern/Thing.class", "META-INF/NOTICE"} <= entries
     assert "Multi-Release: true" in manifest
     assert not {"META-INF/MODERN.SF", "META-INF/MODERN.RSA"} & entries
-    # Licence files with an extension come through. The two bare names do not: this backend
-    # leaves `LICENSE` and `META-INF/LICENSE` out of every jar it builds, compiled or not.
-    assert sorted(entry for entry in entries if "LICENSE" in entry.upper()) == ["LICENSE.txt", "META-INF/LICENSE.txt"]
+    # Licence files come through, with an extension or without one.
+    assert sorted(entry for entry in entries if "LICENSE" in entry.upper()) == [
+        "LICENSE",
+        "LICENSE.txt",
+        "META-INF/LICENSE",
+        "META-INF/LICENSE.txt",
+    ]
 
 
 def test_provided_is_honoured_in_a_source_only_jar(rule_runner: RuleRunner) -> None:

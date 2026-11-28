@@ -158,8 +158,7 @@ java -jar my-app-source-only.jar -m my.actual.namespace
 
 A source-only JAR is put together by the same tools.build step as a compiled one, without the
 compile. So what several dependencies have a file for is merged in the same way: service
-registrations under `META-INF/services`, `data_readers.clj`, notices, and licence files that
-have an extension (`LICENSE.txt`; a bare `LICENSE` is left out of every JAR this backend builds). Classes
+registrations under `META-INF/services`, `data_readers.clj`, notices and licence files. Classes
 for newer JVMs under `META-INF/versions` are kept and the manifest is marked `Multi-Release`.
 `provided` leaves things out by the same rule in both modes, and the order of precedence
 described next is the same in both. The manifest has `Main-Class: clojure.main` and
@@ -201,8 +200,14 @@ Some files are not chosen between but merged, in the same order:
   there is only the one merged file.)
 - `NOTICE`, `COPYRIGHT` and `LICENSE` files, at the root or under `META-INF`, named with no
   extension or with `.txt` or `.md`, are appended to one another unless the text is the same
-  apart from case. (A bare `LICENSE` is the exception: it is left out of the JAR altogether.)
-  With any other extension the first copy is kept, like any other file.
+  apart from case. With any other extension the first copy is kept, like any other file.
+
+The licence and notice files of your dependencies are therefore all in the JAR. One case needs
+a change of name. Some libraries have a file `META-INF/LICENSE` and others a directory
+`META-INF/license/`, and a JAR is assembled by unpacking, which cannot hold both on a file
+system that takes those for the same name (macOS, Windows). The directory's files go in as
+they are; the text of the file goes in as `META-INF/LICENSE.txt`, appended to any file of that
+name. That is done on every platform, so the JAR does not depend on where it was built.
 
 The compile uses the same order, so the copy of a namespace that gets compiled is the copy
 that the JAR would load.
