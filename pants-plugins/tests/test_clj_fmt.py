@@ -110,11 +110,9 @@ def test_format_unformatted_code(rule_runner: RuleRunner) -> None:
     )
     output_content = output_contents[0].content.decode()
 
-    # Basic checks for proper formatting
-    # cljfmt removes extra spaces inside brackets
-    assert "[  x  ]" not in output_content  # Extra spaces in parameters removed
-    assert "[x]" in output_content or "[x  y]" in output_content or "[x y]" in output_content
-    # Note: cljfmt may keep formatting more subtle than full whitespace removal
+    # What cljfmt changes by default: spaces just inside brackets, a missing space before one,
+    # and indentation. It leaves a run of spaces between two forms on a line as it is.
+    assert output_content == "(ns example.core)\n\n(defn foo  [x]\n  (+    x\n        1))\n\n(defn bar [y z]\n  (+ y\n     z))\n"
 
 
 def test_already_formatted_code(rule_runner: RuleRunner) -> None:

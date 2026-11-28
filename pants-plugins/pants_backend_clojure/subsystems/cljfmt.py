@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pants.core.util_rules.external_tool import ExternalTool
+from pants.core.util_rules.external_tool import ExternalTool, ExternalToolError
 from pants.engine.platform import Platform
 from pants.option.option_types import ArgsListOption, BoolOption, SkipOption
 
@@ -36,7 +36,8 @@ class Cljfmt(ExternalTool):
         default=True,
         help=(
             "If true, cljfmt runs with the configuration file at the root of the repository: "
-            "`.cljfmt.edn`, `.cljfmt.clj`, `cljfmt.edn` or `cljfmt.clj`."
+            "`.cljfmt.edn`, or else `cljfmt.edn`. A config written as code (`.cljfmt.clj`, "
+            "`cljfmt.clj`) is not read by the cljfmt binary that Pants runs."
             "\n\n"
             "Only a file at the root is used, and it applies to every file that is formatted. "
             "A config file in a subdirectory is not given to cljfmt and has no effect, so there "
@@ -47,7 +48,7 @@ class Cljfmt(ExternalTool):
         ),
     )
 
-    args = ArgsListOption(example="--indents indentation.edn")
+    args = ArgsListOption(example="--sort-ns-references")
 
     def generate_url(self, plat: Platform) -> str:
         """Generate download URL for the cljfmt native binary.
@@ -71,7 +72,7 @@ class Cljfmt(ExternalTool):
 
         platform_str = platform_mapping.get(plat.value)
         if not platform_str:
-            raise ValueError(
+            raise ExternalToolError(
                 f"There is no cljfmt binary for the platform {plat.value}: cljfmt publishes one for "
                 f"{', '.join(platform_mapping.keys())}. To leave formatting out on this platform, set `[cljfmt].skip = true`."
             )
