@@ -39,7 +39,7 @@ from pants.engine.target import SourcesField, TransitiveTargetsRequest
 from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.jdk_rules import JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
 from pants.jvm.subsystems import JvmSubsystem
-from pants.option.option_types import ArgsListOption, SkipOption, StrOption
+from pants.option.option_types import SkipOption, StrListOption, StrOption
 from pants.option.subsystem import Subsystem
 from pants.util.logging import LogLevel
 from pants.util.strutil import softwrap
@@ -265,7 +265,18 @@ class ClojureTestSubsystem(Subsystem):
     help = "Clojure test runner (clojure.test)"
 
     skip = SkipOption("test")
-    args = ArgsListOption(example="-Djdk.attach.allowAttachSelf")
+    jvm_options = StrListOption(
+        help=softwrap(
+            """
+            List of JVM options to pass to the JVM that runs the tests of a file, such as
+            `-Djdk.attach.allowAttachSelf` or `-Xmx2g`.
+
+            Options set here will be added to those set in `[jvm].global_options`. Please
+            check the documentation for the `jvm` subsystem to see what values are accepted here.
+            """
+        ),
+        advanced=True,
+    )
 
     execution_slot_var = StrOption(
         default=None,
@@ -475,7 +486,7 @@ async def setup_clojure_test_for_target(
         # machine, and prints one line with the name of that file: a file nobody sees in the
         # output of a test, and that is gone with the container it was written in. Told so, it
         # prints it. It comes before the user's options, which can say otherwise.
-        extra_jvm_options=("-Dclojure.main.report=stderr", *clojure_test.args),
+        extra_jvm_options=("-Dclojure.main.report=stderr", *clojure_test.jvm_options),
         extra_nailgun_keys=(),
         output_directories=(reports_dir,),
         output_files=(),

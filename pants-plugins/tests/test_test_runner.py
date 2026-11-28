@@ -541,7 +541,10 @@ def test_files_generator_available_in_sandbox(rule_runner: RuleRunner) -> None:
 
 
 def test_test_with_extra_jvm_options(rule_runner: RuleRunner) -> None:
-    """Test that JVM options set via --clojure-test-runner-args are passed to the test process."""
+    """`[clojure-test-runner].jvm_options` reach the JVM that runs the tests, each as it is written.
+
+    An option is one element of the list, spaces and all: it is not split into words.
+    """
     write_clojure_project(
         rule_runner,
         {
@@ -559,7 +562,7 @@ def test_test_with_extra_jvm_options(rule_runner: RuleRunner) -> None:
                   (:require [clojure.test :refer [deftest is]]))
 
                 (deftest jvm-option-test
-                  (is (= "hello" (System/getProperty "test.property"))))
+                  (is (= "hello world" (System/getProperty "test.property"))))
                 """
             ),
         },
@@ -569,7 +572,7 @@ def test_test_with_extra_jvm_options(rule_runner: RuleRunner) -> None:
         rule_runner,
         "tests",
         "jvm_opts_test.clj",
-        extra_args=["--clojure-test-runner-args=['-Dtest.property=hello']"],
+        extra_args=["--clojure-test-runner-jvm-options=['-Dtest.property=hello world']"],
     )
 
     assert result.exit_code == 0
@@ -647,3 +650,29 @@ def test_test_execution_slot_var_unset_by_default(rule_runner: RuleRunner) -> No
     result = run_clojure_test(rule_runner, "tests", "no_slot_test.clj")
 
     assert result.exit_code == 0
+
+
+def test_jvm_options_of_the_user_come_after_the_runners_own(rule_runner: RuleRunner) -> None:
+    """The runner has `clojure.main` print what it knows of an exception that it ends on.
+
+    A JVM takes the last of two settings of one property, so an option of the user's that says
+    otherwise is the one that holds: here, the file that `clojure.main` writes by default.
+    """
+    write_clojure_project(
+        rule_runner,
+        {
+            "BUILD": "clojure_tests(name='tests', dependencies=['3rdparty/jvm:org.clojure_clojure'])\n",
+            "broken_test.clj": (
+                "(ns broken-test\n  (:require [clojure.test :refer [deftest is]]))\n\n(deftest one\n  (is (no-such-function)))\n"
+            ),
+        },
+    )
+
+    result = run_clojure_test(
+        rule_runner, "tests", "broken_test.clj", extra_args=["--clojure-test-runner-jvm-options=['-Dclojure.main.report=file']"]
+    )
+
+    assert result.exit_code == 1
+    stderr = result.stderr_bytes.decode()
+    assert "Full report at:" in stderr
+    assert ":clojure.main/trace" not in stderr

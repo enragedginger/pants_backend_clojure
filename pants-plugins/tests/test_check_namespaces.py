@@ -203,3 +203,17 @@ def test_status_lines_are_plain_ascii(rule_runner: RuleRunner) -> None:
     assert "Loaded: my.app" in passed.stdout.splitlines()
     assert failed.stdout.isascii()
     assert any(line.startswith("Failed to load my.broken: ") for line in failed.stdout.splitlines())
+
+
+def test_jvm_options_reach_the_jvm_that_loads_the_code(rule_runner: RuleRunner) -> None:
+    """`[clojure-check].jvm_options`, each as it is written: an option is not split into words."""
+    content = (
+        "(ns my.app)\n\n"
+        '(when-not (= "hello world" (System/getProperty "check.property"))\n'
+        '  (throw (ex-info "the option did not arrive" {})))\n'
+    )
+
+    result = check(rule_runner, "my/app.clj", content, options=("--clojure-check-jvm-options=['-Dcheck.property=hello world']",))
+
+    assert result.exit_code == 0, result.stdout
+    assert "Loaded: my.app" in result.stdout
