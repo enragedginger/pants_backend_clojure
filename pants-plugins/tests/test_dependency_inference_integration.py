@@ -1090,3 +1090,37 @@ def test_requiring_its_own_namespace_is_not_a_dependency(rule_runner: RuleRunner
     assert _infer_source_dependencies(rule_runner, Address("src", target_name="selfish")) == InferredDependencies(
         [Address("src", target_name="other")]
     )
+
+
+def test_require_in_a_comment_block_is_not_a_dependency(rule_runner: RuleRunner) -> None:
+    """A dev tool required from a `(comment ...)` block is not inferred; the `ns` form's requires are.
+
+    It used to be, first-party or third-party, and so went into deploy jars.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": "jvm_artifact(name='profiler', group='com.example', artifact='profiler', version='1.0', "
+            "packages=['clj-async-profiler.**'])\n"
+            "jvm_artifact(name='lib', group='com.example', artifact='lib', version='1.0', packages=['some.lib.**'])\n",
+            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "src/BUILD": _source("app", "my/app.clj") + _source("util", "my/util.clj") + _source("dev", "my/dev.clj"),
+            "src/my/util.clj": "(ns my.util)\n",
+            "src/my/dev.clj": "(ns my.dev)\n",
+            "src/my/app.clj": dedent(
+                """\
+                (ns my.app
+                  (:require [my.util :as util]
+                            [some.lib.core :as lib]))
+
+                (comment
+                  (require '[clj-async-profiler.core :as prof]
+                           '[my.dev :as dev])
+                  (prof/profile (dev/run)))
+                """
+            ),
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
+
+    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name="lib"), Address("src", target_name="util")])

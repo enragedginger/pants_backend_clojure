@@ -164,6 +164,13 @@ The dependencies of a `.cljc` file are those Clojure on the JVM would load. Anyt
 a `#?(:cljs ...)` branch (requires, imports, `:require-macros`) is not a dependency. The same
 holds for `.cljc` files in `clojure_test` targets. `.cljs` files are not accepted in `sources`.
 
+Requires and imports inside a `(comment ...)` block are not dependencies either, whether or
+not your clj-kondo config sets `:skip-comments`. A dev tool that a comment block loads is
+therefore not on the classpath unless something depends on it. To have it in `pants repl`,
+depend on it from a target that no `clojure_deploy_jar` depends on, such as a `clojure_source`
+for a `dev/user.clj`: by default the REPL loads every source in the resolve. Listing the tool in
+the `dependencies` of application code would put it in your deploy jars.
+
 ### `clojure_test` / `clojure_tests`
 
 Test files using `clojure.test`.

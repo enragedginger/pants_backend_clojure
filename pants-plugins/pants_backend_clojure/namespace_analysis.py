@@ -150,6 +150,21 @@ async def clojure_namespace_analysis_process(
     # reads them as ClojureScript too, and the user's config can make it read them as
     # ClojureScript alone, which would leave nothing for `_read_by_clojure` to keep. `^:replace`
     # again, so that the user's list is not merged in.
+    #
+    # `:skip-comments true` leaves `(comment ...)` blocks out: the requires, imports and scratch
+    # `ns` forms in them are REPL material, loaded by nobody, and must not become dependencies
+    # (a profiler required from a comment block would otherwise go into deploy jars). The user
+    # may well set `:skip-comments false` to have comment blocks linted, which says nothing
+    # about dependencies, so this does not follow their config.
+    #
+    # Two settings are needed. clj-kondo decides whether to skip a comment block from the config
+    # in force inside it, which is the config so far with `:config-in-comment` merged over it.
+    # The top-level `:skip-comments true` beats the same key in the user's file, but not their
+    # `:config-in-comment`, nor a `:skip-comments false` scoped to a namespace (`:config-in-ns`,
+    # or metadata on the `ns` form), which is merged after this config. Setting it under
+    # `:config-in-comment` as well beats all of those. What can still bring comment blocks back
+    # is config scoped to a namespace that itself sets `:config-in-comment {:skip-comments
+    # false}`: it is merged after this config, and nothing here can outrank it.
     return ClojureNamespaceAnalysisProcess(
         Process(
             argv=[
@@ -157,7 +172,9 @@ async def clojure_namespace_analysis_process(
                 "--lint",
                 *request.snapshot.files,
                 "--config",
-                "{:linters ^:replace {} :cljc {:features ^:replace [:clj]} :output {:analysis {:java-class-usages true} :format :json}}",
+                "{:linters ^:replace {} :cljc {:features ^:replace [:clj]}"
+                " :skip-comments true :config-in-comment {:skip-comments true}"
+                " :output {:analysis {:java-class-usages true} :format :json}}",
             ],
             input_digest=input_digest,
             description=f"Analyze {pluralize(len(request.snapshot.files), 'Clojure file')} with clj-kondo",
