@@ -184,6 +184,18 @@ clojure_tests(
 )
 ```
 
+A test file that runs no tests fails. A file whose tests are all commented out, or a file of
+helpers that a `clojure_tests` target took for tests, would otherwise pass without testing
+anything. Leave a helper file out of the test target; where a test file is right to run
+nothing, say so:
+
+```python
+clojure_tests(
+    name="tests",
+    overrides={"browser_only_test.cljc": {"allow_no_tests": True}},
+)
+```
+
 #### Concurrency slots for parallel tests
 
 When tests grab shared host resources (TCP ports, on-disk paths, database

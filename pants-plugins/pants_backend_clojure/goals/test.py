@@ -54,7 +54,8 @@ from pants_backend_clojure.target_types import (
 # The script that runs the tests of one namespace, writes a JUnit XML report of them, and exits 0
 # if they all pass.
 #
-# Its arguments are the namespace and the path of the report. The namespace is made a symbol
+# Its arguments are the namespace, the path of the report and, unless the file is allowed to run
+# no tests, what to say if it runs none. The namespace is made a symbol
 # there. It is never written into the script: a namespace is named by whoever wrote the test
 # file, and no name, however odd, is to be read as code.
 #
@@ -72,7 +73,7 @@ from pants_backend_clojure.target_types import (
 _RUNNER = "__clojure_test_runner.clj"
 _RUNNER_SOURCE = r"""(require 'clojure.test 'clojure.stacktrace 'clojure.string 'clojure.java.io)
 
-(let [[ns-name report-path] *command-line-args*
+(let [[ns-name report-path no-tests-message] *command-line-args*
       test-ns (symbol ns-name)
       report clojure.test/report
       ;; :cases are the tests that have ended. :running are those that have not, the innermost
@@ -218,7 +219,20 @@ _RUNNER_SOURCE = r"""(require 'clojure.test 'clojure.stacktrace 'clojure.string 
                 (clojure.test/run-tests test-ns)
                 (catch Throwable thrown
                   (try (crashed thrown) (catch Throwable _))
-                  thrown))]
+                  thrown))
+      ;; No test ran and nothing was asserted, in a file that is not allowed that: a failure,
+      ;; with the message that the runner was given to say so.
+      nothing-ran (and (map? outcome)
+                       (some? no-tests-message)
+                       (every? #(zero? (get outcome % 0)) [:test :pass :fail :error]))]
+  (when nothing-ran
+    (swap! run update :cases conj
+           {:name "(no tests)"
+            :nanos 0
+            :problems [{:tag "error" :message (brief (first (clojure.string/split-lines no-tests-message))) :text no-tests-message}]})
+    (binding [*out* *err*]
+      (print no-tests-message)
+      (flush)))
   ;; A report that cannot be written is no reason for the tests to have another outcome.
   (try
     (when (map? outcome) (unseen outcome))
@@ -230,7 +244,7 @@ _RUNNER_SOURCE = r"""(require 'clojure.test 'clojure.stacktrace 'clojure.string 
         (println "The test report could not be written to" report-path "-" (str thrown)))))
   (if (instance? Throwable outcome)
     (throw outcome)
-    (System/exit (if (clojure.test/successful? outcome) 0 1))))
+    (System/exit (if (and (clojure.test/successful? outcome) (not nothing-ran)) 0 1))))
 """
 
 # Where the reports of a run are written, each test target in a directory of its own.
@@ -295,7 +309,8 @@ class ClojureTestRequest(TestRequest):
 @dataclass(frozen=True)
 class TestSetupRequest:
     field_set: ClojureTestFieldSet
-    # The namespace whose tests are to be run: see `_namespace_to_test`.
+    # The test file, and the namespace whose tests are to be run: see `_namespace_to_test`.
+    path: str
     namespace: str
     is_debug: bool
 
@@ -330,6 +345,18 @@ def _no_namespace_message(path: str) -> str:
         f"namespace and running the tests defined there.{only_clojurescript}\n\n"
         "Give the file an `ns` form, such as `(ns my.app-test (:require [clojure.test :refer [deftest is]]))`. "
         "If the file holds no tests, it should not belong to a `clojure_tests` or `clojure_test` target.\n"
+    )
+
+
+def _no_tests_message(path: str, namespace: str) -> str:
+    name = path.rpartition("/")[2]
+    return (
+        f"{namespace} ran no tests: no `deftest` of it was run, and nothing was asserted. A test file that tests "
+        "nothing would pass for the wrong reason, so this is a failure.\n\n"
+        f"If {path} holds helpers and no tests, it should not belong to a `clojure_tests` or `clojure_test` target "
+        "(by default a `clojure_tests` target takes every `test_*.clj` as well as every `*_test.clj`). If it is right "
+        "that it runs no tests, set `allow_no_tests=True` on its target; for one file of a `clojure_tests` target, "
+        f'that is `overrides={{"{name}": {{"allow_no_tests": True}}}}`.\n'
     )
 
 
@@ -439,6 +466,7 @@ async def setup_clojure_test_for_target(
             _RUNNER,
             request.namespace,
             f"{reports_dir}/{_report_file_name(request.namespace)}",
+            *(() if request.field_set.allow_no_tests.value else (_no_tests_message(request.path, request.namespace),)),
         ],
         input_digest=input_digest,
         extra_env=extra_env,
@@ -480,7 +508,7 @@ async def run_clojure_test(
         )
 
     # Setup test process
-    test_setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, namespace, is_debug=False), **implicitly())
+    test_setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, path, namespace, is_debug=False), **implicitly())
 
     # Convert JvmProcess to Process
     jvm_proc = test_setup.process
@@ -515,7 +543,7 @@ async def setup_clojure_test_debug_request(
     path, namespace = await _namespace_to_test(field_set)
     if namespace is None:
         return TestDebugRequest(InteractiveProcess.from_process(_report_of_no_namespace(bash, path)))
-    setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, namespace, is_debug=True), **implicitly())
+    setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, path, namespace, is_debug=True), **implicitly())
     jvm_proc = setup.process
     process = await jvm_process(**implicitly({jvm_proc: JvmProcess}))
     # No execution-slot var for --debug: it runs a single test process in the foreground (Pants does
