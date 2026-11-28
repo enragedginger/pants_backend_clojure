@@ -157,7 +157,8 @@ class NReplSubsystem(Subsystem):
         help=(
             "Host for nREPL server to bind to.\n\n"
             "nREPL runs whatever code it is sent and asks nobody who is sending it. Bound to anything but the "
-            "loopback address, it lets every machine that can reach this one run code as you."
+            "loopback address, it lets every machine that can reach this one run code as you. (A `--bind` "
+            "given after `--` on the command line is what holds, whatever is set here.)"
         ),
     )
 
@@ -406,7 +407,8 @@ class ClojureNRepl(ReplImplementation):
     """nREPL server for editor integration.
 
     Arguments after `--` on the command line are more options for `nrepl.cmdline`, such as
-    `--middleware`; one that Pants also gives (`--bind`, `--port`) is the one that holds.
+    `--middleware`. They come after the options that Pants gives, and nREPL takes the last of two:
+    `-- --port 7999` is the port, and `-- --bind 0.0.0.0` the address, whatever `[nrepl]` says.
     """
 
     name = "nrepl"
@@ -478,11 +480,13 @@ async def create_nrepl_request(
 class ClojureRebelRepl(ReplImplementation):
     """Rebel Readline enhanced REPL.
 
-    It takes no arguments after `--`: Rebel Readline's main does nothing with any.
+    Arguments after `--` on the command line are the session's `*command-line-args*`, as they are
+    for the plain REPL: Rebel Readline's main does nothing with them, and `clojure.main -m`, which
+    runs it, has set them by then.
     """
 
     name = "rebel"
-    supports_args = False
+    supports_args = True
 
 
 @rule(desc="Create Rebel Readline REPL", level=LogLevel.DEBUG)

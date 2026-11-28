@@ -455,8 +455,9 @@ def test_repl_environment_includes_chroot_prefix(rule_runner: RuleRunner) -> Non
 
     # Verify environment setup
     assert request.extra_env is not None
-    assert "PANTS_INTERNAL_ABSOLUTE_PREFIX" in request.extra_env
     assert request.extra_env["PANTS_INTERNAL_ABSOLUTE_PREFIX"] == "{chroot}/"
+    # And Coursier's cache, which the JDK preparation script reads the JDK from, is Pants' too.
+    assert request.extra_env["COURSIER_CACHE"].startswith("{chroot}/.cache/")
 
 
 def test_repl_classpath_includes_source_roots(rule_runner: RuleRunner) -> None:
@@ -515,9 +516,9 @@ def test_repl_env_only_prefixes_coursier_cache_paths() -> None:
     """Non-path `COURSIER_*` values must pass through the workspace rewrite untouched.
 
     The rewrite visits every env var whose name starts with `COURSIER`. Pants sets cache
-    locations there (which need the `{chroot}/` prefix), and the proposed Coursier v2.1.27
-    upgrade in Pants (pantsbuild/pants#23792) adds the plain flag
-    `COURSIER_MAVEN_SETTINGS=false`. Prefixing that flag would corrupt it.
+    locations there (which need the `{chroot}/` prefix), and since Pants 2.34 also the plain
+    flag `COURSIER_MAVEN_SETTINGS=false` (pantsbuild/pants#23792). Prefixing that flag would
+    corrupt it.
     """
     env = {
         "COURSIER_CACHE": ".cache/0f3a9c/jdk",
@@ -621,13 +622,13 @@ def test_repl_jvm_options_are_the_global_ones_and_then_the_repls_own(rule_runner
 def test_which_repls_take_arguments_after_the_targets() -> None:
     """`pants repl ... -- args` puts `args` at the end of the command line.
 
-    `clojure.main --repl` hands them to the session as `*command-line-args*`, and `nrepl.cmdline`
-    reads them as more of its own options. Rebel Readline's main takes arguments and does
-    nothing with them, so Pants is to refuse them for it and not drop them in silence.
+    `clojure.main --repl` hands them to the session as `*command-line-args*`, and so does
+    `clojure.main -m rebel-readline.main` (measured with a main of that shape: it is `clojure.main`
+    that sets them, before the main runs). `nrepl.cmdline` reads them as more of its own options.
     """
     assert ClojureRepl.supports_args is True
     assert ClojureNRepl.supports_args is True
-    assert ClojureRebelRepl.supports_args is False
+    assert ClojureRebelRepl.supports_args is True
 
 
 # NOTE: No test requests the Rebel Readline REPL. Coursier hangs fetching
