@@ -27,7 +27,7 @@ from pants_backend_clojure.namespace_analysis import (
     analyze_clojure_namespaces,
 )
 from pants_backend_clojure.target_types import ClojureSourceField
-from pants_backend_clojure.utils.namespace_parser import namespace_to_paths
+from pants_backend_clojure.utils.namespace_parser import provides_namespace
 
 
 class AllClojureTargets(Targets):
@@ -66,17 +66,6 @@ class FirstPartyClojureNamespaces:
 
     def addresses_for_namespace(self, namespace: str) -> tuple[Address, ...]:
         return self.mapping.get(namespace, ())
-
-
-def provides_namespace(file_path: str, namespace: str) -> bool:
-    """Whether a file that declares `namespace` is the file `require` would load for it.
-
-    `require` finds a namespace by path, relative to a classpath root: `my-app.core` is
-    `my_app/core.clj` or `.cljc`. A file that declares a namespace but sits elsewhere is never
-    loaded by a `require` of it, so it does not provide it. The file's source root is not
-    consulted; the path only has to end with the namespace's path.
-    """
-    return any(file_path == candidate or file_path.endswith(f"/{candidate}") for candidate in namespace_to_paths(namespace))
 
 
 @rule(desc="Map first-party Clojure namespaces to targets", level=LogLevel.DEBUG)
