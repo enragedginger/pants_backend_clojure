@@ -17,13 +17,10 @@ from pants.core.util_rules.source_files import (
     SourceFilesRequest,
     determine_source_files,
 )
-from pants.engine.addresses import Address, Addresses
+from pants.engine.addresses import Address
 from pants.engine.internals.graph import (
-    OwnersRequest,
     determine_explicitly_provided_dependencies,
-    find_owners,
     resolve_target,
-    resolve_targets,
 )
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import (
@@ -46,13 +43,17 @@ from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.ordered_set import OrderedSet
 
+from pants_backend_clojure import first_party_namespaces
 from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceMapping
+from pants_backend_clojure.first_party_namespaces import (
+    FirstPartyClojureNamespacesRequest,
+    map_first_party_clojure_namespaces,
+)
 from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysisRequest,
     analyze_clojure_namespaces,
 )
 from pants_backend_clojure.target_types import ClojureSourceField
-from pants_backend_clojure.utils.namespace_parser import namespace_to_paths
 
 
 @dataclass(frozen=True)
@@ -104,13 +105,18 @@ async def infer_clojure_source_dependencies(
     """
     field_set = request.field_set
 
-    # Get explicitly provided dependencies for disambiguation and source file
-    explicitly_provided_deps, source_files = await concurrently(
+    my_resolve = field_set.resolve.normalized_value(jvm)
+
+    # Get explicitly provided dependencies for disambiguation, the source file, and the map of
+    # namespaces this resolve's first-party files provide. There is no looking in another
+    # resolve's map: such a dependency could not be built.
+    explicitly_provided_deps, source_files, first_party = await concurrently(
         determine_explicitly_provided_dependencies(
             ExplicitlyProvidedDependenciesRequest(field_set.dependencies),
             **implicitly(),
         ),
         determine_source_files(SourceFilesRequest([field_set.source])),
+        map_first_party_clojure_namespaces(FirstPartyClojureNamespacesRequest(my_resolve), **implicitly()),
     )
 
     if not source_files.files:
@@ -130,74 +136,30 @@ async def infer_clojure_source_dependencies(
     required_namespaces = set(namespace_analysis.requires.get(file_path, ()))
     imported_classes = set(namespace_analysis.imports.get(file_path, ()))
 
-    # Convert namespaces to potential file paths and find owners
     dependencies: OrderedSet[Address] = OrderedSet()
-    my_resolve = field_set.resolve.normalized_value(jvm)
 
-    for namespace in required_namespaces:
-        # Strategy: Try first-party sources first, then fall back to third-party mapping
-        # This ensures that local code takes precedence over third-party libraries
+    for namespace in sorted(required_namespaces):
+        # First-party code wins over a third-party library that provides the same namespace.
+        providers = first_party.addresses_for_namespace(namespace)
+        if providers:
+            # A file may require its own namespace; that is not a dependency.
+            candidates = tuple(address for address in providers if address != field_set.address)
+        else:
+            candidates = clojure_mapping.addresses_for_namespace(namespace, my_resolve)
+        if not candidates:
+            continue
 
-        # FIRST: Try first-party sources using OwnersRequest
-        # Convert namespace to expected file path
-        # e.g., "example.project-a.core" -> "example/project_a/core.clj"
-        candidate_paths = namespace_to_paths(namespace)
-
-        # Try to find owners with different path variations
-        # Since we don't know the source root, try with just the namespace path
-        # and also try **/path (glob pattern)
-        possible_paths = [
-            *candidate_paths,  # Direct paths (.clj, .cljc)
-            *(f"**/{p}" for p in candidate_paths),  # Glob to find anywhere in project
-        ]
-
-        found_first_party = False
-        for path in possible_paths:
-            owners = await find_owners(OwnersRequest((path,)), **implicitly())
-            if owners:
-                # Filter owners to only those with matching resolve
-                # This handles cases where the same file has multiple targets with different resolves
-                # Get actual targets to check their resolve fields
-                owner_targets = await resolve_targets(**implicitly({Addresses(owners): Addresses}))
-
-                matching_owners = []
-                for target in owner_targets:
-                    # Check if target has a resolve field and if it matches our resolve
-                    if target.has_field(JvmResolveField):
-                        target_resolve = target[JvmResolveField].normalized_value(jvm)
-                        if target_resolve == my_resolve:
-                            matching_owners.append(target.address)
-
-                # If we found matching owners, use those; otherwise fall back to all owners
-                candidates = tuple(matching_owners) if matching_owners else owners
-
-                # Use disambiguated to handle remaining ambiguity
-                explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
-                    candidates,
-                    field_set.address,
-                    import_reference="namespace",
-                    context=f"The target {field_set.address} requires `{namespace}`",
-                )
-                maybe_disambiguated = explicitly_provided_deps.disambiguated(candidates)
-                if maybe_disambiguated:
-                    dependencies.add(maybe_disambiguated)
-                found_first_party = True
-                break  # Found owners, no need to try other paths
-
-        # SECOND: If no first-party source found, check third-party mapping
-        if not found_first_party:
-            third_party_addrs = clojure_mapping.addresses_for_namespace(namespace, my_resolve)
-            if third_party_addrs:
-                # Found in third-party mapping - apply same disambiguation logic
-                explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
-                    third_party_addrs,
-                    field_set.address,
-                    import_reference="namespace",
-                    context=f"The target {field_set.address} requires `{namespace}`",
-                )
-                maybe_disambiguated = explicitly_provided_deps.disambiguated(third_party_addrs)
-                if maybe_disambiguated:
-                    dependencies.add(maybe_disambiguated)
+        # More than one candidate is an ambiguity: warn, unless the target's own `dependencies`
+        # settle it by naming one candidate or ignoring the others.
+        explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
+            candidates,
+            field_set.address,
+            import_reference="namespace",
+            context=f"The target {field_set.address} requires `{namespace}`",
+        )
+        maybe_disambiguated = explicitly_provided_deps.disambiguated(candidates)
+        if maybe_disambiguated:
+            dependencies.add(maybe_disambiguated)
 
     # Handle Java class imports using SymbolMapping
     for class_name in imported_classes:
@@ -356,6 +318,7 @@ async def infer_clojure_resource_dependency(
 def rules():
     return [
         *collect_rules(),
+        *first_party_namespaces.rules(),
         UnionRule(InferDependenciesRequest, InferClojureSourceDependencies),
         UnionRule(InferDependenciesRequest, InferClojureRuntimeDependencyRequest),
         UnionRule(InferDependenciesRequest, InferClojureResourceDependencyRequest),

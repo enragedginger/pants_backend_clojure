@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable
 from textwrap import dedent
 from types import SimpleNamespace
@@ -220,6 +221,7 @@ def test_file_without_namespace_declaration(rule_runner: RuleRunner) -> None:
 
     # File without ns declaration should not appear in namespaces mapping
     assert "no_ns.clj" not in analysis.namespaces
+    assert "no_ns.clj" not in analysis.namespace_definitions
 
 
 def test_malformed_clojure_syntax(rule_runner: RuleRunner) -> None:
@@ -286,6 +288,8 @@ def test_cljc_file(rule_runner: RuleRunner) -> None:
     assert "example.cljc" in analysis.namespaces
     assert analysis.namespaces["example.cljc"] == "example.portable"
     assert "clojure.string" in analysis.requires.get("example.cljc", ())
+    # clj-kondo reports the ns form once for clj and once for cljs; it is one definition.
+    assert analysis.namespace_definitions == FrozenDict({"example.cljc": ("example.portable",)})
 
 
 def test_namespace_with_metadata(rule_runner: RuleRunner) -> None:
@@ -334,7 +338,7 @@ def test_prefix_list_require_syntax(rule_runner: RuleRunner) -> None:
 
 
 def test_multiple_namespace_declarations(rule_runner: RuleRunner) -> None:
-    """Test that first namespace declaration is used when multiple exist."""
+    """Test that every namespace a file declares is reported, in file order."""
     analysis = analyze_files(
         rule_runner,
         {
@@ -355,10 +359,9 @@ def test_multiple_namespace_declarations(rule_runner: RuleRunner) -> None:
         },
     )
 
-    # clj-kondo should report the first namespace
-    assert "example.clj" in analysis.namespaces
-    # The exact behavior depends on clj-kondo - it might report first or last
-    assert analysis.namespaces["example.clj"] in ("example.first", "example.second")
+    assert analysis.namespace_definitions == FrozenDict({"example.clj": ("example.first", "example.second")})
+    # `namespaces` holds one name per file: the last one declared.
+    assert analysis.namespaces == FrozenDict({"example.clj": "example.second"})
 
 
 def test_deduplicated_requires(rule_runner: RuleRunner) -> None:
@@ -633,6 +636,27 @@ def _analyze_with_canned_result(rule_runner: RuleRunner, *, exit_code: int, stdo
             ),
         },
     )
+
+
+def test_namespace_definitions_are_grouped_by_file_in_order_without_repeats(rule_runner: RuleRunner) -> None:
+    stdout = json.dumps(
+        {
+            "analysis": {
+                "namespace-definitions": [
+                    {"filename": "a.cljc", "name": "a.core", "lang": "clj"},
+                    {"filename": "b.clj", "name": "b.second"},
+                    {"filename": "a.cljc", "name": "a.core", "lang": "cljs"},
+                    {"filename": "b.clj", "name": "b.first"},
+                    {"filename": "b.clj", "name": "b.second"},
+                ]
+            }
+        }
+    ).encode()
+
+    analysis = _analyze_with_canned_result(rule_runner, exit_code=0, stdout=stdout)
+
+    assert analysis.namespace_definitions == FrozenDict({"a.cljc": ("a.core",), "b.clj": ("b.second", "b.first")})
+    assert analysis.namespaces == FrozenDict({"a.cljc": "a.core", "b.clj": "b.second"})
 
 
 @pytest.mark.parametrize("exit_code", [0, 2, 3])
