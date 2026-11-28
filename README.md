@@ -71,6 +71,10 @@ backend_packages = [
     "pants_backend_clojure",
 ]
 
+[source]
+# Where namespaces are looked up from: see "Source roots" below.
+root_patterns = ["src", "test"]
+
 [coursier]
 repos = [
     "https://repo.clojars.org/",
@@ -82,6 +86,17 @@ jvm-default = "locks/jvm-default.lock"
 ```
 
 ## Quick Start
+
+The steps below are for a repository laid out so:
+
+```
+pants.toml
+BUILD                      # the dependencies (step 1)
+src/myapp/BUILD            # clojure_sources (step 2)
+src/myapp/core.clj         # (ns myapp.core)
+test/myapp/BUILD           # clojure_tests (step 2)
+test/myapp/core_test.clj   # (ns myapp.core-test ...)
+```
 
 ### 1. Define your dependencies
 
@@ -105,17 +120,26 @@ jvm_artifact(
 
 ### 2. Add source targets
 
+In `src/myapp/BUILD`:
+
 ```python
 clojure_sources(
     name="lib",
     dependencies=["//:clojure"],
 )
+```
 
+In `test/myapp/BUILD`:
+
+```python
 clojure_tests(
     name="tests",
     dependencies=["//:clojure"],
 )
 ```
+
+What a file requires is found for it: the tests need not say that they depend on
+`src/myapp:lib`.
 
 ### 3. Generate the lockfile
 
@@ -126,8 +150,8 @@ pants generate-lockfiles
 ### 4. Run common commands
 
 ```bash
-# Start a REPL
-pants repl src/myapp:lib
+# Start a REPL in the terminal (--shell=nrepl starts an nREPL server for your editor)
+pants repl --shell=clojure src/myapp:lib
 
 # Run tests
 pants test ::
@@ -183,6 +207,23 @@ clojure_tests(
     timeout=120,
 )
 ```
+
+Each test file is run in a JVM of its own: its namespace is loaded and `clojure.test` runs
+the tests in it. What it prints is what `clojure.test` prints. When the namespace does not
+load, or a fixture throws, the whole of the error is printed, stack trace and `ex-data` and
+all, with the short message last.
+
+- **Timeouts.** `timeout` on a target is in seconds, as for every Pants test target;
+  `[test].timeout_default` and `[test].timeout_maximum` apply too.
+- **JVM options.** `[clojure-test-runner].jvm_options` (listed by
+  `pants help-advanced clojure-test-runner`) are added to `[jvm].global_options`. Each element
+  of the list is one option. `-Xmx` is not accepted in either: the heap is set by
+  `[GLOBAL].process_per_child_memory_usage`.
+- **Environment.** `extra_env_vars` on a target, and `[test].extra_env_vars`.
+- **Arguments after `--`.** `pants test path:: -- args` does nothing with `args` for Clojure
+  tests: there is nowhere for them to go.
+- **Debugging.** `pants test --debug path/to/file_test.clj` runs the one file in the
+  foreground with `[jvm].debug_args`, for a debugger to attach to.
 
 A test file that runs no tests fails. A file whose tests are all commented out, or a file of
 helpers that a `clojure_tests` target took for tests, would otherwise pass without testing
@@ -294,7 +335,7 @@ with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what t
 
 | Goal | Command | Description |
 |------|---------|-------------|
-| REPL | `pants repl path/to:target` | Start an interactive nREPL session |
+| REPL | `pants repl --shell=nrepl path/to:target` | Start an nREPL server (`--shell=clojure` or `rebel` for a REPL in the terminal). See [REPL usage](docs/repl-usage.md) |
 | Test | `pants test ::` | Run clojure.test tests |
 | Lint | `pants lint ::` | Static analysis with clj-kondo |
 | Format | `pants fmt ::` | Format code with cljfmt |
