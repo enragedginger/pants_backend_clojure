@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import logging
 import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pants.core.environments.target_types import EnvironmentField
@@ -13,20 +14,23 @@ from pants.core.goals.package import (
 )
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.core.util_rules.stripped_source_files import strip_source_roots
-from pants.engine.addresses import Addresses
+from pants.engine.addresses import Address, Addresses
 from pants.engine.fs import (
     EMPTY_DIGEST,
     CreateDigest,
     FileContent,
 )
-from pants.engine.internals.graph import transitive_targets
+from pants.engine.internals.graph import resolve_coarsened_targets, transitive_targets
 from pants.engine.intrinsics import create_digest, get_digest_contents
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import TransitiveTargetsRequest
+from pants.engine.target import CoarsenedTargets, TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
+from pants.jvm.classpath import Classpath
 from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.compile import ClasspathEntryRequestFactory
-from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord
+from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
+from pants.jvm.strip_jar import strip_jar as strip_jar_rules
+from pants.jvm.strip_jar.strip_jar import StripJarRequest, strip_jar
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.logging import LogLevel
@@ -108,16 +112,57 @@ class ClojureDeployJarFieldSet(PackageFieldSet):
     environment: EnvironmentField
 
 
-# This helper must stay above the rule that awaits it. Pants reads a rule's awaited calls when
-# the rule is declared; a helper defined further down is not there yet, and is then taken for a
-# rule of its own that nothing provides ("No source of dependency ...").
-async def _built_package(result: ToolsBuildUberjarResult, output_filename: str) -> BuiltPackage:
-    """The jar tools.build wrote, under the name the target asks for."""
+# These helpers must stay above the rule that awaits them. Pants reads a rule's awaited calls
+# when the rule is declared; a helper defined further down is not there yet, and is then taken
+# for a rule of its own that nothing provides ("No source of dependency ...").
+async def _third_party_jars(classpath: Classpath) -> frozenset[str]:
+    """The file names of the JARs that the lockfile of a classpath's resolve pins: the third-party ones.
+
+    Every other JAR on the classpath was built from targets of this repository (resources,
+    compiled Java and so on).
+    """
+    lockfile = await get_coursier_lockfile_for_resolve(classpath.resolve)
+    return frozenset(entry.file_name for entry in lockfile.entries)
+
+
+def _jar_order(targets_in_order: Iterable[Address], roots: CoarsenedTargets, classpath: Classpath) -> tuple[str, ...]:
+    """JAR file names in the order of the classpath that `test`, `check` and `repl` give one target.
+
+    That order is breadth-first from the target, a target's dependencies by address, and an
+    artifact followed by its own dependencies from the lockfile. It is the order in which a
+    deploy jar takes files from JARs: see `jars_in_precedence_order`.
+
+    `classpath` cannot say it by itself. It was asked for with `roots`, every target of the
+    deploy jar, and the roots of a classpath come in an order of Pants' convenience. But its
+    entries are one per root, in step with `roots`, so each target's own JARs can be picked
+    out; and `targets_in_order`, from `transitive_targets`, is breadth-first with dependencies
+    by address. Each target's JARs in that order is the order wanted.
+    """
+    own_jars: dict[Address, tuple[str, ...]] = {}
+    for component, entry in zip(roots, classpath.entries, strict=True):
+        for member in component.members:
+            own_jars[member.address] = entry.filenames
+    return tuple(dict.fromkeys(name for address in targets_in_order for name in own_jars.get(address, ()) if name.endswith(".jar")))
+
+
+async def _built_package(result: ToolsBuildUberjarResult, output_filename: str, reproducible: bool) -> BuiltPackage:
+    """The jar tools.build wrote, under the name the target asks for.
+
+    With `[jvm].reproducible_jars` it is first put through Pants' `strip_jar`, as Pants' own
+    `deploy_jar` is: entries sorted by name, their times set to one fixed moment, and the
+    manifest's attributes sorted and `Created-By` taken out. tools.build stamps entries with
+    the time of the build.
+    """
+    jar_digest = result.digest
+    if reproducible:
+        jar_digest = await strip_jar(
+            **implicitly(StripJarRequest(digest=jar_digest, filenames=(result.jar_path,), remote_cache_eligible=False))
+        )
     if result.jar_path == output_filename:
-        final_digest = result.digest
+        final_digest = jar_digest
     else:
         # Read the JAR contents and write with new name
-        jar_contents = await get_digest_contents(result.digest)
+        jar_contents = await get_digest_contents(jar_digest)
         if not jar_contents:
             raise Exception("tools.build produced no output")
         final_digest = await create_digest(
@@ -176,6 +221,7 @@ async def package_clojure_deploy_jar(
     provided_deps = await resolve_provided_dependencies(
         ResolveProvidedDependenciesRequest(field_set.address, field_set.provided, resolve_name), **implicitly()
     )
+    targets_in_order = [tgt.address for tgt in trans_targets.dependencies]
 
     # Determine output filename
     output_filename = field_set.output_path.value_or_default(file_ending="jar")
@@ -192,7 +238,11 @@ async def package_clojure_deploy_jar(
             [tgt.address for tgt in clojure_source_targets if tgt.address not in provided_deps.addresses]
             + [address for address in extra_classpath_addresses if address not in provided_deps.addresses]
         )
-        runtime_classpath = await classpath_get(**implicitly({runtime_source_addresses: Addresses}))
+        runtime_classpath, runtime_roots = await concurrently(
+            classpath_get(**implicitly({runtime_source_addresses: Addresses})),
+            resolve_coarsened_targets(**implicitly({runtime_source_addresses: Addresses})),
+        )
+        third_party_jars = await _third_party_jars(runtime_classpath)
 
         first_party_source_fields = [
             tgt[ClojureSourceField] if tgt.has_field(ClojureSourceField) else tgt[ClojureTestSourceField]
@@ -223,10 +273,12 @@ async def package_clojure_deploy_jar(
                 provided_jar_prefixes=tuple(f"{group}_{artifact}_" for group, artifact in provided_deps.coordinates),
                 jdk=field_set.jdk,
                 aot=False,
+                third_party_jars=third_party_jars,
+                jar_order=_jar_order(targets_in_order, runtime_roots, runtime_classpath),
             ),
             **implicitly(),
         )
-        return await _built_package(source_only_result, output_filename)
+        return await _built_package(source_only_result, output_filename, jvm.reproducible_jars)
 
     # =========================================================================
     # AOT-compiled JAR path (delegate to tools.build)
@@ -304,10 +356,15 @@ async def package_clojure_deploy_jar(
     # Get both classpaths:
     # - compile_classpath: ALL deps including provided (for AOT compilation)
     # - runtime_classpath: Only runtime deps excluding provided (for packaging)
-    compile_classpath, runtime_classpath = await concurrently(
+    # The roots of the compile classpath are asked for as well: they tell `_jar_order` which
+    # entry of that classpath is which target's. (Pants has them already; the classpath is
+    # built from them.) Everything on the runtime classpath is on the compile classpath too.
+    compile_classpath, runtime_classpath, compile_roots = await concurrently(
         classpath_get(**implicitly({all_source_addresses: Addresses})),
         classpath_get(**implicitly({runtime_source_addresses: Addresses})),
+        resolve_coarsened_targets(**implicitly({all_source_addresses: Addresses})),
     )
+    third_party_jars = await _third_party_jars(compile_classpath)
 
     # Get stripped source files for RUNTIME first-party code (excluding provided)
     runtime_source_fields = [
@@ -400,16 +457,19 @@ async def package_clojure_deploy_jar(
             provided_jar_namespaces=provided_jar_namespaces,
             provided_jar_prefixes=provided_jar_prefixes,
             jdk=field_set.jdk,
+            third_party_jars=third_party_jars,
+            jar_order=_jar_order(targets_in_order, compile_roots, compile_classpath),
         ),
         **implicitly(),
     )
 
-    return await _built_package(result, output_filename)
+    return await _built_package(result, output_filename, jvm.reproducible_jars)
 
 
 def rules():
     return [
         *collect_rules(),
         *jar_entries.rules(),
+        *strip_jar_rules.rules(),
         UnionRule(PackageFieldSet, ClojureDeployJarFieldSet),
     ]

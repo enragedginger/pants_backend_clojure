@@ -1101,8 +1101,8 @@ def test_provided_deps_available_for_compilation_excluded_from_jar(rule_runner: 
     assert len(jsr305_entries) == 0, f"Provided jsr305 annotation classes should NOT be in JAR, but found: {jsr305_entries}"
 
 
-def test_aot_classes_included_then_jar_overrides(rule_runner: RuleRunner) -> None:
-    """Verify that both project classes and dependency classes are in the final JAR."""
+def test_project_classes_and_dependency_classes_are_both_in_the_jar(rule_runner: RuleRunner) -> None:
+    """The classes compiled here and the classes the dependencies ship are both in the final JAR."""
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
@@ -1147,13 +1147,12 @@ def test_aot_classes_included_then_jar_overrides(rule_runner: RuleRunner) -> Non
     with open_built_jar(rule_runner, result) as jar:
         jar_entries = set(jar.namelist())
 
-    # Project classes should be present (from AOT, first pass)
+    # The application's classes, compiled here.
     myapp_classes = [e for e in jar_entries if e.startswith("myapp/")]
     assert len(myapp_classes) > 0, "Project myapp classes should be in JAR"
 
-    # Clojure core classes should be present
-    # They come from the Clojure JAR (second pass, overrides AOT versions)
-    # This ensures correct protocol identity for pre-compiled libraries
+    # Clojure's own classes. They come from Clojure's JAR: it ships compiled, and the compiler
+    # does not write out again a class it loaded as a class.
     clojure_classes = [e for e in jar_entries if e.startswith("clojure/")]
     assert len(clojure_classes) > 0, "Clojure classes should be in JAR (from dependency JARs)"
 
@@ -1359,15 +1358,10 @@ def test_deeply_nested_transitive_deps_included(rule_runner: RuleRunner) -> None
 def test_no_duplicate_entries_in_jar(rule_runner: RuleRunner) -> None:
     """Verify that the final JAR has no duplicate entries.
 
-    Duplicate entries in JAR files have undefined behavior across different
-    JVM implementations and tools. This test ensures:
-    1. AOT classes that exist in dependency JARs are skipped (not duplicated)
-    2. Each class appears exactly once in the final JAR
-    3. JAR entries from dependency JARs are used instead of AOT-compiled versions
-       for protocol safety
-
-    The pre-scan approach identifies classes in dependency JARs before writing
-    any AOT classes, allowing us to skip AOT classes that would be overwritten.
+    Duplicate entries in JAR files have undefined behavior across different JVM
+    implementations and tools. The jar is assembled in a directory before it is zipped, so a
+    path can only be there once; which copy that is, when several sources have the file, is
+    the subject of test_package_jar_order.py.
     """
     setup_rule_runner(rule_runner)
     rule_runner.write_files(
@@ -1425,67 +1419,12 @@ def test_no_duplicate_entries_in_jar(rule_runner: RuleRunner) -> None:
                 f"JAR has {len(entries) - len(unique_entries)} duplicate entries: {duplicates[:10]}{'...' if len(duplicates) > 10 else ''}"
             )
 
-    # Verify both AOT and JAR classes are present (no missing coverage)
-    # Project classes from AOT (not in any JAR)
+    # Both the classes compiled here and those from the dependency JARs are present.
     myapp_classes = [e for e in unique_entries if e.startswith("myapp/")]
     assert len(myapp_classes) > 0, "Project myapp classes should be in JAR"
 
-    # Clojure classes from dependency JAR (not from AOT)
     clojure_classes = [e for e in unique_entries if e.startswith("clojure/")]
     assert len(clojure_classes) > 0, "Clojure classes should be in JAR"
-
-
-def test_third_party_classes_not_from_aot(rule_runner: RuleRunner) -> None:
-    """Verify that third-party dependency classes are included in the JAR."""
-    setup_rule_runner(rule_runner)
-    rule_runner.write_files(
-        {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "src/myapp/BUILD": dedent(
-                """\
-                clojure_source(
-                    name="core",
-                    source="core.clj",
-                    dependencies=["3rdparty/jvm:org.clojure_clojure"],
-                )
-
-                clojure_deploy_jar(
-                    name="app",
-                    main="myapp.core",
-                    dependencies=[":core"],
-                )
-                """
-            ),
-            "src/myapp/core.clj": dedent(
-                """\
-                (ns myapp.core
-                  (:require [clojure.string :as str])
-                  (:gen-class))
-
-                (defn -main [& args]
-                  (println (str/upper-case "hello")))
-                """
-            ),
-        }
-    )
-
-    target = rule_runner.get_target(Address("src/myapp", target_name="app"))
-    field_set = ClojureDeployJarFieldSet.create(target)
-
-    result = rule_runner.request(BuiltPackage, [field_set])
-    assert len(result.artifacts) == 1
-
-    with open_built_jar(rule_runner, result) as jar:
-        jar_entries = set(jar.namelist())
-
-    # Third-party Clojure classes should be present (from JAR, not AOT)
-    clojure_core_classes = [e for e in jar_entries if e.startswith("clojure/core")]
-    assert len(clojure_core_classes) > 0, "Third-party clojure.core classes should be in JAR (from dependency JAR)"
-
-    # clojure.string classes should be present
-    clojure_string_classes = [e for e in jar_entries if e.startswith("clojure/string")]
-    assert len(clojure_string_classes) > 0, "Third-party clojure.string classes should be in JAR (from dependency JAR)"
 
 
 def test_hyphenated_namespace_classes_included(rule_runner: RuleRunner) -> None:
