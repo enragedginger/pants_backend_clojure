@@ -199,8 +199,12 @@ def lockfile_entries_with_missing_links(entries: Iterable[CoursierLockfileEntry]
     """The entries whose `dependencies` lists less than their `directDependencies` lead to.
 
     `dependencies` is meant to be the whole transitive closure. Coursier 2.1.24 and older can
-    leave some of it out. An entry is under itself when its dependencies form a cycle, as
-    Clojure's do, and never lists itself; that is not counted.
+    leave some of it out.
+
+    An entry that is part of a dependency cycle (it is under itself, as each of Clojure's three
+    artifacts is) is not judged. Those versions of Coursier shorten the lists of the members of
+    a cycle, Clojure's included, so nearly every lockfile would be flagged; and what is missing
+    there is another member of the same cycle, which the direct links reach anyway.
     """
     by_coord = _by_coordinate(entries)
     short: list[_Coord] = []
@@ -212,7 +216,7 @@ def lockfile_entries_with_missing_links(entries: Iterable[CoursierLockfileEntry]
             if dependency not in reached:
                 reached.add(dependency)
                 todo.extend(_dependencies_of(by_coord, dependency, listed=False))
-        if reached - _dependencies_of(by_coord, coord, direct=False) - {coord}:
+        if coord not in reached and reached - _dependencies_of(by_coord, coord, direct=False):
             short.append(coord)
     return short
 
