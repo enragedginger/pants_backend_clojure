@@ -32,6 +32,7 @@ from pants_backend_clojure.provided_dependencies import (
     ProvidedDependencies,
     ResolveProvidedDependenciesRequest,
     lockfile_coordinates_left_out,
+    lockfile_entries_with_missing_links,
 )
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
 from pants_backend_clojure.target_types import (
@@ -491,3 +492,63 @@ def test_artifact_reached_only_through_a_provided_target_goes_with_its_dependenc
     # The same artifact reached from a kept one as well stays, with everything under it.
     entries[0] = _entry("kept", ["shared", "only"], ["shared", "only", "under-only"])
     assert lockfile_coordinates_left_out(entries, kept=[lib("kept")], roots=[], provided_only=[lib("only")]) == set()
+
+
+# ===== A lockfile whose dependency links do not add up =====
+
+
+def test_entries_that_list_less_than_their_direct_dependencies_lead_to() -> None:
+    entries = [
+        _entry("complete", ["mid"], ["mid", "leaf"]),
+        _entry("short", ["mid"], ["mid"]),
+        _entry("mid", ["leaf"]),
+        _entry("leaf", []),
+        # A cycle: each is under itself through the other, and an entry never lists itself.
+        _entry("ping", ["pong"], ["pong"]),
+        _entry("pong", ["ping"], ["ping"]),
+    ]
+
+    assert lockfile_entries_with_missing_links(entries) == [lib("short")]
+
+
+_APP_USING_KEPT_LIBRARY = {
+    "src/BUILD": dedent(
+        """\
+        clojure_source(name="core", source="myapp/core.clj")
+        clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"], provided=["3rdparty/jvm:engine"])
+        """
+    ),
+    "src/myapp/core.clj": "(ns myapp.core (:require [kept.core] [engine.core]) (:gen-class))\n",
+}
+_JARS_WITH_A_CHAIN = {"kept": ["kept/core.clj"], "mid": ["mid/core.clj"], "needed": ["needed/core.clj"], "engine": ["engine/core.clj"]}
+_CHAIN = {"kept": ["mid"], "mid": ["needed"], "engine": ["needed"]}
+
+
+def test_lockfile_with_missing_dependency_links_is_warned_about(rule_runner: RuleRunner, caplog) -> None:
+    """Coursier 2.1.24 and older write such lockfiles, and `provided` reads the links.
+
+    `kept` leads to `needed` through `mid`, but its entry lists only `mid`. `needed` is under
+    the provided `engine` too. It is kept all the same, and the lockfile is warned about, once.
+    """
+    result = left_out(
+        rule_runner,
+        {
+            **third_party(_JARS_WITH_A_CHAIN, depends_on=_CHAIN, listed_dependencies={"kept": ["mid"]}),
+            **_APP_USING_KEPT_LIBRARY,
+        },
+    )
+
+    assert set(result.coordinates) == {lib("engine")}
+    (warning,) = _warnings(caplog)
+    assert "3rdparty/jvm/default.lock" in warning
+    assert "com.example:kept" in warning
+    assert "`provided`" in warning
+    assert "v2.1.25" in warning
+
+
+def test_consistent_lockfile_is_not_warned_about(rule_runner: RuleRunner, caplog) -> None:
+    """The same project with a lockfile whose links add up, the Clojure cycle included."""
+    result = left_out(rule_runner, {**third_party(_JARS_WITH_A_CHAIN, depends_on=_CHAIN), **_APP_USING_KEPT_LIBRARY})
+
+    assert set(result.coordinates) == {lib("engine")}
+    assert _warnings(caplog) == []

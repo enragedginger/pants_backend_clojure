@@ -133,7 +133,8 @@ some dependency links are missing. Deciding what to leave out from such a lockfi
 keeping. A JAR is left out only if it is a provided artifact or under one. From each library you
 keep, the direct links are followed, never through a provided artifact; and where the lockfile's
 full list of a kept library's dependencies holds no provided artifact at all, that whole list is
-kept as well. See the README's Known Issues for pinning a newer Coursier.
+kept as well. When `provided` is used with such a lockfile, Pants warns and names it; regenerating
+it with a newer Coursier, pinned as the README's Known Issues shows, is the fix.
 
 ### AOT Compilation
 
