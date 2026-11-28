@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass, replace
 from typing import Any
 
@@ -14,11 +13,12 @@ from pants.core.goals.test import (
 from pants.core.target_types import FileSourceField
 from pants.core.util_rules.env_vars import environment_vars_subset
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
+from pants.core.util_rules.system_binaries import BashBinary
 from pants.engine.addresses import Addresses
 from pants.engine.env_vars import EnvironmentVarsRequest
-from pants.engine.fs import MergeDigests
+from pants.engine.fs import CreateDigest, FileContent, MergeDigests
 from pants.engine.internals.graph import transitive_targets
-from pants.engine.intrinsics import execute_process_with_retry, get_digest_contents, merge_digests
+from pants.engine.intrinsics import create_digest, execute_process, execute_process_with_retry, merge_digests
 from pants.engine.process import (
     InteractiveProcess,
     Process,
@@ -35,24 +35,27 @@ from pants.option.subsystem import Subsystem
 from pants.util.logging import LogLevel
 from pants.util.strutil import softwrap
 
+from pants_backend_clojure.namespace_analysis import ClojureNamespaceAnalysisRequest, analyze_clojure_namespaces
 from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureTestFieldSet,
     ClojureTestSourceField,
 )
 
-_NS_REGEX = re.compile(r"\(ns\s+(?:\^\{[^}]*\}\s+|\^[^\s]+\s+)*([a-z0-9\-_.]+)")
+# The script that runs the tests of one namespace and exits 0 if they all pass.
+#
+# The namespace is given to it as an argument, and made a symbol there. It is never written into
+# the script: a namespace is named by whoever wrote the test file, and no name, however odd, is
+# to be read as code.
+_RUNNER = "__clojure_test_runner.clj"
+_RUNNER_SOURCE = """\
+(require 'clojure.test)
 
-
-def extract_test_namespace(content: str) -> str | None:
-    """Extract the namespace name from a Clojure source file.
-
-    Handles metadata annotations between `ns` and the namespace name, e.g.:
-        (ns ^{:doc "Description"} my.namespace)
-        (ns ^:no-doc my.namespace)
-    """
-    match = _NS_REGEX.search(content)
-    return match.group(1) if match else None
+(let [test-ns (symbol (first *command-line-args*))]
+  (require test-ns)
+  (let [result (clojure.test/run-tests test-ns)]
+    (System/exit (if (clojure.test/successful? result) 0 1))))
+"""
 
 
 class ClojureTestSubsystem(Subsystem):
@@ -105,6 +108,8 @@ class ClojureTestRequest(TestRequest):
 @dataclass(frozen=True)
 class TestSetupRequest:
     field_set: ClojureTestFieldSet
+    # The namespace whose tests are to be run: see `_namespace_to_test`.
+    namespace: str
     is_debug: bool
 
 
@@ -112,6 +117,48 @@ class TestSetupRequest:
 class TestSetup:
     process: JvmProcess
     reports_dir: str
+
+
+# Awaited by the rules below, and so defined above them.
+async def _namespace_to_test(field_set: ClojureTestFieldSet) -> tuple[str, str | None]:
+    """The test file of a target, and the namespace that Clojure reads from it, if it reads one.
+
+    It comes from the analysis that every other goal has its namespaces from. For a file with
+    several `ns` forms that is the namespace the file's path stands for, and failing that the
+    first; for a `.cljc` file it is what Clojure reads, whatever ClojureScript would.
+    """
+    test_source_files = await determine_source_files(SourceFilesRequest([field_set.sources]))
+    analysis = await analyze_clojure_namespaces(ClojureNamespaceAnalysisRequest(test_source_files.snapshot), **implicitly())
+    path = test_source_files.files[0]
+    return path, analysis.namespaces.get(path)
+
+
+def _no_namespace_message(path: str) -> str:
+    only_clojurescript = (
+        " An `ns` form that only ClojureScript reads, one inside `#?(:cljs ...)`, is not one that Clojure has."
+        if path.endswith(".cljc")
+        else ""
+    )
+    return (
+        f"{path} declares no Clojure namespace, so `pants test` cannot run it: a test file is run by loading its "
+        f"namespace and running the tests defined there.{only_clojurescript}\n\n"
+        "Give the file an `ns` form, such as `(ns my.app-test (:require [clojure.test :refer [deftest is]]))`. "
+        "If the file holds no tests, it should not belong to a `clojure_tests` or `clojure_test` target.\n"
+    )
+
+
+def _report_of_no_namespace(bash: BashBinary, path: str) -> Process:
+    """A process that says the file has no namespace, and fails.
+
+    A file with no namespace is a test that failed, and not an error: an error would stop the
+    run, and the other test files have nothing to do with it. And it is a process, small as it
+    is, because Pants lists in its summary only the results that a process stands behind.
+    """
+    return Process(
+        argv=[bash.path, "-c", 'printf "%s" "$1" >&2; exit 1', "report", _no_namespace_message(path)],
+        description=f"Report that {path} declares no Clojure namespace",
+        level=LogLevel.DEBUG,
+    )
 
 
 @rule(level=LogLevel.DEBUG)
@@ -132,30 +179,6 @@ async def setup_clojure_test_for_target(
         transitive_targets(transitive_targets_request, **implicitly()),
         classpath_get(**implicitly({addresses: Addresses})),
     )
-
-    # Get test source file to parse namespace
-    test_source_files = await determine_source_files(
-        SourceFilesRequest([request.field_set.sources]),
-    )
-
-    # Extract test namespace from source file
-    test_file_path = test_source_files.files[0]
-    digest_contents = await get_digest_contents(test_source_files.snapshot.digest)
-    content = digest_contents[0].content.decode("utf-8")
-    test_namespace = extract_test_namespace(content)
-    if not test_namespace:
-        raise ValueError(
-            f"Could not find namespace declaration in {test_file_path}.\n\n"
-            f"Common causes:\n"
-            f"  - Missing or malformed (ns ...) declaration\n"
-            f"  - Namespace declaration not at the top of the file\n"
-            f"  - Invalid characters in namespace name\n\n"
-            f"Expected format: (ns my-namespace-name)\n\n"
-            f"Troubleshooting:\n"
-            f"  1. Ensure the file starts with a valid (ns ...) form\n"
-            f"  2. Check for syntax errors: pants check {request.field_set.address}\n"
-            f"  3. Verify namespace follows Clojure naming conventions\n"
-        )
 
     # Get all source files (both production and test code) and file targets concurrently
     all_source_files, file_sources = await concurrently(
@@ -178,9 +201,11 @@ async def setup_clojure_test_for_target(
         ),
     )
 
+    runner = await create_digest(CreateDigest([FileContent(_RUNNER, _RUNNER_SOURCE.encode())]))
+
     # Merge classpath JARs with all source files and file targets
     input_digest = await merge_digests(
-        MergeDigests([*classpath.digests(), all_source_files.snapshot.digest, file_sources.snapshot.digest]),
+        MergeDigests([*classpath.digests(), all_source_files.snapshot.digest, file_sources.snapshot.digest, runner]),
     )
 
     # Get environment variables: merge [test].extra_env_vars with per-target extra_env_vars
@@ -200,23 +225,14 @@ async def setup_clojure_test_for_target(
     if request.is_debug:
         extra_jvm_args.extend(jvm.debug_args)
 
-    # Clojure test runner command
-    # We'll use clojure.main to load and run tests
-    test_runner_code = (
-        "(require 'clojure.test) "
-        f"(require '{test_namespace}) "
-        f"(let [result (clojure.test/run-tests '{test_namespace})] "
-        "(System/exit (if (clojure.test/successful? result) 0 1)))"
-    )
-
     process = JvmProcess(
         jdk=jdk,
         classpath_entries=[".", *classpath.args()],
         argv=[
             *extra_jvm_args,
             "clojure.main",
-            "-e",
-            test_runner_code,
+            _RUNNER,
+            request.namespace,
         ],
         input_digest=input_digest,
         extra_env=extra_env,
@@ -239,11 +255,21 @@ async def run_clojure_test(
     test_subsystem: TestSubsystem,
     clojure_test: ClojureTestSubsystem,
     batch: ClojureTestRequest.Batch[ClojureTestFieldSet, Any],
+    bash: BashBinary,
 ) -> TestResult:
     field_set = batch.single_element
 
+    path, namespace = await _namespace_to_test(field_set)
+    if namespace is None:
+        report = await execute_process(_report_of_no_namespace(bash, path), **implicitly())
+        return TestResult.from_fallible_process_result(
+            process_results=(report,),
+            address=field_set.address,
+            output_setting=test_subsystem.output,
+        )
+
     # Setup test process
-    test_setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, is_debug=False), **implicitly())
+    test_setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, namespace, is_debug=False), **implicitly())
 
     # Convert JvmProcess to Process
     jvm_proc = test_setup.process
@@ -263,8 +289,13 @@ async def run_clojure_test(
 @rule(level=LogLevel.DEBUG)
 async def setup_clojure_test_debug_request(
     batch: ClojureTestRequest.Batch[ClojureTestFieldSet, Any],
+    bash: BashBinary,
 ) -> TestDebugRequest:
-    setup = await setup_clojure_test_for_target(TestSetupRequest(batch.single_element, is_debug=True), **implicitly())
+    field_set = batch.single_element
+    path, namespace = await _namespace_to_test(field_set)
+    if namespace is None:
+        return TestDebugRequest(InteractiveProcess.from_process(_report_of_no_namespace(bash, path)))
+    setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, namespace, is_debug=True), **implicitly())
     jvm_proc = setup.process
     process = await jvm_process(**implicitly({jvm_proc: JvmProcess}))
     # No execution-slot var for --debug: it runs a single test process in the foreground (Pants does
