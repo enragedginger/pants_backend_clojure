@@ -42,7 +42,7 @@ jobs:
         uses: pantsbuild/actions/init-pants@v10
         with:
           gha-cache-key: cache1-py3.14
-          named-caches-hash: ${{ hashFiles('3rdparty/python/*.lock', 'locks/**') }}
+          named-caches-hash: ${{ hashFiles('3rdparty/python/*.lock', 'locks/**', 'pants-plugins/pants_backend_clojure/subsystems/*.lock') }}
 
       - name: Run tests
         run: "pants test pants-plugins::"
