@@ -127,16 +127,23 @@ jvm_artifact(
 This is useful for:
 - Overriding automatic analysis results
 - Disambiguating when multiple artifacts provide the same namespace
-- Libraries that don't ship with Clojure source files
 
-### AOT-Compiled JARs
+A pattern and a required namespace match whichever of them is written with dashes:
+`packages=["my-lib.**"]` covers a require of `my_lib.core`, because both name the file
+`my_lib/core.clj`.
 
-The system supports both source JARs and AOT-compiled JARs:
+### How a JAR's namespaces are found
 
-- **Source JARs** (`.clj`, `.cljc`, `.clje`) - Namespaces are extracted by parsing the `(ns ...)` declarations
-- **AOT-compiled JARs** (only `.class` files) - Namespaces are inferred from class file paths
+A JAR provides a namespace if it has an entry at the path `require` loads that namespace from.
+For `my-lib.core` that is `my_lib/core.clj`, `my_lib/core.cljc` or, in an AOT-compiled JAR,
+`my_lib/core__init.class`. The text of the files is not read, so it does not matter how a
+library writes its `ns` form.
 
 This means it works with any Clojure library, whether it ships with source or only compiled bytecode.
+
+Entries that `require` never loads are ignored: anything under `META-INF/`, a root-level
+`project.clj` or `data_readers.clj(c)`, and any file whose path has a dot or a dash in it other
+than the extension (such as everything under `clj-kondo.exports/`).
 
 ### Ambiguous Namespaces
 
