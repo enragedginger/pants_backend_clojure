@@ -794,6 +794,9 @@ def test_provided_dependencies_excluded_from_jar(rule_runner: RuleRunner) -> Non
     api_entries = [entry for entry in jar_entries if "api/interface" in entry]
     assert len(api_entries) == 0, f"Provided dependency api.interface should NOT be in JAR, but found: {api_entries}"
 
+    # Clojure is used by the application too, not only by the provided target, so it stays.
+    assert "clojure/lang/RT.class" in jar_entries, "The Clojure runtime should be in the JAR"
+
 
 def test_provided_jvm_artifact_excluded_from_jar(rule_runner: RuleRunner) -> None:
     """Test that provided jvm_artifact (third-party) dependencies are excluded from the final JAR.
