@@ -15,7 +15,9 @@ class ClojureCheckSubsystem(Subsystem):
         Options for checking Clojure compilation via namespace loading.
 
         The check goal validates that Clojure source code compiles correctly without
-        producing artifacts. By default, it loads all namespaces to verify they compile.
+        producing artifacts. It loads each target's code: a namespace is required, and a file
+        with no `ns` form is loaded by its path. Loading runs top-level forms; see `timeout`
+        and the `skip_clojure_check` field.
         """
     )
 

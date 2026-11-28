@@ -51,6 +51,7 @@ _PROFILED = """\
 (comment
   (require '[clj-async-profiler.core :as prof])
   (import '(java.util Date))
+  (java.io.File. "profile.html")
   (prof/profile (shout "hello")))
 """
 
@@ -112,9 +113,8 @@ _NS_METADATA_SOURCE = _PROFILED.replace("(ns example.core\n", "(ns example.core\
 def test_user_config_cannot_bring_comment_blocks_back(rule_runner: RuleRunner, user_config: str | None, source: str) -> None:
     """Someone may want their comment blocks linted; that is no statement about dependencies.
 
-    `:skip-comments true` at the top of the analysis config beats the first of these. The
-    other three still brought comment blocks back; it is the `:config-in-comment
-    {:skip-comments true}` in the analysis config that beats those.
+    The analysis config sets `:skip-comments true` under `:config-in-comment`, which beats all
+    four. Set at the top level instead, it beat only the first of them.
     """
     assert _PROFILED != _NS_METADATA_SOURCE
 

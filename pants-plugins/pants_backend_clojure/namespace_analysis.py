@@ -53,7 +53,8 @@ class ClojureNamespaceAnalysisRequest:
     """Request to analyze Clojure source files for namespace metadata.
 
     Uses Snapshot instead of just Digest to preserve file paths in the analysis result.
-    clj-kondo is run in batch mode on all files at once for efficiency.
+    clj-kondo is run once on all the files of the snapshot. A caller that wants each file's
+    analysis cached on its own, as dependency inference does, makes one request per file.
     """
 
     snapshot: Snapshot  # Source files to analyze (includes paths and digest)
@@ -164,14 +165,14 @@ async def clojure_namespace_analysis_process(
     # may well set `:skip-comments false` to have comment blocks linted, which says nothing
     # about dependencies, so this does not follow their config.
     #
-    # Two settings are needed. clj-kondo decides whether to skip a comment block from the config
-    # in force inside it, which is the config so far with `:config-in-comment` merged over it.
-    # The top-level `:skip-comments true` beats the same key in the user's file, but not their
-    # `:config-in-comment`, nor a `:skip-comments false` scoped to a namespace (`:config-in-ns`,
-    # or metadata on the `ns` form), which is merged after this config. Setting it under
-    # `:config-in-comment` as well beats all of those. What can still bring comment blocks back
-    # is config scoped to a namespace that itself sets `:config-in-comment {:skip-comments
-    # false}`: it is merged after this config, and nothing here can outrank it.
+    # It is set under `:config-in-comment`, not at the top level. clj-kondo decides whether to
+    # skip a comment block from the config in force inside it, which is the config so far with
+    # `:config-in-comment` merged over it. So set there, it beats `:skip-comments false` at the
+    # top of the user's file, under their `:config-in-comment`, and scoped to a namespace
+    # (`:config-in-ns`, or metadata on the `ns` form). Set at the top level it would lose to
+    # the last two. What can still bring comment blocks back is config scoped to a namespace
+    # that itself sets `:config-in-comment {:skip-comments false}`: it is merged after this
+    # config, and nothing here can outrank it.
     return ClojureNamespaceAnalysisProcess(
         Process(
             argv=[
@@ -180,7 +181,7 @@ async def clojure_namespace_analysis_process(
                 *request.snapshot.files,
                 "--config",
                 "{:linters ^:replace {} :cljc {:features ^:replace [:clj]}"
-                " :skip-comments true :config-in-comment {:skip-comments true}"
+                " :config-in-comment {:skip-comments true}"
                 " :output {:analysis {:java-class-usages true} :format :json}}",
             ],
             input_digest=input_digest,

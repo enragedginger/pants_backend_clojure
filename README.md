@@ -42,7 +42,7 @@ Every source target belongs to one or more resolves. Suppose you have some commo
 This is all wonderful and I've felt for awhile now that it was the missing piece for large Clojure projects. So I went out and built it.
 I'm using it now. I'm incredibly happy with the results.
 
-Both first party and third party dependency inference work. After you run `pants generate-lockfiles`, Pants automatically analyzes the JARs in your lockfiles and infers third-party Clojure dependencies — no extra steps needed.
+Both first party and third party dependency inference work. After you run `pants generate-lockfiles`, Pants automatically analyzes the JARs of your `jvm_artifact` targets and infers third-party Clojure dependencies — no extra steps needed.
 
 Anyhow, back to your regularly scheduled AI generated readme doc:
 
