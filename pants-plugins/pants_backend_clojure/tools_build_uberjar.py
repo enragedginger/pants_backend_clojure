@@ -13,18 +13,19 @@ from __future__ import annotations
 
 import json
 import logging
+import signal
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
 
-from pants.engine.fs import EMPTY_DIGEST, AddPrefix, CreateDigest, Digest, FileContent, MergeDigests
-from pants.engine.intrinsics import add_prefix, create_digest, execute_process, merge_digests
+from pants.engine.fs import EMPTY_DIGEST, AddPrefix, CreateDigest, Digest, Directory, FileContent, MergeDigests, RemovePrefix
+from pants.engine.intrinsics import add_prefix, create_digest, execute_process, merge_digests, remove_prefix
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.jvm.classpath import Classpath
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
 from pants.jvm.target_types import JvmJdkField
 from pants.util.logging import LogLevel
 
-from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequest, get_tools_build_classpath
+from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequest, ToolsBuildSubsystem, get_tools_build_classpath
 
 logger = logging.getLogger(__name__)
 
@@ -92,6 +93,7 @@ def generate_build_script(
     compile_jars: tuple[str, ...] = (),
     uber_jars: tuple[str, ...] = (),
     direct_linking: bool = False,
+    compile_jvm_options: tuple[str, ...] = (),
 ) -> str:
     """Generate a tools.build script that uses Pants-provided classpaths.
 
@@ -121,6 +123,11 @@ def generate_build_script(
             sources and compiled classes come before all of them.
         direct_linking: Whether to compile with Clojure's `:direct-linking`. It holds for every
             namespace the compile reaches, not the main one alone.
+        compile_jvm_options: JVM options for the JVM that tools.build starts to compile in. That
+            JVM is not this script's, and inherits none of its options.
+
+    Everything put into the script from outside goes in as a string literal, written by
+    `json.dumps`: a namespace or a file name is never spliced in as code.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
     """
@@ -137,6 +144,7 @@ def generate_build_script(
     # Always exclude LICENSE files and META-INF/license (avoids file/dir conflicts)
     exclusion_vec = '#"^LICENSE" #"(?i)^META-INF/license"'
 
+    compile_jvm_options_vec = " ".join(json.dumps(option) for option in compile_jvm_options)
     compile_jars_vec = " ".join(json.dumps(jar) for jar in compile_jars)
     uber_jars_vec = " ".join(json.dumps(jar) for jar in uber_jars)
 
@@ -148,10 +156,13 @@ def generate_build_script(
             [clojure.pprint :as pprint]
             [clojure.string :as str]))
 
-(def class-dir "{class_dir}")
-(def uber-file "{uber_file}")
-(def main-ns '{main_ns})
-(def java-cmd "{java_cmd}")
+(def class-dir {json.dumps(class_dir)})
+(def uber-file {json.dumps(uber_file)})
+(def main-ns (symbol {json.dumps(main_ns)}))
+(def java-cmd {json.dumps(java_cmd)})
+;; For the JVM that compile-clj starts. It is a JVM of its own: what this one was started
+;; with does not reach it.
+(def compile-java-opts [{compile_jvm_options_vec}])
 (def exclusion-patterns [{exclusion_vec}])
 (def provided-namespaces [{provided_namespaces_vec}])
 (def provided-jar-namespaces [{provided_jar_namespaces_vec}])
@@ -616,6 +627,7 @@ def generate_build_script(
                          :class-dir class-dir
                          :ns-compile [main-ns]
                          :compile-opts compile-opts
+                         :java-opts compile-java-opts
                          :java-cmd java-cmd}}))
 
       ;; A source-only jar is started through clojure.main. A compiled one through the class
@@ -654,6 +666,7 @@ def generate_build_script(
 
       ;; Clean up classes directory
       (b/delete {{:path class-dir}})
+      (.mkdirs (.getParentFile (.getAbsoluteFile (io/file uber-file))))
       (println "Uberjar built:" uber-file)
       (System/exit 0))
 
@@ -668,6 +681,11 @@ def generate_build_script(
 ;; Entry point
 (uberjar nil)
 '''
+
+
+# Directories of the build's sandbox, beside `src/`, `classes/` and the rest.
+_OUTPUT_DIRECTORY = "__out"
+_TEMPORARY_DIRECTORY = "__tmp"
 
 
 @dataclass(frozen=True)
@@ -691,6 +709,7 @@ class ToolsBuildUberjarRequest:
     # classpaths was built from this repository's targets and takes precedence over these.
     third_party_jars: frozenset[str] = frozenset()
     direct_linking: bool = False  # Compile with Clojure's `:direct-linking`
+    jar_name: str = "app.jar"  # The file name to give the jar. A name only, with no directory.
     # JAR file names in the order of the classpath that other goals would run this code with.
     # See `jars_in_precedence_order`.
     jar_order: tuple[str, ...] = ()
@@ -702,13 +721,14 @@ class ToolsBuildUberjarRequest:
 class ToolsBuildUberjarResult:
     """Result of building an uberjar with tools.build."""
 
-    digest: Digest  # Contains the uberjar
-    jar_path: str  # Relative path to the JAR in the digest
+    digest: Digest  # Contains the uberjar, at its root
+    jar_path: str  # The JAR's file name in the digest
 
 
 @rule(desc="Build uberjar with tools.build", level=LogLevel.DEBUG)
 async def build_uberjar_with_tools_build(
     request: ToolsBuildUberjarRequest,
+    tools_build: ToolsBuildSubsystem,
 ) -> ToolsBuildUberjarResult:
     """Build an uberjar using tools.build with Pants-provided classpaths.
 
@@ -733,6 +753,19 @@ async def build_uberjar_with_tools_build(
         prepare_jdk_environment(**implicitly({jdk_request: JdkRequest})),
     )
 
+    # tools.build makes its working directories, and the forked compiler any temporary files,
+    # under the JVM's temporary directory. That is put inside the sandbox, so that they go when
+    # the sandbox goes, and so that the directory tools.build leaves behind and names when a
+    # compile fails is one the user can find: under the sandbox, with `--keep-sandboxes`.
+    #
+    # JVM options have two places to go, for there are two JVMs: `tools_jvm_options` for the
+    # one that runs tools.build and puts the jar together, `compile_jvm_options` for the one
+    # tools.build starts to compile in.
+    temporary_directory_option = f"-Djava.io.tmpdir={_TEMPORARY_DIRECTORY}"
+    tools_jvm_options = (temporary_directory_option,)
+    compile_jvm_options = (temporary_directory_option,)
+    timeout = tools_build.timeout
+
     # 2. Generate build script
     # tools.build's compile-clj forks a subprocess, so we need to provide the path
     # to the Java executable. In the Pants sandbox, Coursier sets up the JDK at
@@ -755,7 +788,8 @@ async def build_uberjar_with_tools_build(
         provided_namespaces=request.provided_namespaces,
         provided_jar_namespaces=request.provided_jar_namespaces,
         class_dir="classes",
-        uber_file="app.jar",
+        uber_file=f"{_OUTPUT_DIRECTORY}/{request.jar_name}",
+        compile_jvm_options=compile_jvm_options,
         aot=request.aot,
         direct_linking=request.direct_linking,
         compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
@@ -771,7 +805,7 @@ async def build_uberjar_with_tools_build(
     #   uber-libs/          <- Runtime JARs excluding provided (for packaging)
 
     build_script_digest = await create_digest(
-        CreateDigest([FileContent("build.clj", build_script.encode())]),
+        CreateDigest([FileContent("build.clj", build_script.encode()), Directory(_TEMPORARY_DIRECTORY)]),
     )
 
     # Put runtime sources under src/ (these get compiled and packaged)
@@ -826,14 +860,14 @@ async def build_uberjar_with_tools_build(
         argv=["clojure.main", "build.clj"],
         input_digest=input_digest,
         extra_immutable_input_digests=extra_immutable_input_digests,
-        output_files=("app.jar",),
+        output_files=(),
         description=f"Build uberjar for {request.main_namespace}",
-        timeout_seconds=600,
+        timeout_seconds=timeout,
         level=LogLevel.DEBUG,
         extra_env={},
-        extra_jvm_options=(),
+        extra_jvm_options=tools_jvm_options,
         extra_nailgun_keys=(),
-        output_directories=(),
+        output_directories=(_OUTPUT_DIRECTORY,),
         cache_scope=None,
         use_nailgun=False,
     )
@@ -851,6 +885,22 @@ async def build_uberjar_with_tools_build(
         if errors:
             raise ValueError("\n\n".join(errors))
         stderr = result.stderr.decode("utf-8", errors="replace")
+        # A process that runs out of time is killed, and comes back with the exit code of a
+        # SIGTERM. (A JVM that exits by itself never has a negative exit code.)
+        if timeout is not None and timeout > 0 and result.exit_code == -signal.SIGTERM:
+            raise Exception(
+                f"Building the jar for {request.main_namespace} did not finish within {timeout} seconds and was stopped.\n\n"
+                + (
+                    "Compiling loads the main namespace and every namespace it requires. A form at the top level of "
+                    "one of them probably never returns: one that starts a server, waits for input or sleeps. Such a "
+                    "form belongs inside a function that `-main` calls. "
+                    if request.aot
+                    else ""
+                )
+                + "If the build is only slow, raise `[clojure-tools-build].timeout`.\n\n"
+                f"Stdout:\n{stdout}\n\n"
+                f"Stderr:\n{stderr}\n"
+            )
         raise Exception(
             f"tools.build failed for {request.main_namespace}.\n\n"
             + (
@@ -863,8 +913,8 @@ async def build_uberjar_with_tools_build(
         )
 
     return ToolsBuildUberjarResult(
-        digest=result.output_digest,
-        jar_path="app.jar",
+        digest=await remove_prefix(RemovePrefix(result.output_digest, _OUTPUT_DIRECTORY)),
+        jar_path=request.jar_name,
     )
 
 

@@ -339,6 +339,13 @@ includes starting the JVM:
 timeout = 120  # seconds; there is no limit by default
 ```
 
+Building a `clojure_deploy_jar` has a limit of its own, ten minutes unless changed:
+
+```toml
+[clojure-tools-build]
+timeout = 1800  # seconds; the default is 600
+```
+
 ## System Requirements
 
 - **Pants**: 2.33.0+ (the plugin is tested against 2.33; if you are on an older Pants, upgrade Pants first)
