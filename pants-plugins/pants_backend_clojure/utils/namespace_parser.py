@@ -1,7 +1,7 @@
 """Utilities for Clojure namespace and file path conversions.
 
-This module provides utility functions for converting between Clojure
-namespace names and file paths.
+This module provides utility functions for going from a Clojure namespace name
+to the file paths it is loaded from.
 
 For parsing Clojure source files to extract namespaces, requires, and imports,
 use the ClojureNamespaceAnalysis rule from pants_backend_clojure.namespace_analysis,
@@ -42,55 +42,3 @@ def provides_namespace(file_path: str, namespace: str) -> bool:
     consulted; the path only has to end with the namespace's path.
     """
     return any(file_path == candidate or file_path.endswith(f"/{candidate}") for candidate in namespace_to_paths(namespace))
-
-
-def path_to_namespace(file_path: str) -> str:
-    """Convert a file path to a Clojure namespace.
-
-    Args:
-        file_path: The file path (relative or absolute).
-
-    Returns:
-        The expected namespace name for the file.
-
-    Example:
-        "example/project_a/core.clj" -> "example.project-a.core"
-
-    Note:
-        Clojure uses hyphens in namespaces for underscores in file paths.
-    """
-    # Remove .clj or .cljc extension
-    path = file_path
-    if path.endswith(".clj"):
-        path = path[:-4]
-    elif path.endswith(".cljc"):
-        path = path[:-5]
-
-    # Convert path separators to dots and underscores to hyphens
-    namespace = path.replace("/", ".").replace("_", "-")
-    return namespace
-
-
-def class_to_path(class_name: str) -> str:
-    """Convert a Java class name to its expected file path.
-
-    Args:
-        class_name: The fully-qualified Java class name.
-
-    Returns:
-        The expected file path for the class.
-
-    Examples:
-        "com.example.Foo" -> "com/example/Foo.java"
-        "java.util.HashMap" -> "java/util/HashMap.java"
-        "java.util.Map$Entry" -> "java/util/Map.java" (inner class)
-
-    Note:
-        Inner classes (containing $) are mapped to their outer class file.
-    """
-    # Handle inner classes by taking only the outer class
-    if "$" in class_name:
-        class_name = class_name.split("$")[0]
-
-    path = class_name.replace(".", "/")
-    return f"{path}.java"
