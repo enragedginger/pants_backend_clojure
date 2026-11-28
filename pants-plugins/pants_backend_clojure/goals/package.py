@@ -60,6 +60,7 @@ from pants_backend_clojure.provided_dependencies import (
     resolve_provided_dependencies,
 )
 from pants_backend_clojure.target_types import (
+    ClojureDirectLinkingField,
     ClojureMainNamespaceField,
     ClojureProvidedDependenciesField,
     ClojureSourceField,
@@ -86,6 +87,7 @@ class ClojureDeployJarFieldSet(PackageFieldSet):
 
     main: ClojureMainNamespaceField
     provided: ClojureProvidedDependenciesField
+    direct_linking: ClojureDirectLinkingField
     jdk: JvmJdkField
     resolve: JvmResolveField
     output_path: OutputPathField
@@ -404,6 +406,14 @@ async def package_clojure_deploy_jar(
     # Source-only JAR path (main="clojure.main")
     # =========================================================================
     if skip_aot:
+        if field_set.direct_linking.value:
+            logger.warning(
+                f'`direct_linking=True` has no effect on {field_set.address}: with `main="clojure.main"` the jar is '
+                "source-only and nothing is compiled, so there are no compiled calls to link. Its namespaces are "
+                "compiled when the jar runs, with the compiler options of that JVM; start it with "
+                "`-Dclojure.compiler.direct-linking=true` for direct linking there. Remove the field, or name a main "
+                "namespace to compile."
+            )
         # Nothing is compiled. The jar is the kept sources and the kept dependencies' JARs, put
         # together by the same tools.build `uber` call as a compiled jar, which merges what
         # several JARs have a file for (META-INF/services, data_readers, notices) and drops
@@ -574,6 +584,7 @@ async def package_clojure_deploy_jar(
             provided_source_digest=provided_source_digest,
             provided_namespaces=provided_namespaces,
             provided_jar_namespaces=provided_jar_namespaces,
+            direct_linking=field_set.direct_linking.value,
             jdk=field_set.jdk,
             third_party_jars=classpaths.third_party_jars,
             jar_order=classpaths.jar_order,

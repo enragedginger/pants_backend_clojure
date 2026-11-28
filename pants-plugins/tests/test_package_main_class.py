@@ -349,6 +349,39 @@ def test_source_that_does_not_compile_fails_with_the_compilers_message(rule_runn
     assert "does not define" not in message
 
 
+def test_gen_class_with_a_constructor_state_and_a_declared_method(rule_runner: RuleRunner, caplog) -> None:
+    """The fuller options of `:gen-class` compile and package, and the class has what they declare."""
+    built = _package(
+        rule_runner,
+        dedent(
+            """\
+            (ns myapp.core
+              (:gen-class
+                :name myapp.Counter
+                :init init
+                :state state
+                :constructors {[long] []}
+                :methods [[total [] long]]))
+
+            (defn -init [start]
+              [[] (atom start)])
+
+            (defn -total [this]
+              @(.state this))
+
+            (defn -main [& args]
+              ;; By reflection: the class is being made by this very namespace's compilation.
+              (let [counter (clojure.lang.Reflector/invokeConstructor (Class/forName "myapp.Counter") (object-array [41]))]
+                (println "total:" (clojure.lang.Reflector/invokeInstanceMethod counter "total" (object-array 0)))))
+            """
+        ),
+    )
+
+    assert _main_class(rule_runner, built) == "myapp.Counter"
+    assert _java_jar(rule_runner, built) == "total: 41"
+    assert _warnings(caplog) == []
+
+
 def test_main_function_made_by_a_macro_counts(rule_runner: RuleRunner) -> None:
     """The name `-main` is nowhere in the main namespace's source. The class compiled for the function is."""
     built = _package(

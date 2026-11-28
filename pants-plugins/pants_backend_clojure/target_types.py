@@ -300,6 +300,23 @@ class ClojureProvidedDependenciesField(SpecialCasedDependencies):
     )
 
 
+class ClojureDirectLinkingField(BoolField):
+    alias = "direct_linking"
+    default = False
+    help = (
+        "Compile the JAR with Clojure's direct linking (`:direct-linking true`).\n\n"
+        "A compiled call from one function to another then becomes a static call, which is faster and makes "
+        "for smaller classes. The price is that giving a var a new function at run time (`with-redefs`, "
+        "`alter-var-root`, an instrumentation library) no longer changes what compiled callers call, except "
+        "for vars marked `^:redef` or `^:dynamic`.\n\n"
+        "It applies to every namespace compiled into the JAR: your own, and those of libraries that ship as "
+        "source. Compiled code also comes to depend on the exact classes of what it calls: a `provided` Clojure "
+        "namespace has to be there compiled, not as source, where the JAR runs.\n\n"
+        "Off by default, as it is in Clojure itself. It has no meaning for a source-only JAR "
+        '(`main="clojure.main"`), where nothing is compiled.'
+    )
+
+
 class ClojureDeployJarTarget(Target):
     alias = "clojure_deploy_jar"
     core_fields = (
@@ -308,6 +325,7 @@ class ClojureDeployJarTarget(Target):
         JvmDependenciesField,
         ClojureMainNamespaceField,
         ClojureProvidedDependenciesField,
+        ClojureDirectLinkingField,
         JvmResolveField,
         JvmJdkField,
         OutputPathField,
@@ -315,8 +333,8 @@ class ClojureDeployJarTarget(Target):
     help = (
         "A Clojure application packaged as an executable JAR (uberjar).\n\n"
         "The main namespace will be AOT compiled along with all its transitive "
-        "dependencies, using direct linking for optimal performance. All dependencies "
-        "are packaged into a single JAR file that can be executed with `java -jar`.\n\n"
+        "dependencies. All dependencies are packaged into a single JAR file that can be "
+        "executed with `java -jar`. Set `direct_linking=True` to compile with direct linking.\n\n"
         "The main namespace must include (:gen-class) in its ns declaration and "
         "define a -main function.\n\n"
         "To create a source-only JAR (no AOT compilation), use 'clojure.main' as the "

@@ -91,6 +91,7 @@ def generate_build_script(
     aot: bool = True,
     compile_jars: tuple[str, ...] = (),
     uber_jars: tuple[str, ...] = (),
+    direct_linking: bool = False,
 ) -> str:
     """Generate a tools.build script that uses Pants-provided classpaths.
 
@@ -118,6 +119,8 @@ def generate_build_script(
             leaves out are not among them), in order of precedence:
             of a file that several have, the first one's copy is kept. The application's own
             sources and compiled classes come before all of them.
+        direct_linking: Whether to compile with Clojure's `:direct-linking`. It holds for every
+            namespace the compile reaches, not the main one alone.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
     """
@@ -128,6 +131,8 @@ def generate_build_script(
     provided_jar_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_jar_namespaces)
     # A source-only jar says what it is in its manifest. A compiled one has tools.build's own.
     extra_manifest = "" if aot else '"Created-By" "Pants Build System" "X-Source-Only" "true"'
+
+    compile_opts = "{:direct-linking true}" if direct_linking else "nil"
 
     # Always exclude LICENSE files and META-INF/license (avoids file/dir conflicts)
     exclusion_vec = '#"^LICENSE" #"(?i)^META-INF/license"'
@@ -151,6 +156,10 @@ def generate_build_script(
 (def provided-namespaces [{provided_namespaces_vec}])
 (def provided-jar-namespaces [{provided_jar_namespaces_vec}])
 (def aot? {"true" if aot else "false"})
+;; What compile-clj binds *compiler-options* to around the compile, in the JVM it starts. The
+;; binding is in force for everything that compile loads, so for the namespaces the main one
+;; requires as well. nil is the compiler's own defaults.
+(def compile-opts {compile_opts})
 (def extra-manifest {{{extra_manifest}}})
 ;; The JARs, in the order Pants worked out: its own before third-party ones, and within each
 ;; the order of the classpath. Nothing below lists a directory to find them: a directory
@@ -606,6 +615,7 @@ def generate_build_script(
                          :src-dirs ["src"]
                          :class-dir class-dir
                          :ns-compile [main-ns]
+                         :compile-opts compile-opts
                          :java-cmd java-cmd}}))
 
       ;; A source-only jar is started through clojure.main. A compiled one through the class
@@ -614,8 +624,17 @@ def generate_build_script(
 
         ;; The compile also wrote the classes of the provided namespaces it loaded.
         (when (and aot? (or (seq provided-namespaces) (seq provided-jar-namespaces)))
-          (println "Class files of provided namespaces left out:"
-                   (delete-provided-classes! class-dir "src" "provided-src" uber-jars)))
+          (let [left-out (delete-provided-classes! class-dir "src" "provided-src" uber-jars)]
+            (println "Class files of provided namespaces left out:" left-out)
+            ;; A direct-linked call names the class of the function called. For a provided
+            ;; namespace that was compiled here from source, that class has just been deleted.
+            (when (and (:direct-linking compile-opts) (pos? left-out))
+              (warn! "`direct_linking` is on, and " left-out " class files of provided namespaces were compiled from source "
+                     "and left out of the jar. Compiled code in the jar that calls a function of those namespaces calls "
+                     "its class by name. Where the jar runs, those namespaces therefore have to be there compiled, from "
+                     "this same source: loaded from source, their classes are not found by the jar's code "
+                     "(NoClassDefFoundError). Turn `direct_linking` off unless the place the jar runs supplies them "
+                     "compiled."))))
 
         ;; Build uberjar with runtime classpath (excludes provided deps). `uber` also merges
         ;; what several JARs have a file for: META-INF/services, data_readers, notices.
@@ -668,6 +687,7 @@ class ToolsBuildUberjarRequest:
     # The file names of the resolve's third-party JARs (the lockfile's). Every other JAR on the
     # classpaths was built from this repository's targets and takes precedence over these.
     third_party_jars: frozenset[str] = frozenset()
+    direct_linking: bool = False  # Compile with Clojure's `:direct-linking`
     # JAR file names in the order of the classpath that other goals would run this code with.
     # See `jars_in_precedence_order`.
     jar_order: tuple[str, ...] = ()
@@ -734,6 +754,7 @@ async def build_uberjar_with_tools_build(
         class_dir="classes",
         uber_file="app.jar",
         aot=request.aot,
+        direct_linking=request.direct_linking,
         compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
         uber_jars=tuple(f"uber-libs/{jar}" for jar in uber_jars),
     )
