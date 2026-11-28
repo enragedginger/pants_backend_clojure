@@ -52,20 +52,41 @@ The manifest will use `com.example.MyApp` as the Main-Class, and this class will
 - Integration with Java tools that expect specific class names
 - Multi-main-class JARs where each entry point needs a distinct class name
 
-**Format requirements:**
-- The `:gen-class :name` declaration should be on a single line for proper detection
-- Multi-line gen-class forms with complex options are supported, but ensure `:name` appears early
+The `:gen-class` is read from the source as Clojure reads it, so it can be laid out in any way,
+with the options in any order and with metadata on the names.
+
+## What Is Checked About the Main Namespace
+
+After the main namespace has compiled, its `:gen-class` is read to find the class for the
+manifest's `Main-Class`, and that class is checked. Each of these stops the build, with a
+message that names the namespace and says what to change:
+
+- **The namespace has no `:gen-class`.** Compiling it makes no class to start. A `:gen-class`
+  in a comment or in a `(comment ...)` form does not count. A top-level `(gen-class :name ...)`
+  form does, in place of the `ns` clause.
+- **The namespace does not define the main function**, and its class could do nothing but be
+  started. The function is `-main`, or `<prefix>main` where the `:gen-class` sets a `:prefix`,
+  and it is looked for in the main namespace, or in the `:impl-ns` where one is given.
+  Started, such a JAR would only stop with `my.app.core/-main not defined`.
+
+A class that is used some other way than by being started has no `-main` and needs none: a
+handler that a platform calls through an interface, for instance. So where the `:gen-class`
+has `:implements`, `:extends` or `:methods`, a missing main function is a warning and the JAR
+is built. Say so in the source and the warning goes too:
 
 ```clojure
-;; Supported - :name on same line as :gen-class
-(ns my.app.core
-  (:gen-class :name com.example.MyApp :implements [java.io.Serializable]))
-
-;; Also supported - :name on its own line immediately after :gen-class
-(ns my.app.core
+(ns my.lambda.handler
   (:gen-class
-    :name com.example.MyApp))
+    :name my.lambda.Handler
+    :implements [com.amazonaws.services.lambda.runtime.RequestStreamHandler]
+    :main false))
 ```
+
+A top-level `(gen-class ...)` form makes no `main` method unless it says `:main true`; the
+build warns when the class it would start the JAR with has none.
+
+If the source does not compile, the build stops there with the compiler's own message, and
+none of this is reached.
 
 ## Direct Linking
 

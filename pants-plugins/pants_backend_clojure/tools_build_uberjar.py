@@ -58,9 +58,31 @@ def jars_in_precedence_order(
     )
 
 
+# Lines the build script prints for the rule to pass on: a message for the user, as a Clojure
+# string on the rest of the line. A warning is logged as one. An error is why the build stopped,
+# and is the whole of what the user is told.
+SCRIPT_WARNING = "PANTS-CLOJURE-WARNING: "
+SCRIPT_ERROR = "PANTS-CLOJURE-ERROR: "
+
+
+def script_messages(stdout: str, marker: str) -> list[str]:
+    """The messages that the build script printed after `marker`, one per line of `stdout`."""
+    messages = []
+    for line in stdout.split("\n"):  # Not splitlines: a message may hold other line separators.
+        if line.startswith(marker):
+            text = line[len(marker) :]
+            try:
+                # What `pr-str` writes for a string reads as JSON: quotes, backslashes and
+                # newlines escaped the same way.
+                message = json.loads(text, strict=False)
+            except ValueError:
+                message = text
+            messages.append(message if isinstance(message, str) else text)
+    return messages
+
+
 def generate_build_script(
     main_ns: str,
-    main_class: str,
     java_cmd: str,
     provided_namespaces: tuple[str, ...] = (),
     provided_jar_namespaces: tuple[str, ...] = (),
@@ -76,13 +98,14 @@ def generate_build_script(
     1. Compiles with `compile_jars` on the classpath (all deps including provided), unless `aot` is off
     2. Packages `uber_jars`: exactly those, chosen by the caller
     3. Only compiles the main namespace - Clojure handles transitive compilation
-    4. No tools.deps resolution needed - Pants already resolved everything
+    4. Finds the class to start from the main namespace's `:gen-class`, read with Clojure's
+       reader, and checks that it can be started (see "The main class" in the script)
+    5. No tools.deps resolution needed - Pants already resolved everything
 
     The script is self-contained and only depends on tools.build being on the classpath.
 
     Args:
         main_ns: The main namespace to compile (e.g., my.app.core)
-        main_class: The main class for the manifest (e.g., my.app.core or com.example.MyApp)
         java_cmd: Path to the Java executable (tools.build forks a subprocess for AOT)
         provided_namespaces: Namespaces whose classes are left out of the final JAR, by name
             (e.g., ("api.interface",)). Dashes or underscores, either is taken.
@@ -123,7 +146,6 @@ def generate_build_script(
 (def class-dir "{class_dir}")
 (def uber-file "{uber_file}")
 (def main-ns '{main_ns})
-(def main-class '{main_class})
 (def java-cmd "{java_cmd}")
 (def exclusion-patterns [{exclusion_vec}])
 (def provided-namespaces [{provided_namespaces_vec}])
@@ -224,21 +246,29 @@ def generate_build_script(
     (resolveAlias [_ sym] sym)
     (resolveVar [_ sym] sym)))
 
-(defn read-forms
-  "The top-level forms of a source file as Clojure reads them, up to the first it cannot read."
+(defn read-all-forms
+  "The top-level forms of a source file as Clojure reads them, up to the first it cannot read,
+  and whether that was all of them."
   [file]
   (with-open [reader (java.io.PushbackReader. (io/reader file))]
     (binding [*default-data-reader-fn* (fn [_ value] value)
               *reader-resolver* lenient-resolver
               *read-eval* false]
-      (let [end (Object.)]
+      (let [end (Object.)
+            unreadable (Object.)]
         (loop [forms []]
           (let [form (try
                        (read {{:read-cond :allow :features #{{:clj}} :eof end}} reader)
-                       (catch Exception _ end))]
-            (if (identical? end form)
-              forms
-              (recur (conj forms form)))))))))
+                       (catch Exception _ unreadable))]
+            (cond
+              (identical? end form) [forms true]
+              (identical? unreadable form) [forms false]
+              :else (recur (conj forms form)))))))))
+
+(defn read-forms
+  "The top-level forms of a source file as Clojure reads them, up to the first it cannot read."
+  [file]
+  (first (read-all-forms file)))
 
 (defn named-class
   "The :name among the options of a gen-class or gen-interface, if there is one."
@@ -343,6 +373,161 @@ def generate_build_script(
         (.delete directory)))
     (count doomed)))
 
+;; ---------------------------------------------------------------------------
+;; The main class
+;;
+;; The jar's Main-Class is the class that the main namespace's :gen-class makes.
+;; Which class that is, and whether it has a main method that will find a function
+;; to call, is read from the namespace's source after it has compiled: so the
+;; source is known to be readable, and the class files are there to look at.
+;;
+;; A message for the user leaves the build as a marked line that the Pants rule
+;; picks out of this process's output: see `warn!` and `fail!`.
+;; ---------------------------------------------------------------------------
+
+(defn warn!
+  "Have Pants log a warning."
+  [& parts]
+  (println (str "{SCRIPT_WARNING}" (pr-str (apply str parts)))))
+
+(defn fail!
+  "Stop the build. The message is all that the user is told."
+  [& parts]
+  (throw (ex-info (apply str parts) {{::for-the-user true}})))
+
+(defn source-file-of
+  "The first-party source file of a namespace, kept or provided, or nil."
+  [ns-name]
+  (first (for [dir ["src" "provided-src"]
+               extension [".clj" ".cljc"]
+               :let [file (io/file dir (str (resource-path ns-name) extension))]
+               :when (.isFile file)]
+           file)))
+
+(defn options-map
+  "The options of a gen-class as gen-class takes them: in pairs, a later one replacing an earlier."
+  [options]
+  (into {{}} (map vec (partition 2 options))))
+
+(defn gen-classes
+  "The classes that the forms of a source file generate, each as its options with gen-class's
+  defaults filled in: the ns form's :gen-class clause first, then top-level gen-class forms.
+  :stated holds the options that were written out."
+  [forms]
+  (let [ns-form (first (filter #(and (seq? %) (= 'ns (first %))) forms))
+        ns-name (when (symbol? (second ns-form)) (second ns-form))
+        ;; ns takes the first :gen-class clause and gives it these defaults.
+        clause (first (filter #(and (seq? %) (= :gen-class (first %))) (rest ns-form)))
+        from-ns (when (and ns-name clause)
+                  (let [options (options-map (rest clause))]
+                    [(merge {{:name (symbol (str/replace (str ns-name) "-" "_")) :impl-ns ns-name :main true :prefix "-"}}
+                            options
+                            {{:stated (set (keys options)) :in-ns-form true}})]))
+        from-body (for [form forms
+                        :when (and (seq? form) (contains? #{{'gen-class 'clojure.core/gen-class}} (first form)))
+                        :let [options (options-map (rest form))]
+                        :when (:name options)]
+                    ;; Outside ns, gen-class looks for the functions in the current namespace
+                    ;; unless told otherwise, and makes no main method unless asked.
+                    (merge {{:impl-ns (or ns-name (:name options)) :main false :prefix "-"}}
+                           options
+                           {{:stated (set (keys options)) :in-ns-form false}}))]
+    (concat from-ns from-body)))
+
+(defn mentions?
+  "Whether the symbol occurs in the forms, anywhere but inside a (comment ...)."
+  [forms sym]
+  (let [inside? (fn [form] (and (coll? form) (not (and (seq? form) (= 'comment (first form))))))]
+    (boolean (some #(= sym %) (tree-seq inside? seq forms)))))
+
+(defn main-function-defined?
+  "Whether the function that a generated class's main method calls looks to be there.
+
+  The main method calls the var <prefix>main of the :impl-ns. A defn of it compiles to a class
+  of its own, and that class is the first thing looked for. A var made some other way, as in
+  (def -main (partial run :x)), has no such class, so the name occurring in the namespace's
+  source is taken as well. Where the source is not ours to read, or could not all be read, there
+  is no telling, and the answer is yes: a wrong no would stop a build that works."
+  [dir {{:keys [impl-ns prefix]}}]
+  (let [function (str prefix "main")
+        fn-class (str (fn-class-path (resource-path impl-ns)) "$" (clojure.lang.Compiler/munge function) ".class")
+        source (source-file-of impl-ns)]
+    (or (.isFile (io/file dir fn-class))
+        (nil? source)
+        (let [[forms all-read?] (read-all-forms source)]
+          (or (not all-read?) (mentions? forms (symbol function)))))))
+
+(defn validated-main-class
+  "The class for the manifest's Main-Class: the one the main namespace's :gen-class makes.
+  Stops the build, or warns, when the jar could not be started with it."
+  [dir main-ns]
+  (let [default (symbol (str/replace (str main-ns) "-" "_"))
+        source (source-file-of main-ns)
+        [forms all-read?] (if source (read-all-forms source) [[] false])
+        candidates (gen-classes forms)
+        ;; The class to start is one with a main method, if there is one.
+        entry (or (first (filter :main candidates)) (first candidates))
+        class-name (str (:name entry))
+        function (str (:prefix entry) "main")
+        where (if (= (str (:impl-ns entry)) (str main-ns)) "" (str " in `" (:impl-ns entry) "`"))]
+    (cond
+      ;; Nothing could be read, or not all of it: say nothing that the source may contradict.
+      (and (nil? entry) (not all-read?))
+      default
+
+      ;; No gen-class to read, yet the class a plain (:gen-class) would make is there: made by a
+      ;; gen-class inside another form (a `when`, a macro call), which is compiled all the same.
+      (and (nil? entry) (.isFile (io/file dir (str (str/replace (str default) "." "/") ".class"))))
+      default
+
+      (and (nil? entry) (mentions? forms 'gen-class))
+      (fail! "The main namespace `" main-ns "` calls `gen-class` inside another form, where the class it makes cannot be "
+             "read from the source, so the class to start the jar with is not known. Put `(:gen-class ...)` in the `ns` "
+             "form, or the `(gen-class ...)` form at the top level of " (.getName source) ".")
+
+      (nil? entry)
+      (fail! "The main namespace `" main-ns "` has no `:gen-class`, so compiling it makes no class for the jar to start.\\n\\n"
+             "Add one to its `ns` form:\\n\\n"
+             "(ns " main-ns "\\n  (:gen-class))\\n\\n"
+             "(defn -main [& args]\\n  ...)\\n\\n"
+             "Or set `main=\\"clojure.main\\"` on the target, for a jar that is not compiled ahead of time and is started "
+             "with `java -jar app.jar -m " main-ns "`.")
+
+      (not (.isFile (io/file dir (str (str/replace class-name "." "/") ".class"))))
+      (fail! "The `:gen-class` of the main namespace `" main-ns "` names the class `" class-name "`, but compiling the "
+             "namespace did not make `" (str/replace class-name "." "/") ".class`. Check that the `:gen-class` is in the "
+             "`ns` form, or is a top-level `(gen-class ...)` form, of " (.getName source) ", where the compiler acts on it.")
+
+      ;; No main method was asked for. Said in so many words, that is the user's business.
+      (not (:main entry))
+      (do
+        (when-not (contains? (:stated entry) :main)
+          (warn! "The main namespace `" main-ns "` makes the class `" class-name "` with a `(gen-class ...)` form that does "
+                 "not say `:main true`, so the class has no `main` method and the jar cannot be started with `java -jar`. "
+                 "Add `:main true` to the form, or `:main false` if the class is not meant to be started."))
+        (symbol class-name))
+
+      (main-function-defined? dir entry)
+      (symbol class-name)
+
+      ;; A class that implements or extends something is of use without being started: a
+      ;; handler that a platform calls, say. Any other can do nothing but be started.
+      (some (:stated entry) [:implements :extends :methods])
+      (do
+        (warn! "The main namespace `" main-ns "` has `:gen-class` but does not define `" function "`" where ", the function "
+               "that the `main` method of `" class-name "` calls. Started with `java -jar`, the jar would stop with \\""
+               (:impl-ns entry) "/" function " not defined\\". If the class is not meant to be started (it is used through "
+               "what it implements or extends), add `:main false` to the `:gen-class` to say so.")
+        (symbol class-name))
+
+      :else
+      (fail! "The main namespace `" main-ns "` has `:gen-class` but does not define `" function "`" where ", the function "
+             "that the `main` method of `" class-name "` calls. Started with `java -jar`, the jar would stop with \\""
+             (:impl-ns entry) "/" function " not defined\\".\\n\\n"
+             "Define it" where ":\\n\\n"
+             "(defn " function " [& args]\\n  ...)\\n\\n"
+             "If the class is not meant to be started, add `:main false` to the `:gen-class`."))))
+
 (defn uber-libs
   "The :libs for tools.build's uber: one library, whose :paths are the class directory and
   then the JARs, in order of precedence.
@@ -412,34 +597,38 @@ def generate_build_script(
                     :target-dir class-dir}})
 
       (when aot?
-      ;; AOT compile main namespace (Clojure transitively compiles all required namespaces)
-      ;; Note: compile-clj forks a subprocess, so we must provide :java-cmd
-      ;; Note: provided-src is on the compile classpath but not in :src-dirs. That keeps its
-      ;; source files out of the jar; the namespaces in it are still compiled when loaded.
-      (println "Compiling" (str main-ns "..."))
-      (b/compile-clj {{:basis compile-basis
-                       :src-dirs ["src"]
-                       :class-dir class-dir
-                       :ns-compile [main-ns]
-                       :java-cmd java-cmd}})
+        ;; AOT compile main namespace (Clojure transitively compiles all required namespaces)
+        ;; Note: compile-clj forks a subprocess, so we must provide :java-cmd
+        ;; Note: provided-src is on the compile classpath but not in :src-dirs. That keeps its
+        ;; source files out of the jar; the namespaces in it are still compiled when loaded.
+        (println "Compiling" (str main-ns "..."))
+        (b/compile-clj {{:basis compile-basis
+                         :src-dirs ["src"]
+                         :class-dir class-dir
+                         :ns-compile [main-ns]
+                         :java-cmd java-cmd}}))
 
-      ;; The compile also wrote the classes of the provided namespaces it loaded.
-      (when (or (seq provided-namespaces) (seq provided-jar-namespaces))
-        (println "Class files of provided namespaces left out:"
-                 (delete-provided-classes! class-dir "src" "provided-src" uber-jars))))
+      ;; A source-only jar is started through clojure.main. A compiled one through the class
+      ;; that the main namespace generates, found and checked now that it has compiled.
+      (let [main-class (if aot? (validated-main-class class-dir main-ns) 'clojure.main)]
 
-      ;; Build uberjar with runtime classpath (excludes provided deps). `uber` also merges
-      ;; what several JARs have a file for: META-INF/services, data_readers, notices.
-      (println "Building uberjar" (str uber-file "..."))
-      (b/uber {{:basis uber-basis
-                :class-dir no-class-dir
-                :uber-file uber-file
-                :main main-class
-                :manifest extra-manifest
-                :conflict-handlers {{"^data_readers.clj[c]?$" merge-data-readers}}
-                ;; LICENSE files only. These patterns are applied to the contents of the
-                ;; dependency JARs too, so nothing about namespaces belongs here.
-                :exclude exclusion-patterns}})
+        ;; The compile also wrote the classes of the provided namespaces it loaded.
+        (when (and aot? (or (seq provided-namespaces) (seq provided-jar-namespaces)))
+          (println "Class files of provided namespaces left out:"
+                   (delete-provided-classes! class-dir "src" "provided-src" uber-jars)))
+
+        ;; Build uberjar with runtime classpath (excludes provided deps). `uber` also merges
+        ;; what several JARs have a file for: META-INF/services, data_readers, notices.
+        (println "Building uberjar" (str uber-file "...") "Main-Class:" main-class)
+        (b/uber {{:basis uber-basis
+                  :class-dir no-class-dir
+                  :uber-file uber-file
+                  :main main-class
+                  :manifest extra-manifest
+                  :conflict-handlers {{"^data_readers.clj[c]?$" merge-data-readers}}
+                  ;; LICENSE files only. These patterns are applied to the contents of the
+                  ;; dependency JARs too, so nothing about namespaces belongs here.
+                  :exclude exclusion-patterns}}))
 
       ;; Clean up classes directory
       (b/delete {{:path class-dir}})
@@ -447,6 +636,9 @@ def generate_build_script(
       (System/exit 0))
 
     (catch Exception e
+      (when (::for-the-user (ex-data e))
+        (println (str "{SCRIPT_ERROR}" (pr-str (.getMessage e))))
+        (System/exit 2))
       (println "ERROR:" (.getMessage e))
       (.printStackTrace e)
       (System/exit 1))))
@@ -464,8 +656,7 @@ class ToolsBuildUberjarRequest:
     during AOT compilation but excluded from the final JAR.
     """
 
-    main_namespace: str  # Namespace to compile (e.g., my.app.core)
-    main_class: str  # Main class for manifest (e.g., my.app.core or com.example.MyApp)
+    main_namespace: str  # Namespace to compile (e.g., my.app.core). Its `:gen-class` says which class starts the jar.
     compile_classpath: Classpath  # All deps including provided (for AOT)
     runtime_classpath: Classpath  # Deps excluding provided (for JAR)
     source_digest: Digest  # Runtime source files to compile (stripped roots)
@@ -537,7 +728,6 @@ async def build_uberjar_with_tools_build(
     )
     build_script = generate_build_script(
         main_ns=request.main_namespace,
-        main_class=request.main_class,
         java_cmd=java_cmd,
         provided_namespaces=request.provided_namespaces,
         provided_jar_namespaces=request.provided_jar_namespaces,
@@ -627,17 +817,20 @@ async def build_uberjar_with_tools_build(
     process_obj = await jvm_process(**implicitly({process: JvmProcess}))
     result = await execute_process(process_obj, **implicitly())
 
+    stdout = result.stdout.decode("utf-8", errors="replace")
+    for warning in script_messages(stdout, SCRIPT_WARNING):
+        logger.warning(warning)
+
     if result.exit_code != 0:
-        stdout = result.stdout.decode("utf-8")
-        stderr = result.stderr.decode("utf-8")
+        # What the script found wrong and has put into words is all there is to say.
+        errors = script_messages(stdout, SCRIPT_ERROR)
+        if errors:
+            raise ValueError("\n\n".join(errors))
+        stderr = result.stderr.decode("utf-8", errors="replace")
         raise Exception(
             f"tools.build failed for {request.main_namespace}.\n\n"
             + (
-                "Common causes:\n"
-                "  - Syntax errors in namespace code\n"
-                "  - Missing dependencies\n"
-                "  - Missing (:gen-class) in main namespace\n"
-                "  - Circular namespace dependencies\n\n"
+                "Common causes:\n  - Syntax errors in namespace code\n  - Missing dependencies\n  - Circular namespace dependencies\n\n"
                 if request.aot
                 else ""
             )
