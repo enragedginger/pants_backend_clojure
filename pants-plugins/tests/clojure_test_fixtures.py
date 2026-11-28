@@ -443,6 +443,22 @@ serialized_bytes_length = 636643
 """
 
 
+def _lockfile(entries: Iterable[CoursierLockfileEntry], requirements: Iterable[str]) -> str:
+    """A lockfile as `pants generate-lockfiles` writes it: the entries, under a metadata header."""
+    metadata = JVMLockfileMetadataV1(FrozenOrderedSet(sorted(requirements)))
+    return metadata.add_header_to_lockfile(
+        CoursierResolvedLockfile(entries=tuple(entries)).to_serialized(),
+        regenerate_command="(built by tests/clojure_test_fixtures.py)",
+        delimeter="#",
+    ).decode()
+
+
+# A valid lockfile that pins nothing, for tests whose artifacts are found some other way than
+# through their JARs (a `packages` field, or Pants' own mapping of Java classes). Dependency
+# inference needs the lockfile of the resolve it works in to be readable.
+EMPTY_LOCKFILE = _lockfile([], [])
+
+
 def write_clojure_project(rule_runner: RuleRunner, files: Mapping[str, str]) -> None:
     """Write `files` plus the third-party setup nearly every Clojure test needs.
 
@@ -476,7 +492,7 @@ def open_built_jar(rule_runner: RuleRunner, built_package: BuiltPackage) -> zipf
 
 
 def local_jar_artifacts(
-    jars: Mapping[str, Iterable[str]],
+    jars: Mapping[str, Iterable[str] | bytes],
     *,
     packages: Mapping[str, list[str]] | None = None,
     resolve: str | None = None,
@@ -485,7 +501,8 @@ def local_jar_artifacts(
 ) -> dict[str, str | bytes]:
     """Files for `jvm_artifact` targets whose jars are built here, with a lockfile that pins them.
 
-    `jars` maps a target name to the entry paths of its jar. Each becomes the artifact
+    `jars` maps a target name to the entry paths of its jar, or to bytes to use as the jar
+    file as they are (for a file that is not a jar at all). Each becomes the artifact
     `com.example:<name>:1.0` at `<directory>:<name>`, declared with `jar=`, so nothing is
     downloaded. Use it when a test needs to say exactly what a jar holds, for instance two
     artifacts that ship the same namespace:
@@ -501,11 +518,14 @@ def local_jar_artifacts(
     entries = []
     files: dict[str, str | bytes] = {}
     for name, jar_entries in jars.items():
-        buffer = io.BytesIO()
-        with zipfile.ZipFile(buffer, "w") as jar:
-            for entry in jar_entries:
-                jar.writestr(entry, "")
-        content = buffer.getvalue()
+        if isinstance(jar_entries, bytes):
+            content = jar_entries
+        else:
+            buffer = io.BytesIO()
+            with zipfile.ZipFile(buffer, "w") as jar:
+                for entry in jar_entries:
+                    jar.writestr(entry, "")
+            content = buffer.getvalue()
         files[f"{directory}/{name}.jar"] = content
 
         fields = [f"name={name!r}", "group='com.example'", f"artifact={name!r}", "version='1.0'", f"jar='{name}.jar'"]
@@ -526,13 +546,6 @@ def local_jar_artifacts(
             )
         )
 
-    metadata = JVMLockfileMetadataV1(
-        FrozenOrderedSet(sorted(f"com.example:{name}:1.0,url=not_provided,jar={directory}:{name}" for name in jars))
-    )
     files[f"{directory}/BUILD"] = "".join(build_lines)
-    files[lockfile] = metadata.add_header_to_lockfile(
-        CoursierResolvedLockfile(entries=tuple(entries)).to_serialized(),
-        regenerate_command="(built by local_jar_artifacts)",
-        delimeter="#",
-    )
+    files[lockfile] = _lockfile(entries, (f"com.example:{name}:1.0,url=not_provided,jar={directory}:{name}" for name in jars))
     return files

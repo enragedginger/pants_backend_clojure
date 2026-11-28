@@ -7,8 +7,7 @@ contents is tested through inference, in test_third_party_namespace_inference.py
 from __future__ import annotations
 
 from pants.engine.addresses import Address
-from pants.util.frozendict import FrozenDict
-from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceMapping, ClojureNamespaceProviders
+from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceProviders
 
 A = Address("3rdparty/jvm", target_name="a")
 B = Address("3rdparty/jvm", target_name="b")
@@ -135,23 +134,3 @@ def test_artifact_claiming_a_namespace_twice_provides_it_once() -> None:
     found = providers(packages={"shared.core": [A], "shared.core.**": [A], "shared-core.**": [A]})
 
     assert found.addresses_for_namespace("shared.core") == (A,)
-
-
-# ===== Resolves =====
-
-
-def test_each_resolve_has_its_own_providers() -> None:
-    mapping = ClojureNamespaceMapping(
-        FrozenDict(
-            {
-                "one": providers(packages={"shared.**": [A]}, in_jars={"shared.core": [A, B]}),
-                "two": providers(in_jars={"shared.core": [B, C]}),
-            }
-        )
-    )
-
-    assert mapping.addresses_for_namespace("shared.core", "one") == (A,)
-    assert mapping.addresses_for_namespace("shared.other", "one") == (A,)
-    assert mapping.addresses_for_namespace("shared.core", "two") == (B, C)
-    assert mapping.addresses_for_namespace("shared.other", "two") == ()
-    assert mapping.addresses_for_namespace("shared.core", "no-such-resolve") == ()

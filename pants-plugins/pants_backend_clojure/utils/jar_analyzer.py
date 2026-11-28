@@ -7,10 +7,7 @@ What a JAR provides is read from its entry paths, not from the text of its sourc
 
 from __future__ import annotations
 
-import os
-import zipfile
-from dataclasses import dataclass
-from typing import IO
+from collections.abc import Iterable
 
 # How an entry that `require` can load ends: source for the JVM, or the class that loads an
 # AOT-compiled namespace.
@@ -51,31 +48,9 @@ def namespace_for_jar_entry(entry: str) -> str | None:
     return path.replace("/", ".")
 
 
-@dataclass(frozen=True)
-class JarNamespaceAnalysis:
-    """The Clojure namespaces a JAR provides.
+def namespaces_for_jar_entries(entries: Iterable[str]) -> tuple[str, ...]:
+    """The namespaces a JAR with these entry paths provides, in munged form, sorted.
 
-    Attributes:
-        namespaces: The namespaces, in munged form (see `namespace_for_jar_entry`), sorted.
+    Source and AOT-compiled namespaces both count, once each.
     """
-
-    namespaces: tuple[str, ...]
-
-
-def analyze_jar_for_namespaces(jar: str | os.PathLike[str] | IO[bytes]) -> JarNamespaceAnalysis:
-    """Find the namespaces a JAR provides, from its entry paths.
-
-    Source and AOT-compiled namespaces both count, once each. A file that is not a readable JAR
-    provides nothing.
-
-    Args:
-        jar: Path to the JAR, or a file object open on it.
-    """
-    try:
-        with zipfile.ZipFile(jar, "r") as jar_file:
-            entries = jar_file.namelist()
-    except (zipfile.BadZipFile, OSError):
-        return JarNamespaceAnalysis(namespaces=())
-
-    namespaces = {namespace for entry in entries if (namespace := namespace_for_jar_entry(entry)) is not None}
-    return JarNamespaceAnalysis(namespaces=tuple(sorted(namespaces)))
+    return tuple(sorted({namespace for entry in entries if (namespace := namespace_for_jar_entry(entry)) is not None}))

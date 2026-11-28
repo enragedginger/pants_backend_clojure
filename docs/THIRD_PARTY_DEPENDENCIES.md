@@ -81,7 +81,8 @@ Dependencies are automatically inferred!
 
 ### Architecture
 
-1. **JAR Analysis** - At build time, Pants analyzes each JAR in your lockfiles to extract Clojure namespaces
+1. **JAR Analysis** - Pants lists the contents of the JAR of each `jvm_artifact` target in the resolve of the file
+   being inferred, and works out which Clojure namespaces it holds. The result is cached per JAR, across runs
 2. **Dependency Inference** - When you build/test, Pants uses this analysis to automatically infer third-party dependencies
 
 ### Resolution Strategy
@@ -220,6 +221,21 @@ clojure_source(
 Check whether a `packages` pattern on another artifact matches the namespace. A pattern takes
 precedence over what any JAR contains, so a broad one (`clojure.**`) claims namespaces that
 belong to other libraries. Narrow it to what that artifact owns.
+
+### "The lockfile ... does not exist" or "cannot be read"
+
+Inferring the dependencies of a Clojure file needs the lockfile of that file's resolve: the
+lockfile says which JARs the resolve has. If it is missing or damaged, anything that needs the
+dependencies of a Clojure target in that resolve (`dependencies`, `peek`, `test`, `check`, ...)
+stops with an error naming the resolve and its lockfile, and
+`pants generate-lockfiles --resolve=<name>` fixes it. The lockfiles of resolves that no Clojure
+target uses are never read.
+
+### "Could not read the JAR of ..."
+
+Pants could not list the contents of one artifact's JAR, so it does not know which namespaces
+the artifact provides, and requiring one of them infers nothing. Everything else carries on.
+If the artifact does provide Clojure namespaces, name them in its `packages` field.
 
 ### When to regenerate lockfiles
 

@@ -3,7 +3,7 @@
 A class may be named in an `:import`, or by its full name where it is used, with no import at
 all. Either way the file needs whatever provides the class: a third-party artifact or a
 first-party Java target. Classes are looked up through Pants' own JVM symbol mapping, so the
-third-party artifacts here need only `jvm_artifact` targets, and the lockfile is a stub.
+third-party artifacts here need only `jvm_artifact` targets, and the lockfile pins nothing.
 """
 
 from __future__ import annotations
@@ -32,7 +32,7 @@ from pants_backend_clojure.dependency_inference import ClojureSourceDependencies
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import ClojureSourceTarget
-from tests.clojure_test_fixtures import JVM_BASE_RULES
+from tests.clojure_test_fixtures import EMPTY_LOCKFILE, JVM_BASE_RULES
 
 
 @pytest.fixture
@@ -68,7 +68,7 @@ def _artifact(name: str, group: str) -> str:
 
 _THIRD_PARTY = {
     "3rdparty/jvm/BUILD": _artifact("slf4j", "org.slf4j") + _artifact("acme", "org.acme") + _artifact("clojure", "org.clojure"),
-    "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+    "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
 }
 _SLF4J = Address("3rdparty/jvm", target_name="slf4j")
 _ACME = Address("3rdparty/jvm", target_name="acme")
@@ -91,8 +91,7 @@ def _infer(rule_runner: RuleRunner, source: str, *, extra_files: dict[str, str] 
 
 
 def _warnings(caplog) -> list[str]:
-    # The stub lockfile cannot be parsed, which the mapping rule reports; that is not about inference.
-    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and "Could not parse lockfile" not in r.getMessage()]
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
 
 
 # ===== Classes named in full, with no import =====

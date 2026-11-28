@@ -10,27 +10,34 @@ Two things say what an artifact provides:
 
 A `packages` pattern is a claim and wins outright: the JARs are consulted only for a namespace
 that no pattern matches. See `ClojureNamespaceProviders`.
+
+The mapping is built one resolve at a time, for the resolve of the target whose dependencies
+are being inferred. A resolve that no Clojure target uses is never read.
 """
 
 from __future__ import annotations
 
+import io
 import logging
-import tempfile
+import zipfile
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
-from pathlib import Path
 
+from pants.core.util_rules.system_binaries import UnzipBinary
 from pants.engine.addresses import Address
-from pants.engine.fs import PathGlobs
-from pants.engine.intrinsics import get_digest_contents, path_globs_to_digest
+from pants.engine.fs import EMPTY_DIGEST, Digest, PathGlobs
+from pants.engine.intrinsics import execute_process, get_digest_contents, path_globs_to_digest
+from pants.engine.process import Process
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import Target
 from pants.jvm.dependency_inference.artifact_mapper import AllJvmArtifactTargets
 from pants.jvm.resolve.coursier_fetch import (
     CoursierResolvedLockfile,
     coursier_fetch_one_coord,
+    get_coursier_lockfile_for_resolve,
 )
+from pants.jvm.resolve.key import CoursierResolveKey
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import (
     JvmArtifactArtifactField,
@@ -42,10 +49,14 @@ from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
 from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
-from pants_backend_clojure.utils.jar_analyzer import analyze_jar_for_namespaces
+from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
 from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
 logger = logging.getLogger(__name__)
+
+
+class ClojureLockfileError(Exception):
+    """The lockfile of a resolve that Clojure code uses is missing or cannot be read."""
 
 
 def _parse_namespace_pattern(pattern: str) -> tuple[str, bool]:
@@ -141,283 +152,159 @@ class ClojureNamespaceProviders:
         return ()
 
 
-@dataclass(frozen=True)
-class ClojureNamespaceMapping:
-    """Mapping from Clojure namespaces to the jvm_artifact targets that provide them.
+# ============================================================================
+# Listing the entries of a JAR
+# ============================================================================
 
-    Attributes:
-        providers_per_resolve: Maps resolve name -> the providers of each namespace there.
+
+@dataclass(frozen=True)
+class JarEntriesRequest:
+    """Request for the entry paths of the JAR `filename` in `digest`."""
+
+    digest: Digest
+    filename: str
+
+
+@dataclass(frozen=True)
+class JarEntries:
+    """The entry paths of a JAR, or why they could not be read."""
+
+    entries: tuple[str, ...]
+    error: str | None = None
+
+
+@rule(desc="List the entries of a JAR", level=LogLevel.DEBUG)
+async def list_jar_entries(request: JarEntriesRequest, unzip: UnzipBinary) -> JarEntries:
+    """List a JAR's entries with `unzip`, in a process, so that the list is cached like any other.
+
+    A process result is kept across pantsd restarts, keyed here by the JAR's digest, and the JAR
+    itself never has to be loaded into this Python process. A JAR is listed again only when it
+    changes.
     """
+    result = await execute_process(
+        Process(
+            # -Z1: zipinfo mode, one entry name per line and nothing else.
+            argv=[unzip.path, "-Z1", request.filename],
+            input_digest=request.digest,
+            description=f"List the entries of {request.filename}",
+            level=LogLevel.DEBUG,
+        ),
+        **implicitly(),
+    )
+    if result.exit_code == 0:
+        # One name per line. Not `splitlines`, which would also split a name at other characters.
+        return JarEntries(tuple(name for name in result.stdout.decode(errors="replace").split("\n") if name))
 
-    providers_per_resolve: FrozenDict[str, ClojureNamespaceProviders]
-
-    def addresses_for_namespace(
-        self,
-        namespace: str,
-        resolve: str,
-    ) -> tuple[Address, ...]:
-        """Look up which jvm_artifact(s) provide a given Clojure namespace.
-
-        Args:
-            namespace: The Clojure namespace to look up (e.g., "clojure.data.json").
-            resolve: The JVM resolve name (e.g., "default", "java17").
-
-        Returns:
-            Tuple of addresses that provide this namespace. Empty tuple if not found.
-            Multiple addresses indicate ambiguity - the namespace is provided by
-            multiple artifacts and needs disambiguation.
-
-        Examples:
-            >>> mapping.addresses_for_namespace("clojure.data.json", "default")
-            (Address("3rdparty/jvm", target_name="data-json"),)
-
-            >>> mapping.addresses_for_namespace("unknown.namespace", "default")
-            ()
-
-            >>> mapping.addresses_for_namespace("ring.middleware.cookies", "default")
-            # Matches if "ring.**" or "ring.middleware.**" is declared in a `packages` field
-            (Address("3rdparty/jvm", target_name="ring-core"),)
-        """
-        providers = self.providers_per_resolve.get(resolve)
-        if providers is None:
-            return ()
-        return providers.addresses_for_namespace(namespace)
+    # `unzip` also fails on a JAR with no entries, which is a valid JAR, and an `unzip` built
+    # without zipinfo mode cannot list anything. So read the file here before calling it broken.
+    # Pants does not cache a failed process, so this path is taken again after a restart.
+    contents = await get_digest_contents(request.digest)
+    try:
+        with zipfile.ZipFile(io.BytesIO(contents[0].content)) as jar:
+            return JarEntries(tuple(jar.namelist()))
+    except Exception as e:
+        # Whatever is wrong with the file, the outcome is a warning about this one artifact;
+        # it must not stop inference for the rest of the resolve.
+        return JarEntries((), error=str(e) or type(e).__name__)
 
 
 # ============================================================================
-# Third-party namespace mapping via automatic JAR analysis
+# The providers of a resolve's third-party namespaces
 # ============================================================================
 
 
 @dataclass(frozen=True)
-class ThirdPartyClojureNamespaceMappingRequest:
-    """Request to build namespace mapping for a resolve by analyzing JARs."""
+class ClojureNamespaceProvidersRequest:
+    """Request for the artifacts that provide each third-party namespace in a resolve."""
 
-    resolve_name: str
-
-
-@dataclass(frozen=True)
-class ThirdPartyClojureNamespaceMapping:
-    """Mapping of Clojure namespaces to jvm_artifact addresses for a resolve.
-
-    This is the result of analyzing all JARs in a lockfile to discover which
-    Clojure namespaces they provide.
-    """
-
-    # munged namespace -> addresses (multiple if ambiguous). See `namespace_for_jar_entry`.
-    mapping: FrozenDict[str, tuple[Address, ...]]
+    resolve: str
 
 
-# ============================================================================
-# Namespace claims via the `packages` field on jvm_artifact
-# ============================================================================
-
-
-@dataclass(frozen=True)
-class AvailableClojureArtifactPackages:
-    """The `packages` patterns declared on jvm_artifact targets.
-
-    A pattern claims the namespaces it matches for its artifact, ahead of anything found in a
-    JAR. `my.namespace.**` matches the namespace and all sub-namespaces.
-    """
-
-    # Maps (resolve, namespace_pattern) -> addresses
-    # Multiple addresses if the same pattern is declared on multiple artifacts
-    mapping: FrozenDict[tuple[str, str], tuple[Address, ...]]
-
-
-@rule(desc="Extract packages from jvm_artifact targets", level=LogLevel.DEBUG)
-async def find_clojure_artifact_packages(
-    all_jvm_artifact_tgts: AllJvmArtifactTargets,
-    jvm: JvmSubsystem,
-) -> AvailableClojureArtifactPackages:
-    """Extract packages field from jvm_artifact targets for Clojure namespace inference.
-
-    This rule collects all explicitly declared `packages` fields from jvm_artifact
-    targets. These declarations take precedence over automatic JAR analysis.
-
-    Example BUILD file:
-        jvm_artifact(
-            name="cheshire",
-            group="cheshire",
-            artifact="cheshire",
-            version="5.11.0",
-            packages=["cheshire.**"],  # Manual namespace declaration
+async def _lockfile_of(resolve: str, lockfile_path: str) -> CoursierResolvedLockfile:
+    """Load a resolve's lockfile, or raise ClojureLockfileError saying what to do about it."""
+    regenerate = f"Run `pants generate-lockfiles --resolve={resolve}` to generate it."
+    digest = await path_globs_to_digest(PathGlobs([lockfile_path]))
+    if digest == EMPTY_DIGEST:
+        raise ClojureLockfileError(
+            f"The lockfile `{lockfile_path}` of the resolve `{resolve}` does not exist. It is needed to infer "
+            f"dependencies on third-party Clojure libraries: it says which JARs the resolve has. {regenerate}"
         )
-    """
-    # Maps (resolve, namespace_pattern) -> list of addresses
-    mapping: dict[tuple[str, str], list[Address]] = {}
-
-    for tgt in all_jvm_artifact_tgts:
-        packages = tgt[JvmArtifactPackagesField].value
-        if not packages:
-            # Skip targets without explicit packages field
-            continue
-
-        resolve = tgt[JvmResolveField].normalized_value(jvm)
-
-        for package_pattern in packages:
-            key = (resolve, package_pattern)
-            if key not in mapping:
-                mapping[key] = []
-            if tgt.address not in mapping[key]:
-                mapping[key].append(tgt.address)
-
-    return AvailableClojureArtifactPackages(FrozenDict({key: tuple(addrs) for key, addrs in mapping.items()}))
+    try:
+        return await get_coursier_lockfile_for_resolve(CoursierResolveKey(resolve, lockfile_path, digest))
+    except Exception as e:
+        raise ClojureLockfileError(
+            f"The lockfile `{lockfile_path}` of the resolve `{resolve}` cannot be read ({type(e).__name__}: {e}). It is "
+            f"needed to infer dependencies on third-party Clojure libraries: it says which JARs the resolve has. {regenerate}"
+        ) from e
 
 
-@rule(desc="Analyzing JARs for Clojure namespaces", level=LogLevel.DEBUG)
-async def build_third_party_clojure_namespace_mapping(
-    request: ThirdPartyClojureNamespaceMappingRequest,
+@rule(desc="Map third-party Clojure namespaces to artifacts", level=LogLevel.DEBUG)
+async def map_third_party_clojure_namespaces(
+    request: ClojureNamespaceProvidersRequest,
     jvm: JvmSubsystem,
     all_jvm_artifact_tgts: AllJvmArtifactTargets,
-) -> ThirdPartyClojureNamespaceMapping:
-    """Build namespace mapping for a resolve by analyzing JARs from the lockfile.
+) -> ClojureNamespaceProviders:
+    """Find what provides each third-party namespace in one resolve.
 
     This rule:
-    1. Loads the lockfile for the specified resolve
-    2. Fetches all JARs (using Coursier cache)
-    3. Analyzes each JAR for Clojure namespaces
-    4. Maps discovered namespaces back to jvm_artifact targets by matching coordinates
+    1. Collects the `packages` patterns of the resolve's `jvm_artifact` targets
+    2. Loads the resolve's lockfile
+    3. Fetches the JARs of those targets (not of their undeclared dependencies, which nothing
+       could be mapped to) and lists the entries of each
+    4. Maps the namespaces the entries stand for to the targets
 
     An artifact's JAR is read whether or not the artifact sets `packages`. The field is shared
     with Java inference and is often set for one contested namespace, so it cannot be taken as
     a full list of what the artifact provides.
     """
-    # Get lockfile path for this resolve
-    lockfile_path = jvm.resolves.get(request.resolve_name)
-    if not lockfile_path:
-        logger.debug(f"No lockfile found for resolve '{request.resolve_name}'")
-        return ThirdPartyClojureNamespaceMapping(FrozenDict())
-
-    # Read the lockfile
-    try:
-        lockfile_digest = await path_globs_to_digest(PathGlobs([lockfile_path]))
-        lockfile_contents = await get_digest_contents(lockfile_digest)
-        if not lockfile_contents:
-            logger.debug(f"Lockfile at {lockfile_path} is empty")
-            return ThirdPartyClojureNamespaceMapping(FrozenDict())
-    except Exception as e:
-        logger.warning(f"Could not read lockfile at {lockfile_path}: {e}")
-        return ThirdPartyClojureNamespaceMapping(FrozenDict())
-
-    # Parse lockfile
-    try:
-        lockfile = CoursierResolvedLockfile.from_serialized(lockfile_contents[0].content)
-    except Exception as e:
-        logger.warning(f"Could not parse lockfile at {lockfile_path}: {e}")
-        return ThirdPartyClojureNamespaceMapping(FrozenDict())
-
-    if not lockfile.entries:
-        return ThirdPartyClojureNamespaceMapping(FrozenDict())
-
-    # Build (group, artifact) -> Address lookup from declared jvm_artifact targets.
-    # Lockfile entries don't carry pants_address for Coursier-resolved artifacts,
-    # so we match by Maven coordinates instead.
+    # (group, artifact) -> Address of the declared jvm_artifact targets. Lockfile entries don't
+    # carry pants_address for Coursier-resolved artifacts, so they are matched by coordinates.
     coord_to_address: dict[tuple[str, str], Address] = {}
+    packages: defaultdict[str, list[Address]] = defaultdict(list)
     resolve_artifact_tgts: list[Target] = []
     for tgt in all_jvm_artifact_tgts:
-        resolve = tgt[JvmResolveField].normalized_value(jvm)
-        if resolve != request.resolve_name:
+        if tgt[JvmResolveField].normalized_value(jvm) != request.resolve:
             continue
         resolve_artifact_tgts.append(tgt)
-        group = tgt[JvmArtifactGroupField].value
-        artifact = tgt[JvmArtifactArtifactField].value
-        coord_to_address[(group, artifact)] = tgt.address
+        coord_to_address[(tgt[JvmArtifactGroupField].value, tgt[JvmArtifactArtifactField].value)] = tgt.address
+        for pattern in tgt[JvmArtifactPackagesField].value or ():
+            packages[pattern].append(tgt.address)
+
+    lockfile_path = jvm.resolves.get(request.resolve)
+    if not lockfile_path:
+        logger.debug(f"No lockfile is configured for resolve '{request.resolve}'")
+        return ClojureNamespaceProviders.create(packages=packages, in_jars={})
+
+    lockfile = await _lockfile_of(request.resolve, lockfile_path)
 
     # Surface missing local `jar=` files with a precise error before Coursier
-    # fails deep inside pants with a cryptic IndexError. Scoped to this resolve's
-    # artifacts since this rule runs once per resolve.
+    # fails deep inside pants with a cryptic IndexError.
     await validate_local_jar_paths(resolve_artifact_tgts)
 
-    # Fetch all JARs using Coursier (uses cache)
-    classpath_entries = await concurrently(coursier_fetch_one_coord(entry, **implicitly()) for entry in lockfile.entries)
-
-    # Analyze each JAR for Clojure namespaces
-    mapping: dict[str, list[Address]] = {}
-    for entry, classpath_entry in zip(lockfile.entries, classpath_entries):
-        coord_key = (entry.coord.group, entry.coord.artifact)
-        address = coord_to_address.get(coord_key)
-        if not address:
-            # Transitive dep not declared as a jvm_artifact — skip
-            continue
-
-        # Materialize JAR to analyze it
-        try:
-            jar_contents = await get_digest_contents(classpath_entry.digest)
-            if not jar_contents:
-                continue
-
-            # Write to temp file and analyze
-            with tempfile.NamedTemporaryFile(suffix=".jar", delete=False) as tmp_jar:
-                tmp_jar.write(jar_contents[0].content)
-                tmp_jar.flush()
-                jar_path = Path(tmp_jar.name)
-
-                try:
-                    analysis = analyze_jar_for_namespaces(jar_path)
-                    for namespace in analysis.namespaces:
-                        if namespace not in mapping:
-                            mapping[namespace] = []
-                        if address not in mapping[namespace]:
-                            mapping[namespace].append(address)
-
-                finally:
-                    jar_path.unlink(missing_ok=True)
-
-        except Exception as e:
-            coord_str = f"{entry.coord.group}:{entry.coord.artifact}:{entry.coord.version}"
-            logger.debug(f"Error analyzing JAR for {coord_str}: {e}")
-            continue
-
-    return ThirdPartyClojureNamespaceMapping(FrozenDict({ns: tuple(addrs) for ns, addrs in mapping.items()}))
-
-
-# ============================================================================
-# Main mapping rule - combines `packages` claims with JAR analysis
-# ============================================================================
-
-
-@rule(desc="Build Clojure namespace mapping", level=LogLevel.DEBUG)
-async def load_clojure_namespace_mapping(
-    jvm: JvmSubsystem,
-    artifact_packages: AvailableClojureArtifactPackages,
-) -> ClojureNamespaceMapping:
-    """Build the namespace mapping of every resolve.
-
-    Each resolve gets a `ClojureNamespaceProviders` holding its `packages` patterns and the
-    namespaces found in its JARs. The patterns win; see that class for how.
-    """
-    # Get all resolve names
-    resolve_names = list(jvm.resolves.keys())
-
-    if not resolve_names:
-        return ClojureNamespaceMapping(providers_per_resolve=FrozenDict())
-
-    # Build third-party mappings for all resolves in parallel
-    third_party_mappings = await concurrently(
-        build_third_party_clojure_namespace_mapping(
-            ThirdPartyClojureNamespaceMappingRequest(resolve_name),
-            **implicitly(),
-        )
-        for resolve_name in resolve_names
+    # Only the declared artifacts: the lockfile also pins their transitive dependencies, which
+    # have no target to map a namespace to and so are not worth fetching here.
+    declared = [
+        (entry, address) for entry in lockfile.entries if (address := coord_to_address.get((entry.coord.group, entry.coord.artifact)))
+    ]
+    classpath_entries = await concurrently(coursier_fetch_one_coord(entry, **implicitly()) for entry, _ in declared)
+    all_jar_entries = await concurrently(
+        list_jar_entries(JarEntriesRequest(classpath_entry.digest, classpath_entry.filenames[0]), **implicitly())
+        for classpath_entry in classpath_entries
     )
 
-    packages_per_resolve: dict[str, dict[str, tuple[Address, ...]]] = {resolve_name: {} for resolve_name in resolve_names}
-    for (resolve, pattern), addresses in artifact_packages.mapping.items():
-        if resolve in packages_per_resolve:
-            packages_per_resolve[resolve][pattern] = addresses
+    in_jars: defaultdict[str, set[Address]] = defaultdict(set)
+    for (entry, address), jar_entries in zip(declared, all_jar_entries):
+        if jar_entries.error is not None:
+            logger.warning(
+                f"Could not read the JAR of {address} ({entry.coord.to_coord_str()}) to find the Clojure namespaces it "
+                f"provides: {jar_entries.error}. No dependency on it will be inferred from the namespaces a file "
+                "requires; if it does provide Clojure namespaces, name them in its `packages` field."
+            )
+            continue
+        for namespace in namespaces_for_jar_entries(jar_entries.entries):
+            in_jars[namespace].add(address)
 
-    return ClojureNamespaceMapping(
-        providers_per_resolve=FrozenDict(
-            {
-                resolve_name: ClojureNamespaceProviders.create(
-                    packages=packages_per_resolve[resolve_name], in_jars=third_party_mapping.mapping
-                )
-                for resolve_name, third_party_mapping in zip(resolve_names, third_party_mappings)
-            }
-        )
-    )
+    return ClojureNamespaceProviders.create(packages=packages, in_jars=in_jars)
 
 
 def rules():

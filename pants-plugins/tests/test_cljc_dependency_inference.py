@@ -24,7 +24,7 @@ from pants_backend_clojure.dependency_inference import ClojureSourceDependencies
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import ClojureSourceTarget
-from tests.clojure_test_fixtures import JVM_BASE_RULES
+from tests.clojure_test_fixtures import EMPTY_LOCKFILE, JVM_BASE_RULES
 
 
 @pytest.fixture
@@ -64,14 +64,13 @@ def _infer(rule_runner: RuleRunner, target_name: str) -> InferredDependencies:
 
 
 def _warnings(caplog) -> list[str]:
-    # The stub lockfile cannot be parsed, which the mapping rule reports; that is not about inference.
-    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and "Could not parse lockfile" not in r.getMessage()]
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
 
 
-# Artifacts found through their `packages` patterns, so the lockfile can be a stub.
+# Artifacts found through their `packages` patterns, so the lockfile need not pin anything.
 _ARTIFACTS = {
     "3rdparty/jvm/BUILD": _artifact("jvm-lib", "jvm.lib.**") + _artifact("cljs-lib", "cljs.lib.**") + _artifact("closure", "goog.**"),
-    "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+    "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
 }
 
 
