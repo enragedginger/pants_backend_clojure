@@ -192,7 +192,7 @@ def test_timeout_leaves_a_file_that_loads_in_time_alone(rule_runner: RuleRunner)
 
 
 def test_status_lines_are_plain_ascii(rule_runner: RuleRunner) -> None:
-    """Pants runs the check without a locale, and an older JVM then prints anything else as `?`.
+    """Pants runs the check without a locale, and a JVM may then print anything else as `?`.
 
     So the status of a file is said in words, at the start of a line, and not with a tick or a cross.
     """

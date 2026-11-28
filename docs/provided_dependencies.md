@@ -144,6 +144,9 @@ clojure_deploy_jar(
 Your code is still compiled against a provided target, so it has to be supplied where the JAR
 runs, exactly as a provided library has to be.
 
+A `resources` target can hold Clojure source. If it is provided and your code requires a
+namespace from it, the classes compiled from that namespace are left out with the file.
+
 One file of a `java_sources` or `resources` target can be provided by its own address
 (`src/platform/Api.java`), also when your code depends on the target by its name: the other
 files stay.
@@ -183,8 +186,8 @@ class, so providing `a.b` does not touch `a.b-client` or `a.b.impl`. A class wit
 own (`:gen-class :name`, `gen-class`, `gen-interface`) is matched to the namespace whose file
 names it. Two limits: such a class is recognised only where it is named in the `ns` form or in a
 top-level form, not inside `do` or `when` or in what a macro expands to; and the named classes of
-provided third-party JARs are not recognised at all. A class that is not recognised is judged by
-where its file lies.
+provided JARs (a library's, or a provided `resources` target's) are not recognised at all. A class
+that is not recognised is judged by where its file lies.
 
 A provided library that ships Clojure source (most do) is compiled along with your code, so its
 classes are left out in the same way: the namespaces found in the JARs that are left out count as
@@ -391,6 +394,6 @@ If AOT compilation fails with `ClassNotFoundException`:
 
 ## See Also
 
-- [Clojure Deploy JAR Documentation](./deploy_jar.md) - General deploy JAR documentation
+- [AOT Compilation and Deploy JARs](./aot_compilation.md) - General deploy JAR documentation
 - [Pants JVM Documentation](https://www.pantsbuild.org/docs/jvm-overview) - Pants JVM support
 - [Maven Dependency Scopes](https://maven.apache.org/guides/introduction/introduction-to-dependency-mechanism.html#dependency-scope) - Maven's "provided" scope

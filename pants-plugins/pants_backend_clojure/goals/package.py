@@ -115,8 +115,8 @@ def _jar_order(targets_in_order: Iterable[Address], roots: CoarsenedTargets, cla
     artifact followed by its own dependencies from the lockfile. It is the order in which a
     deploy jar takes files from JARs: see `jars_in_precedence_order`.
 
-    `classpath` cannot say it by itself. It was asked for with `roots`, every target of the
-    deploy jar, and the roots of a classpath come in an order of Pants' convenience. But its
+    `classpath` cannot say it by itself. It was asked for with `roots`, many targets of the
+    deploy jar at once, and the roots of a classpath come in an order of Pants' convenience. But its
     entries are one per root, in step with `roots`, so each target's own JARs can be picked
     out; and `targets_in_order`, from `transitive_targets`, is breadth-first with dependencies
     by address. Each target's JARs in that order is the order wanted.

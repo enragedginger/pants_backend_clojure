@@ -636,8 +636,7 @@ def test_provided_dependencies_excluded_from_jar(rule_runner: RuleRunner) -> Non
 def test_provided_jvm_artifact_excluded_from_jar(rule_runner: RuleRunner) -> None:
     """Test that provided jvm_artifact (third-party) dependencies are excluded from the final JAR.
 
-    This test specifically verifies that the JAR filename matching logic correctly
-    handles Pants/Coursier's naming convention: {group}_{artifact}_{version}.jar
+    The artifact's JAR is found by the file name its lockfile entry gives it.
     """
     setup_rule_runner(rule_runner)
     rule_runner.write_files(

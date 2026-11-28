@@ -5,7 +5,7 @@ JAR on the classpath (`...javac.jar`, `...resources.jar`), pulled in by the kept
 depends on it. Leaving it out means leaving that JAR out, and it has to be exactly that JAR:
 not one whose name merely starts the same way.
 
-Each case is built both compiled and source-only. Compiling still sees everything that is
+Most cases are built both compiled and source-only. Compiling still sees everything that is
 provided; only the jar's contents change.
 """
 
