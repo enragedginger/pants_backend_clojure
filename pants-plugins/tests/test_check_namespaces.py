@@ -34,7 +34,14 @@ def rule_runner() -> RuleRunner:
     )
 
 
-def check(rule_runner: RuleRunner, path: str, content: str, *, more_files: dict[str, str] | None = None) -> CheckResult:
+def check(
+    rule_runner: RuleRunner,
+    path: str,
+    content: str,
+    *,
+    more_files: dict[str, str] | None = None,
+    options: tuple[str, ...] = (),
+) -> CheckResult:
     """Run `check` on the file at `src/<path>`, where `src` is a source root."""
     write_clojure_project(
         rule_runner,
@@ -45,7 +52,7 @@ def check(rule_runner: RuleRunner, path: str, content: str, *, more_files: dict[
         },
     )
     rule_runner.set_options(
-        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']"],
+        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']", *options],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
     field_set = ClojureCheckFieldSet.create(rule_runner.get_target(Address("src", target_name="it")))
@@ -152,3 +159,33 @@ def test_cljc_file_whose_ns_form_is_for_clojurescript_alone(rule_runner: RuleRun
 
     assert result.exit_code == 0, result.stdout
     assert "Skipped: my/ui.cljc" in result.stdout
+
+
+# ===== A file that does not finish loading =====
+
+
+def test_file_that_blocks_when_loaded_is_stopped_by_the_timeout(rule_runner: RuleRunner) -> None:
+    """Loading a file runs its top-level forms, and one of them may never return.
+
+    With `[clojure-check].timeout` set, the check is stopped and says which target it was and
+    what can be done. The form here sleeps for ten minutes; the timeout is two seconds.
+    """
+    result = check(
+        rule_runner,
+        "my/server.clj",
+        "(ns my.server)\n\n(Thread/sleep 600000)\n",
+        options=("--clojure-check-timeout=2",),
+    )
+
+    assert result.exit_code != 0
+    assert "src:it did not finish loading within 2 seconds" in result.stderr
+    assert "[clojure-check].timeout" in result.stderr
+    assert "skip_clojure_check" in result.stderr
+
+
+def test_timeout_leaves_a_file_that_loads_in_time_alone(rule_runner: RuleRunner) -> None:
+    result = check(rule_runner, "my/app.clj", "(ns my.app)\n\n(def answer 42)\n", options=("--clojure-check-timeout=600",))
+
+    assert result.exit_code == 0, result.stdout
+    assert "Loaded: my.app" in result.stdout
+    assert "did not finish loading" not in result.stderr

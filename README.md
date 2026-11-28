@@ -327,6 +327,15 @@ clojure_source(
 All three fields can also be set on `clojure_sources` and `clojure_tests`, where they apply to
 every file the target generates.
 
+To keep a file that hangs when loaded from stopping `pants check`, set a time limit. A target
+that has not finished loading by then is stopped and reported as a failed check. The time
+includes starting the JVM:
+
+```toml
+[clojure-check]
+timeout = 120  # seconds; there is no limit by default
+```
+
 ## System Requirements
 
 - **Pants**: 2.33.0+ (the plugin is tested against 2.33; if you are on an older Pants, upgrade Pants first)
