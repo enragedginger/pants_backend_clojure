@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import pytest
+from pants.core.util_rules.external_tool import ExternalToolError
 from pants.engine.platform import Platform
 from pants.testutil.option_util import create_subsystem
 from pants_backend_clojure.subsystems.cljfmt import Cljfmt
@@ -34,7 +35,7 @@ def test_every_platform_with_a_download_has_a_known_version_and_the_other_way_ro
     for platform in Platform:
         try:
             _cljfmt().generate_url(platform)
-        except ValueError:
+        except ExternalToolError:
             continue
         with_a_url.add(platform.value)
 
@@ -43,7 +44,7 @@ def test_every_platform_with_a_download_has_a_known_version_and_the_other_way_ro
 
 def test_platform_without_a_cljfmt_binary_is_refused_and_told_why() -> None:
     """cljfmt publishes no binary for Intel Macs."""
-    with pytest.raises(ValueError) as raised:
+    with pytest.raises(ExternalToolError) as raised:
         _cljfmt().generate_url(Platform.macos_x86_64)
 
     message = str(raised.value)

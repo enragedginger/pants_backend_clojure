@@ -340,8 +340,9 @@ use_classpath = false
 ### Formatting with cljfmt
 
 `pants fmt` and `pants lint` run cljfmt with the configuration file at the root of the
-repository, if there is one: `.cljfmt.edn`, `.cljfmt.clj`, `cljfmt.edn` or `cljfmt.clj`. It
-applies to every file. A config file in a subdirectory is not used.
+repository, if there is one: `.cljfmt.edn`, or else `cljfmt.edn`. It applies to every file. A
+config file in a subdirectory is not used, nor is one outside the repository; and a config
+written as code (`.cljfmt.clj`, `cljfmt.clj`) is not read by the cljfmt binary that Pants runs.
 
 ### Skip linting/formatting/checking per target
 
