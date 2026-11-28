@@ -4,7 +4,6 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pants.core.goals.repl import ReplImplementation, ReplRequest
-from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.core.util_rules.system_binaries import BashBinary
 from pants.engine.addresses import Address, Addresses
 from pants.engine.fs import MergeDigests
@@ -22,20 +21,15 @@ from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.option.option_types import BoolOption, IntOption, StrListOption, StrOption
 from pants.option.subsystem import Subsystem
+from pants.source.source_root import SourceRootsRequest, get_source_roots
 from pants.util.logging import LogLevel
 from pants.util.strutil import softwrap
 
-from pants_backend_clojure.namespace_analysis import (
-    ClojureNamespaceAnalysisRequest,
-    analyze_clojure_namespaces,
-)
 from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureSourceTarget,
-    ClojureTestSourceField,
     ClojureTestTarget,
 )
-from pants_backend_clojure.utils.source_roots import determine_source_root
 
 # A REPL runs in the workspace (`run_in_workspace=True`), so that it sees the source files as
 # they are edited. What Pants provides for it (the JDK, the JARs of the classpath) is in another
@@ -201,58 +195,22 @@ async def _get_all_clojure_targets_in_resolve(all_targets: AllTargets, jvm: JvmS
 
 
 async def _gather_source_roots(addresses: Addresses) -> set[str]:
-    """Gather all source root directories for the given addresses.
+    """The source roots of the Clojure files that `addresses` reach.
 
-    Returns a set of source root paths that should be added to the classpath.
+    They are Pants' source roots, those of `[source]` in pants.toml, by which `test`, `check` and
+    `package` find the file of a namespace. A repository whose source roots Pants has not been
+    told of finds that out here as it does there, and a REPL does not make up for it.
+
+    No file is read to find them, and no namespace analysed: the paths of the files are known
+    from the targets.
     """
-
     trans_targets = await transitive_targets(TransitiveTargetsRequest(addresses), **implicitly())
-    source_roots = set()
-
-    # Gather source files for all Clojure targets
-    source_files_requests = []
-    clojure_targets = []
-
-    for tgt in trans_targets.closure:
-        if isinstance(tgt, ClojureSourceTarget) and tgt.has_field(ClojureSourceField):
-            source_files_requests.append(SourceFilesRequest([tgt[ClojureSourceField]]))
-            clojure_targets.append(tgt)
-        elif isinstance(tgt, ClojureTestTarget) and tgt.has_field(ClojureTestSourceField):
-            source_files_requests.append(SourceFilesRequest([tgt[ClojureTestSourceField]]))
-            clojure_targets.append(tgt)
-
-    if not source_files_requests:
+    # The source field of a test is a kind of `ClojureSourceField`, so this has the tests too.
+    files = [tgt[ClojureSourceField].file_path for tgt in trans_targets.closure if tgt.has_field(ClojureSourceField)]
+    if not files:
         return set()
-
-    all_source_files = await concurrently(determine_source_files(req) for req in source_files_requests)
-
-    # Use clj-kondo analysis to extract namespaces
-    all_analyses = await concurrently(
-        analyze_clojure_namespaces(ClojureNamespaceAnalysisRequest(sf.snapshot), **implicitly()) for sf in all_source_files
-    )
-
-    # Determine source roots from namespaces
-    for i, source_files in enumerate(all_source_files):
-        analysis = all_analyses[i]
-
-        if not source_files.files:
-            # Fallback: use target directory
-            source_roots.add(clojure_targets[i].address.spec_path or ".")
-            continue
-
-        # Get namespace from analysis
-        file_path = source_files.files[0]
-        namespace = analysis.namespaces.get(file_path)
-
-        if namespace:
-            source_root = determine_source_root(file_path, namespace)
-            if source_root:
-                source_roots.add(source_root)
-        else:
-            # Fallback: use target directory
-            source_roots.add(clojure_targets[i].address.spec_path or ".")
-
-    return source_roots
+    roots = await get_source_roots(SourceRootsRequest.for_files(files))
+    return {source_root.path for source_root in roots.path_to_root.values()}
 
 
 def _jdk_requests_for(targets: Iterable[Target]) -> tuple[JdkRequest, ...]:
@@ -398,7 +356,7 @@ async def create_clojure_repl_request(
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
-        # Source files are loaded from workspace via "." in classpath.
+        # Source files are read from the workspace, by the source roots on the classpath.
         run_in_workspace=True,
     )
 
@@ -472,7 +430,7 @@ async def create_nrepl_request(
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
-        # Source files are loaded from workspace via "." in classpath.
+        # Source files are read from the workspace, by the source roots on the classpath.
         run_in_workspace=True,
     )
 
@@ -542,7 +500,7 @@ async def create_rebel_repl_request(
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
-        # Source files are loaded from workspace via "." in classpath.
+        # Source files are read from the workspace, by the source roots on the classpath.
         run_in_workspace=True,
     )
 
