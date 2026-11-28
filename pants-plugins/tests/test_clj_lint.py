@@ -7,6 +7,7 @@ from pants.core.goals.lint import LintResult
 from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.partitions import Partitions
 from pants.engine.addresses import Address
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.jvm import classpath, jvm_common, non_jvm_dependencies
 from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
@@ -591,3 +592,26 @@ def test_linting_leaves_nothing_in_a_cache_shared_between_runs(tmp_path) -> None
     assert result.exit_code == 0, result.stdout
     # clj-kondo did have a cache to work with, in its sandbox; nothing was kept of it.
     assert not (named_caches / "clj_kondo_cache").exists()
+
+
+@pytest.mark.parametrize("args", ["--help", "--version"])
+def test_clj_kondo_that_was_made_to_print_its_usage_is_not_taken_for_a_clean_lint(rule_runner: RuleRunner, args: str) -> None:
+    """Told `--help` or `--version`, clj-kondo prints that, lints nothing and exits 0.
+
+    Reported as it stands, that would be a lint that passed. The file here has an error in it
+    that a lint would find.
+    """
+    rule_runner.write_files(
+        {
+            "BUILD": "clojure_sources()",
+            "a.clj": "(ns a)\n\n(defn f [x] x)\n\n(f 1 2)\n",
+        }
+    )
+
+    with pytest.raises(ExecutionError) as raised:
+        run_clj_kondo(rule_runner, [Address("", relative_file_path="a.clj")], extra_args=[f"--clj-kondo-args={args}"])
+
+    message = str(raised.value.wrapped_exceptions[0])
+    assert "linted nothing" in message
+    assert "[clj-kondo].args" in message
+    assert args in message

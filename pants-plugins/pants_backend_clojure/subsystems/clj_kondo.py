@@ -56,7 +56,7 @@ class CljKondo(ExternalTool):
         ),
     )
 
-    args = ArgsListOption(example="--fail-level warning --parallel")
+    args = ArgsListOption(example="--fail-level error")
 
     use_classpath = BoolOption(
         default=True,
