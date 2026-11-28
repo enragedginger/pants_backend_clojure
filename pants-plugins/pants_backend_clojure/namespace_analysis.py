@@ -65,8 +65,12 @@ class ClojureNamespaceAnalysis:
     All file paths are relative paths matching those in the input Snapshot.
     """
 
-    # Maps file path -> namespace name
+    # Maps file path -> namespace name. One name per file: the last one the file declares.
     namespaces: FrozenDict[str, str]
+    # Maps file path -> every namespace the file declares with an `ns` form, in file order. A
+    # `.cljc` file's ns form counts once, though clj-kondo reports it for clj and for cljs. A file
+    # with no `ns` form has no entry (`in-ns` is not reported by clj-kondo).
+    namespace_definitions: FrozenDict[str, tuple[str, ...]]
     # Maps file path -> tuple of required namespaces
     requires: FrozenDict[str, tuple[str, ...]]
     # Maps file path -> tuple of imported Java classes
@@ -157,6 +161,7 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
     if not request.snapshot.files:
         return ClojureNamespaceAnalysis(
             namespaces=FrozenDict({}),
+            namespace_definitions=FrozenDict({}),
             requires=FrozenDict({}),
             imports=FrozenDict({}),
         )
@@ -201,6 +206,7 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
 
     # Build result mappings using relative file paths
     namespaces: dict[str, str] = {}
+    definitions: dict[str, dict[str, None]] = {}  # per file, an insertion-ordered set of names
     requires_dict: dict[str, list[str]] = {}
     imports_dict: dict[str, list[str]] = {}
 
@@ -208,6 +214,7 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
         # clj-kondo returns paths relative to working directory
         path = ns_def["filename"]
         namespaces[path] = ns_def["name"]
+        definitions.setdefault(path, {})[ns_def["name"]] = None
 
     for ns_usage in analysis.get("namespace-usages", []):
         path = ns_usage["filename"]
@@ -220,6 +227,7 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
 
     return ClojureNamespaceAnalysis(
         namespaces=FrozenDict(namespaces),
+        namespace_definitions=FrozenDict({path: tuple(names) for path, names in definitions.items()}),
         requires=FrozenDict({k: tuple(sorted(set(v))) for k, v in requires_dict.items()}),
         imports=FrozenDict({k: tuple(sorted(set(v))) for k, v in imports_dict.items()}),
     )

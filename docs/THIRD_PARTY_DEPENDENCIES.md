@@ -88,7 +88,8 @@ Dependencies are automatically inferred!
 
 When you require a namespace, Pants follows this resolution order:
 
-1. **First-party sources** - Checks if you have a local `.clj` file for that namespace
+1. **First-party sources** - Checks whether a `.clj` or `.cljc` file in the same resolve declares that
+   namespace and sits at the path `require` loads it from (`my-app.core` in `my_app/core.clj`)
 2. **Manual `packages` field** - Checks explicit namespace declarations on `jvm_artifact` targets
 3. **Automatic JAR analysis** - Falls back to namespace mappings discovered from lockfile JARs
 4. **Not found** - If none match, no dependency is inferred (will error at runtime)
@@ -166,7 +167,7 @@ clojure_source(
 **Checklist:**
 1. Is the artifact in your lockfile? Check `3rdparty/jvm/*.lock`
 2. Have you run `pants generate-lockfiles` after adding the dependency?
-3. Is there a first-party file with the same namespace? (First-party takes precedence)
+3. Is there a first-party file in the same resolve that declares the same namespace? (First-party takes precedence)
 
 ### When to regenerate lockfiles
 
