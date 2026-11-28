@@ -29,10 +29,13 @@ from pants.engine.target import TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
 from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.compile import ClasspathEntryRequestFactory
+from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.logging import LogLevel
 
+from pants_backend_clojure import jar_entries
+from pants_backend_clojure.jar_entries import JarEntriesRequest, list_jar_entries
 from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysisRequest,
     analyze_clojure_namespaces,
@@ -51,6 +54,7 @@ from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarRequest,
     build_uberjar_with_tools_build,
 )
+from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
 
 logger = logging.getLogger(__name__)
 
@@ -389,6 +393,26 @@ X-Source-Only: true
     # Extract main class (handles :gen-class :name if present)
     main_class = extract_main_class(main_namespace, main_source_file)
 
+    # A provided library that ships source is compiled along with the application: every
+    # namespace the application loads from it gets its classes written beside the application's
+    # own. The library's JAR is left out below, and those classes have to be left out too. So
+    # the build is told which namespaces the left-out JARs hold. (The JARs are on the compile
+    # classpath, so they are fetched already; and a JAR's entries are listed once and cached.)
+    provided_jars = await concurrently(coursier_fetch_one_coord(entry, **implicitly()) for entry in provided_deps.lockfile_entries)
+    provided_jar_listings = await concurrently(
+        list_jar_entries(JarEntriesRequest(jar.digest, jar.filenames[0]), **implicitly()) for jar in provided_jars
+    )
+    for entry, listing in zip(provided_deps.lockfile_entries, provided_jar_listings):
+        if listing.error is not None:
+            logger.warning(
+                f"Could not read the provided JAR {entry.coord.to_coord_str()} to find the Clojure namespaces in it: "
+                f"{listing.error}. If the application loads namespaces from it, their compiled classes will be in "
+                f"{field_set.address}'s jar although the JAR itself is left out."
+            )
+    provided_jar_namespaces = tuple(
+        sorted({namespace for listing in provided_jar_listings for namespace in namespaces_for_jar_entries(listing.entries)})
+    )
+
     # Compute JAR prefixes for provided third-party dependencies
     # Format: "groupId_artifactId_" (matches Coursier JAR naming)
     provided_jar_prefixes = tuple(f"{group}_{artifact}_" for group, artifact in provided_deps.coordinates)
@@ -403,6 +427,7 @@ X-Source-Only: true
             source_digest=runtime_source_digest,
             provided_source_digest=provided_source_digest,
             provided_namespaces=provided_namespaces,
+            provided_jar_namespaces=provided_jar_namespaces,
             provided_jar_prefixes=provided_jar_prefixes,
             jdk=field_set.jdk,
         ),
@@ -432,5 +457,6 @@ X-Source-Only: true
 def rules():
     return [
         *collect_rules(),
+        *jar_entries.rules(),
         UnionRule(PackageFieldSet, ClojureDeployJarFieldSet),
     ]

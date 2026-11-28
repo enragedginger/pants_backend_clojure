@@ -152,6 +152,20 @@ top-level form, not inside `do` or `when` or in what a macro expands to; and the
 provided third-party JARs are not recognised at all. A class that is not recognised is judged by
 where its file lies.
 
+A provided library that ships Clojure source (most do) is compiled along with your code, so its
+classes are left out in the same way: the namespaces found in the JARs that are left out count as
+provided. The exception is a namespace that something you keep provides too, because another JAR
+bundles a copy or because you have your own file for it. Your application has that namespace
+whether or not the provided library is there, so its classes stay.
+
+One thing to know when the provided library ships source and the place your JAR runs supplies it
+as source too. Compiled code can refer to a library's classes by name: a `defrecord` that
+implements one of its protocols inline, an `instance?` check, a type hint, an `:import` of one
+of its records. Those classes exist only once the library has been loaded, and compiled code that
+names them fails with `NoClassDefFoundError` if they are not on the classpath as class files.
+Before 0.4.0 the library's compiled classes were left in the JAR by mistake, which hid this.
+Either have the library supplied compiled (as Clojure itself is), or do not provide it.
+
 ## Complete Example: Web Application
 
 Here's a complete example of a web application that uses provided dependencies:
