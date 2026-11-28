@@ -1,36 +1,32 @@
 """Clojure namespace to JVM artifact mapping.
 
-This module provides a mapping from Clojure namespaces to jvm_artifact addresses,
-enabling automatic dependency inference for third-party Clojure libraries.
+This module maps Clojure namespaces to the `jvm_artifact` targets that provide them, which is
+what lets dependency inference find third-party Clojure libraries.
 
-The mapping is built automatically by analyzing JARs from JVM lockfiles. This approach:
-- Works immediately after `pants generate-lockfiles` - no manual metadata step required
-- Analyzes actual JAR contents for accuracy
-- Is cached by Pants' rule system based on lockfile digest
+Two things say what an artifact provides:
 
-Similar to Pants' SymbolMapping for Java classes, but specifically for Clojure
-namespaces which have different semantics and file structure conventions.
+- its `packages` field, where the BUILD file states it;
+- its JAR, read from the JVM lockfile. This needs nothing beyond `pants generate-lockfiles`.
+
+A `packages` pattern is a claim and wins outright: the JARs are consulted only for a namespace
+that no pattern matches. See `ClojureNamespaceProviders`.
 """
 
 from __future__ import annotations
 
-import json
 import logging
 import tempfile
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
-from pants.engine.addresses import Address, AddressInput
-from pants.engine.fs import Digest, FileContent, PathGlobs
+from pants.engine.addresses import Address
+from pants.engine.fs import PathGlobs
 from pants.engine.intrinsics import get_digest_contents, path_globs_to_digest
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import Target
-from pants.jvm.dependency_inference.artifact_mapper import (
-    DEFAULT_SYMBOL_NAMESPACE,
-    AllJvmArtifactTargets,
-    FrozenTrieNode,
-    MutableTrieNode,
-)
+from pants.jvm.dependency_inference.artifact_mapper import AllJvmArtifactTargets
 from pants.jvm.resolve.coursier_fetch import (
     CoursierResolvedLockfile,
     coursier_fetch_one_coord,
@@ -52,22 +48,108 @@ from pants_backend_clojure.utils.namespace_parser import munge_namespace
 logger = logging.getLogger(__name__)
 
 
+def _parse_namespace_pattern(pattern: str) -> tuple[str, bool]:
+    """Parse a namespace pattern into symbol and recursive flag.
+
+    Args:
+        pattern: A namespace pattern, optionally ending with `.**`
+
+    Returns:
+        Tuple of (symbol, recursive) where symbol is the base namespace
+        and recursive indicates if the pattern includes sub-namespaces.
+
+    Examples:
+        >>> _parse_namespace_pattern("ring.core")
+        ("ring.core", False)
+        >>> _parse_namespace_pattern("ring.**")
+        ("ring", True)
+    """
+    wildcard_suffix = ".**"
+    if pattern.endswith(wildcard_suffix):
+        return pattern[: -len(wildcard_suffix)], True
+    else:
+        return pattern, False
+
+
+def _frozen(providers: Mapping[str, Iterable[Address]]) -> FrozenDict[str, tuple[Address, ...]]:
+    return FrozenDict({namespace: tuple(sorted(set(addresses))) for namespace, addresses in sorted(providers.items())})
+
+
 @dataclass(frozen=True)
-class ClojureNamespaceMapping:
-    """Mapping from Clojure namespaces to jvm_artifact addresses using a trie.
+class ClojureNamespaceProviders:
+    """The artifacts that provide each third-party namespace, in one resolve.
 
-    This mapping is built automatically by analyzing JARs in the JVM lockfiles.
-    It enables automatic dependency inference for third-party Clojure libraries.
+    There are two sources, and the first that knows a namespace answers for it:
 
-    The trie structure allows efficient pattern matching with wildcard patterns
-    like `my.namespace.**` which matches the namespace and all sub-namespaces.
+    1. `packages` patterns on `jvm_artifact` targets. A pattern is a claim: the artifact
+       provides every namespace the pattern matches, whatever any JAR holds. `ring.core` matches
+       that namespace alone; `ring.**` matches `ring` and everything under it. When patterns
+       nest, the most specific one wins, so `ring.util.**` on one artifact takes
+       `ring.util.codec` from `ring.**` on another. Artifacts that make the same claim to a
+       namespace all provide it, and the caller reports the ambiguity.
+    2. The namespaces found in the artifacts' JARs.
 
-    Attributes:
-        mapping_per_resolve: Maps resolve name -> FrozenTrieNode containing
-                            namespace -> addresses mappings.
+    Every key is a munged namespace (see `munge_namespace`): a JAR's entry paths give only that
+    form, so the patterns are brought to it and so is each namespace looked up.
     """
 
-    mapping_per_resolve: FrozenDict[str, FrozenTrieNode]
+    # From `packages` patterns without `.**`: the namespace itself.
+    claimed: FrozenDict[str, tuple[Address, ...]]
+    # From `packages` patterns with `.**`, keyed by the part before it: the namespace and all
+    # under it.
+    claimed_with_children: FrozenDict[str, tuple[Address, ...]]
+    in_jars: FrozenDict[str, tuple[Address, ...]]
+
+    @classmethod
+    def create(
+        cls,
+        *,
+        packages: Mapping[str, Iterable[Address]],
+        in_jars: Mapping[str, Iterable[Address]],
+    ) -> ClojureNamespaceProviders:
+        """Build from `packages` patterns and from namespaces found in JARs.
+
+        Args:
+            packages: `packages` pattern -> the artifacts that declare it. Patterns may be
+                written with dashes or underscores.
+            in_jars: Munged namespace -> the artifacts whose JARs hold it.
+        """
+        claimed: defaultdict[str, set[Address]] = defaultdict(set)
+        claimed_with_children: defaultdict[str, set[Address]] = defaultdict(set)
+        for pattern, addresses in packages.items():
+            symbol, recursive = _parse_namespace_pattern(pattern)
+            (claimed_with_children if recursive else claimed)[munge_namespace(symbol)].update(addresses)
+        return cls(claimed=_frozen(claimed), claimed_with_children=_frozen(claimed_with_children), in_jars=_frozen(in_jars))
+
+    def addresses_for_namespace(self, namespace: str) -> tuple[Address, ...]:
+        """The artifacts that provide `namespace`: none, one, or several if it is ambiguous."""
+        munged = munge_namespace(namespace)
+        return self._claimed_by_packages(munged) or self.in_jars.get(munged, ())
+
+    def _claimed_by_packages(self, munged: str) -> tuple[Address, ...]:
+        # Patterns that name the namespace itself are the most specific, and equally so with or
+        # without `.**`.
+        named = {*self.claimed.get(munged, ()), *self.claimed_with_children.get(munged, ())}
+        if named:
+            return tuple(sorted(named))
+        # Then the nearest ancestor claimed with `.**`.
+        ancestor = munged
+        while "." in ancestor:
+            ancestor = ancestor.rpartition(".")[0]
+            if ancestor in self.claimed_with_children:
+                return self.claimed_with_children[ancestor]
+        return ()
+
+
+@dataclass(frozen=True)
+class ClojureNamespaceMapping:
+    """Mapping from Clojure namespaces to the jvm_artifact targets that provide them.
+
+    Attributes:
+        providers_per_resolve: Maps resolve name -> the providers of each namespace there.
+    """
+
+    providers_per_resolve: FrozenDict[str, ClojureNamespaceProviders]
 
     def addresses_for_namespace(
         self,
@@ -75,10 +157,6 @@ class ClojureNamespaceMapping:
         resolve: str,
     ) -> tuple[Address, ...]:
         """Look up which jvm_artifact(s) provide a given Clojure namespace.
-
-        This method uses trie-based lookup which supports:
-        - Exact namespace matches
-        - Recursive pattern matches (e.g., `ring.**` matches `ring.core`)
 
         Args:
             namespace: The Clojure namespace to look up (e.g., "clojure.data.json").
@@ -97,27 +175,13 @@ class ClojureNamespaceMapping:
             ()
 
             >>> mapping.addresses_for_namespace("ring.middleware.cookies", "default")
-            # Matches if "ring.**" or "ring.middleware.**" is registered
+            # Matches if "ring.**" or "ring.middleware.**" is declared in a `packages` field
             (Address("3rdparty/jvm", target_name="ring-core"),)
         """
-        trie = self.mapping_per_resolve.get(resolve)
-        if not trie:
+        providers = self.providers_per_resolve.get(resolve)
+        if providers is None:
             return ()
-
-        # The trie is keyed by munged namespace: JAR entries are paths, which only give the
-        # munged form, so everything else is brought to it too.
-        # Use the trie's built-in symbol lookup which handles recursive patterns
-        matches = trie.addresses_for_symbol(munge_namespace(namespace))
-        if not matches:
-            return ()
-
-        # Flatten addresses from all namespaces (typically just DEFAULT_SYMBOL_NAMESPACE)
-        result: list[Address] = []
-        for addresses in matches.values():
-            for addr in addresses:
-                if addr not in result:
-                    result.append(addr)
-        return tuple(result)
+        return providers.addresses_for_namespace(namespace)
 
 
 # ============================================================================
@@ -145,20 +209,16 @@ class ThirdPartyClojureNamespaceMapping:
 
 
 # ============================================================================
-# Manual namespace overrides via `packages` field on jvm_artifact
+# Namespace claims via the `packages` field on jvm_artifact
 # ============================================================================
 
 
 @dataclass(frozen=True)
 class AvailableClojureArtifactPackages:
-    """Manual namespace overrides from jvm_artifact targets.
+    """The `packages` patterns declared on jvm_artifact targets.
 
-    This contains namespace patterns specified via the `packages` field on
-    jvm_artifact targets. These patterns take highest precedence for namespace
-    resolution.
-
-    The `packages` field supports glob patterns like `my.namespace.**` which
-    matches the namespace and all sub-namespaces.
+    A pattern claims the namespaces it matches for its artifact, ahead of anything found in a
+    JAR. `my.namespace.**` matches the namespace and all sub-namespaces.
     """
 
     # Maps (resolve, namespace_pattern) -> addresses
@@ -174,8 +234,7 @@ async def find_clojure_artifact_packages(
     """Extract packages field from jvm_artifact targets for Clojure namespace inference.
 
     This rule collects all explicitly declared `packages` fields from jvm_artifact
-    targets. These manual declarations take highest precedence over automatic JAR
-    analysis.
+    targets. These declarations take precedence over automatic JAR analysis.
 
     Example BUILD file:
         jvm_artifact(
@@ -220,6 +279,10 @@ async def build_third_party_clojure_namespace_mapping(
     2. Fetches all JARs (using Coursier cache)
     3. Analyzes each JAR for Clojure namespaces
     4. Maps discovered namespaces back to jvm_artifact targets by matching coordinates
+
+    An artifact's JAR is read whether or not the artifact sets `packages`. The field is shared
+    with Java inference and is often set for one contested namespace, so it cannot be taken as
+    a full list of what the artifact provides.
     """
     # Get lockfile path for this resolve
     lockfile_path = jvm.resolves.get(request.resolve_name)
@@ -251,10 +314,7 @@ async def build_third_party_clojure_namespace_mapping(
     # Build (group, artifact) -> Address lookup from declared jvm_artifact targets.
     # Lockfile entries don't carry pants_address for Coursier-resolved artifacts,
     # so we match by Maven coordinates instead.
-    # Also track which artifacts have explicit `packages` fields — those should be
-    # skipped during JAR analysis since the user has declared exactly what they own.
     coord_to_address: dict[tuple[str, str], Address] = {}
-    coords_with_explicit_packages: set[tuple[str, str]] = set()
     resolve_artifact_tgts: list[Target] = []
     for tgt in all_jvm_artifact_tgts:
         resolve = tgt[JvmResolveField].normalized_value(jvm)
@@ -264,8 +324,6 @@ async def build_third_party_clojure_namespace_mapping(
         group = tgt[JvmArtifactGroupField].value
         artifact = tgt[JvmArtifactArtifactField].value
         coord_to_address[(group, artifact)] = tgt.address
-        if tgt[JvmArtifactPackagesField].value:
-            coords_with_explicit_packages.add((group, artifact))
 
     # Surface missing local `jar=` files with a precise error before Coursier
     # fails deep inside pants with a cryptic IndexError. Scoped to this resolve's
@@ -282,9 +340,6 @@ async def build_third_party_clojure_namespace_mapping(
         address = coord_to_address.get(coord_key)
         if not address:
             # Transitive dep not declared as a jvm_artifact — skip
-            continue
-        if coord_key in coords_with_explicit_packages:
-            # User declared explicit packages — skip JAR analysis, use those instead
             continue
 
         # Materialize JAR to analyze it
@@ -319,65 +374,8 @@ async def build_third_party_clojure_namespace_mapping(
 
 
 # ============================================================================
-# Main mapping rule - combines automatic analysis with metadata files
+# Main mapping rule - combines `packages` claims with JAR analysis
 # ============================================================================
-
-
-def _namespace_matches_pattern(namespace: str, pattern: str) -> bool:
-    """Check if a namespace matches a pattern.
-
-    Supports exact matches and recursive glob patterns with `.**` suffix.
-
-    Note: This function is kept for backwards compatibility and testing.
-    The main lookup now uses trie-based matching which handles patterns natively.
-
-    Args:
-        namespace: The namespace to check (e.g., "ring.middleware.cookies")
-        pattern: The pattern to match against (e.g., "ring.middleware.**")
-
-    Returns:
-        True if the namespace matches the pattern.
-
-    Examples:
-        >>> _namespace_matches_pattern("ring.core", "ring.core")
-        True
-        >>> _namespace_matches_pattern("ring.middleware.cookies", "ring.**")
-        True
-        >>> _namespace_matches_pattern("ring.middleware.cookies", "ring.middleware.**")
-        True
-        >>> _namespace_matches_pattern("other.ns", "ring.**")
-        False
-    """
-    if pattern.endswith(".**"):
-        # Recursive glob pattern: matches the base and all sub-namespaces
-        base = pattern[:-3]  # Remove ".**"
-        return namespace == base or namespace.startswith(base + ".")
-    else:
-        # Exact match
-        return namespace == pattern
-
-
-def _parse_namespace_pattern(pattern: str) -> tuple[str, bool]:
-    """Parse a namespace pattern into symbol and recursive flag.
-
-    Args:
-        pattern: A namespace pattern, optionally ending with `.**`
-
-    Returns:
-        Tuple of (symbol, recursive) where symbol is the base namespace
-        and recursive indicates if the pattern includes sub-namespaces.
-
-    Examples:
-        >>> _parse_namespace_pattern("ring.core")
-        ("ring.core", False)
-        >>> _parse_namespace_pattern("ring.**")
-        ("ring", True)
-    """
-    wildcard_suffix = ".**"
-    if pattern.endswith(wildcard_suffix):
-        return pattern[: -len(wildcard_suffix)], True
-    else:
-        return pattern, False
 
 
 @rule(desc="Build Clojure namespace mapping", level=LogLevel.DEBUG)
@@ -385,28 +383,16 @@ async def load_clojure_namespace_mapping(
     jvm: JvmSubsystem,
     artifact_packages: AvailableClojureArtifactPackages,
 ) -> ClojureNamespaceMapping:
-    """Build Clojure namespace mapping using trie-based pattern matching.
+    """Build the namespace mapping of every resolve.
 
-    This rule combines multiple sources to build a unified namespace-to-address mapping
-    using a trie (prefix tree) structure for efficient pattern matching.
-
-    Resolution order (highest to lowest precedence):
-    1. Manual `packages` field on jvm_artifact targets
-    2. Automatic JAR analysis from lockfiles
-    3. Legacy metadata files (*_clojure_namespaces.json)
-
-    The trie structure supports:
-    - Exact namespace matches (e.g., "clojure.data.json")
-    - Recursive wildcard patterns (e.g., "ring.**" matches ring and all sub-namespaces)
-
-    Returns:
-        ClojureNamespaceMapping with trie-based namespace->address mappings per resolve.
+    Each resolve gets a `ClojureNamespaceProviders` holding its `packages` patterns and the
+    namespaces found in its JARs. The patterns win; see that class for how.
     """
     # Get all resolve names
     resolve_names = list(jvm.resolves.keys())
 
     if not resolve_names:
-        return ClojureNamespaceMapping(mapping_per_resolve=FrozenDict())
+        return ClojureNamespaceMapping(providers_per_resolve=FrozenDict())
 
     # Build third-party mappings for all resolves in parallel
     third_party_mappings = await concurrently(
@@ -417,236 +403,20 @@ async def load_clojure_namespace_mapping(
         for resolve_name in resolve_names
     )
 
-    # Also load legacy metadata files for backwards compatibility
-    legacy_mapping = await _load_legacy_metadata_files()
-
-    # Build a trie per resolve
-    tries: dict[str, MutableTrieNode] = {r: MutableTrieNode() for r in resolve_names}
-
-    # Insert entries from all sources with proper precedence
-    # We insert in reverse precedence order, so higher precedence sources
-    # can override lower precedence ones when the trie is queried
-
-    # 3. Legacy metadata files (lowest precedence)
-    for (namespace, resolve), addresses in legacy_mapping.items():
-        if resolve in tries:
-            tries[resolve].insert(
-                munge_namespace(namespace),
-                addresses,
-                first_party=False,
-                recursive=False,
-                namespace=DEFAULT_SYMBOL_NAMESPACE,
-            )
-
-    # 2. Automatic JAR analysis (its namespaces are already munged)
-    for resolve_name, third_party_mapping in zip(resolve_names, third_party_mappings):
-        for namespace, addresses in third_party_mapping.mapping.items():
-            tries[resolve_name].insert(
-                namespace,
-                addresses,
-                first_party=False,
-                recursive=False,
-                namespace=DEFAULT_SYMBOL_NAMESPACE,
-            )
-
-    # 1. Manual packages field (highest precedence)
+    packages_per_resolve: dict[str, dict[str, tuple[Address, ...]]] = {resolve_name: {} for resolve_name in resolve_names}
     for (resolve, pattern), addresses in artifact_packages.mapping.items():
-        if resolve not in tries:
-            continue
-        symbol, recursive = _parse_namespace_pattern(pattern)
-        tries[resolve].insert(
-            munge_namespace(symbol),
-            addresses,
-            first_party=False,
-            recursive=recursive,
-            namespace=DEFAULT_SYMBOL_NAMESPACE,
+        if resolve in packages_per_resolve:
+            packages_per_resolve[resolve][pattern] = addresses
+
+    return ClojureNamespaceMapping(
+        providers_per_resolve=FrozenDict(
+            {
+                resolve_name: ClojureNamespaceProviders.create(
+                    packages=packages_per_resolve[resolve_name], in_jars=third_party_mapping.mapping
+                )
+                for resolve_name, third_party_mapping in zip(resolve_names, third_party_mappings)
+            }
         )
-
-    # Freeze all tries
-    frozen_tries = FrozenDict({resolve: trie.frozen() for resolve, trie in tries.items()})
-
-    return ClojureNamespaceMapping(mapping_per_resolve=frozen_tries)
-
-
-async def _load_legacy_metadata_files() -> dict[tuple[str, str], tuple[Address, ...]]:
-    """Load legacy *_clojure_namespaces.json metadata files.
-
-    This provides backwards compatibility for users who have existing
-    *_clojure_namespaces.json metadata files in their repository.
-
-    Returns:
-        Mapping from (namespace, resolve) to tuple of addresses.
-    """
-    # Find all Clojure namespace metadata files
-    try:
-        metadata_files_digest = await path_globs_to_digest(
-            PathGlobs(["**/*_clojure_namespaces.json"]),
-        )
-        metadata_contents = await get_digest_contents(metadata_files_digest)
-    except Exception:
-        return {}
-
-    if not metadata_contents:
-        return {}
-
-    # Build mapping from metadata files
-    mapping: dict[tuple[str, str], list[Address]] = {}
-
-    for file_content in metadata_contents:
-        try:
-            metadata = _parse_metadata_file(file_content)
-
-            for coord, artifact_meta in metadata.artifacts.items():
-                address = AddressInput.parse(artifact_meta.address, description_of_origin="Clojure namespace metadata").dir_to_address()
-
-                for namespace in artifact_meta.namespaces:
-                    key = (namespace, metadata.resolve)
-                    if key not in mapping:
-                        mapping[key] = []
-                    if address not in mapping[key]:
-                        mapping[key].append(address)
-
-        except Exception as e:
-            logger.warning(f"Failed to parse Clojure namespace metadata file {file_content.path}: {e}")
-
-    return {key: tuple(addrs) for key, addrs in mapping.items()}
-
-
-# ============================================================================
-# Legacy metadata file support
-# ============================================================================
-
-
-@dataclass(frozen=True)
-class ClojureNamespaceMetadataFile:
-    """Request to load a Clojure namespace metadata file.
-
-    Attributes:
-        path: Path to the metadata JSON file (e.g., "3rdparty/jvm/default_clojure_namespaces.json").
-    """
-
-    path: str
-
-
-@dataclass(frozen=True)
-class ClojureNamespaceMetadata:
-    """Parsed contents of a Clojure namespace metadata file.
-
-    Attributes:
-        resolve: The JVM resolve name this metadata is for.
-        lockfile_hash: SHA256 hash of the lockfile when metadata was generated.
-        artifacts: Map of Maven coordinate to artifact metadata.
-    """
-
-    resolve: str
-    lockfile_hash: str
-    artifacts: dict[str, ArtifactNamespaceMetadata]
-
-
-@dataclass(frozen=True)
-class ArtifactNamespaceMetadata:
-    """Metadata about namespaces provided by a single artifact.
-
-    Attributes:
-        address: Pants address of the jvm_artifact target.
-        namespaces: Clojure namespaces provided by this artifact.
-        source: How the namespaces were determined ("jar-analysis", "manual", "heuristic").
-    """
-
-    address: str
-    namespaces: tuple[str, ...]
-    source: str = "jar-analysis"
-
-
-def _parse_metadata_file(file_content: FileContent) -> ClojureNamespaceMetadata:
-    """Parse a Clojure namespace metadata JSON file.
-
-    Args:
-        file_content: The metadata file content.
-
-    Returns:
-        Parsed ClojureNamespaceMetadata.
-
-    Raises:
-        ValueError: If the file is malformed or has invalid structure.
-    """
-    data = json.loads(file_content.content.decode("utf-8"))
-
-    # Validate required fields
-    if "resolve" not in data:
-        raise ValueError("Metadata file missing 'resolve' field")
-    if "artifacts" not in data:
-        raise ValueError("Metadata file missing 'artifacts' field")
-
-    # Parse artifact metadata
-    artifacts = {}
-    for coord, artifact_data in data["artifacts"].items():
-        if "address" not in artifact_data:
-            raise ValueError(f"Artifact {coord} missing 'address' field")
-        if "namespaces" not in artifact_data:
-            raise ValueError(f"Artifact {coord} missing 'namespaces' field")
-
-        artifacts[coord] = ArtifactNamespaceMetadata(
-            address=artifact_data["address"],
-            namespaces=tuple(artifact_data["namespaces"]),
-            source=artifact_data.get("source", "jar-analysis"),
-        )
-
-    return ClojureNamespaceMetadata(
-        resolve=data["resolve"],
-        lockfile_hash=data.get("lockfile_hash", ""),
-        artifacts=artifacts,
-    )
-
-
-def create_metadata_file_content(
-    resolve: str,
-    lockfile_path: str,
-    lockfile_digest: Digest,
-    artifact_namespaces: dict[str, tuple[str, tuple[str, ...]]],
-) -> FileContent:
-    """Create a Clojure namespace metadata file.
-
-    Args:
-        resolve: The JVM resolve name.
-        lockfile_path: Path to the lockfile this metadata is for.
-        lockfile_digest: Digest of the lockfile (for staleness detection).
-        artifact_namespaces: Map of Maven coordinate to (address, namespaces).
-
-    Returns:
-        FileContent for the metadata JSON file.
-    """
-    # Compute lockfile hash
-    lockfile_hash = f"sha256:{lockfile_digest.fingerprint}"
-
-    # Build artifacts metadata
-    artifacts = {}
-    for coord, (address, namespaces) in artifact_namespaces.items():
-        artifacts[coord] = {
-            "address": address,
-            "namespaces": list(namespaces),
-            "source": "jar-analysis",
-        }
-
-    # Build metadata structure
-    metadata = {
-        "version": "1.0",
-        "resolve": resolve,
-        "lockfile": lockfile_path,
-        "lockfile_hash": lockfile_hash,
-        "artifacts": artifacts,
-    }
-
-    # Serialize to JSON with nice formatting
-    content = json.dumps(metadata, indent=2, sort_keys=True)
-
-    # Determine output path: lockfile.lock -> lockfile_clojure_namespaces.json
-    lockfile_name = Path(lockfile_path).stem  # Remove .lock extension
-    output_path = f"{Path(lockfile_path).parent}/{lockfile_name}_clojure_namespaces.json"
-
-    return FileContent(
-        path=output_path,
-        content=content.encode("utf-8"),
     )
 
 
