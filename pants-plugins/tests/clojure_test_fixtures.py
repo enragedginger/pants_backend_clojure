@@ -5,20 +5,25 @@ This module provides common lockfiles, constants and helpers used across tests.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 
 from pants.core.goals.package import BuiltPackage
 from pants.core.util_rules import config_files, source_files, stripped_source_files, system_binaries
-from pants.engine.fs import DigestContents
+from pants.engine.fs import DigestContents, FileDigest
 from pants.engine.rules import Rule
 from pants.engine.unions import UnionRule
 from pants.jvm import classpath, jvm_common, non_jvm_dependencies
 from pants.jvm.goals import lockfile
 from pants.jvm.resolve import coursier_fetch, coursier_setup
+from pants.jvm.resolve.coordinate import Coordinate, Coordinates
+from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, CoursierResolvedLockfile
+from pants.jvm.resolve.lockfile_metadata import JVMLockfileMetadataV1
 from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
+from pants.util.ordered_set import FrozenOrderedSet
 from pants_backend_clojure import compile_clj
 from pants_backend_clojure.target_types import rules as target_types_rules
 
@@ -468,3 +473,66 @@ def open_built_jar(rule_runner: RuleRunner, built_package: BuiltPackage) -> zipf
     jar_content = next((fc.content for fc in digest_contents if fc.path == jar_path), None)
     assert jar_content is not None, f"Could not find JAR file {jar_path} in digest"
     return zipfile.ZipFile(io.BytesIO(jar_content), "r")
+
+
+def local_jar_artifacts(
+    jars: Mapping[str, Iterable[str]],
+    *,
+    packages: Mapping[str, list[str]] | None = None,
+    resolve: str | None = None,
+    directory: str = "3rdparty/jvm",
+    lockfile: str = "3rdparty/jvm/default.lock",
+) -> dict[str, str | bytes]:
+    """Files for `jvm_artifact` targets whose jars are built here, with a lockfile that pins them.
+
+    `jars` maps a target name to the entry paths of its jar. Each becomes the artifact
+    `com.example:<name>:1.0` at `<directory>:<name>`, declared with `jar=`, so nothing is
+    downloaded. Use it when a test needs to say exactly what a jar holds, for instance two
+    artifacts that ship the same namespace:
+
+        rule_runner.write_files({**local_jar_artifacts({"x": ["lib/core.clj"], "y": ["lib/core.clj"]}), ...})
+
+    `packages` gives a target its `packages` field. `resolve`, `directory` and `lockfile` place
+    the artifacts in another resolve; call once per resolve, with a directory for each.
+    """
+    packages = packages or {}
+    assert packages.keys() <= jars.keys(), f"`packages` names artifacts that are not in `jars`: {sorted(packages.keys() - jars.keys())}"
+    build_lines = []
+    entries = []
+    files: dict[str, str | bytes] = {}
+    for name, jar_entries in jars.items():
+        buffer = io.BytesIO()
+        with zipfile.ZipFile(buffer, "w") as jar:
+            for entry in jar_entries:
+                jar.writestr(entry, "")
+        content = buffer.getvalue()
+        files[f"{directory}/{name}.jar"] = content
+
+        fields = [f"name={name!r}", "group='com.example'", f"artifact={name!r}", "version='1.0'", f"jar='{name}.jar'"]
+        if name in packages:
+            fields.append(f"packages={packages[name]!r}")
+        if resolve is not None:
+            fields.append(f"resolve={resolve!r}")
+        build_lines.append(f"jvm_artifact({', '.join(fields)})\n")
+
+        entries.append(
+            CoursierLockfileEntry(
+                coord=Coordinate(group="com.example", artifact=name, version="1.0"),
+                file_name=f"com.example_{name}_1.0.jar",
+                direct_dependencies=Coordinates([]),
+                dependencies=Coordinates([]),
+                file_digest=FileDigest(hashlib.sha256(content).hexdigest(), len(content)),
+                pants_address=f"{directory}:{name}",
+            )
+        )
+
+    metadata = JVMLockfileMetadataV1(
+        FrozenOrderedSet(sorted(f"com.example:{name}:1.0,url=not_provided,jar={directory}:{name}" for name in jars))
+    )
+    files[f"{directory}/BUILD"] = "".join(build_lines)
+    files[lockfile] = metadata.add_header_to_lockfile(
+        CoursierResolvedLockfile(entries=tuple(entries)).to_serialized(),
+        regenerate_command="(built by local_jar_artifacts)",
+        delimeter="#",
+    )
+    return files

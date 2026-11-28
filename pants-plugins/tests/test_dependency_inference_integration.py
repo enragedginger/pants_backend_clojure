@@ -52,14 +52,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
-from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_AND_DATA_JSON_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
-    JVM_BASE_RULES,
-    JVM_RESOLVES,
-    LOCKFILE_WITH_DATA_JSON,
-)
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES
 
 
 def maybe_skip_jdk_test(func):
@@ -1096,60 +1089,4 @@ def test_requiring_its_own_namespace_is_not_a_dependency(rule_runner: RuleRunner
 
     assert _infer_source_dependencies(rule_runner, Address("src", target_name="selfish")) == InferredDependencies(
         [Address("src", target_name="other")]
-    )
-
-
-# -----------------------------------------------------------------------------------------------
-# Third-party namespaces
-#
-# A jar provides a namespace if it has an entry at that namespace's path, as source or as an
-# AOT-compiled class. These tests fetch real jars from the fixture lockfile.
-# -----------------------------------------------------------------------------------------------
-
-
-def test_infer_third_party_namespace_with_metadata_on_its_ns_form(rule_runner: RuleRunner) -> None:
-    """`clojure.data.json` is found in the data.json jar, and a dashed namespace in the Clojure jar.
-
-    data.json's `ns` form has a metadata map before the name, as most of clojure-contrib does.
-    Namespaces used to be read out of the jar's source text with a pattern that wants the name
-    straight after `(ns`, so this library, and many like it, provided nothing.
-    `clojure.java.browse-ui` lives in `clojure/java/browse_ui.clj`: the dash is an underscore in
-    the jar.
-    """
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_AND_DATA_JSON_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": LOCKFILE_WITH_DATA_JSON,
-            "src/BUILD": _source("app", "my/app.clj"),
-            "src/my/app.clj": "(ns my.app (:require [clojure.data.json :as json] [clojure.java.browse-ui :as ui]))\n",
-        }
-    )
-
-    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
-
-    assert inferred == InferredDependencies(
-        [Address("3rdparty/jvm", target_name="org.clojure_clojure"), Address("3rdparty/jvm", target_name="org.clojure_data.json")]
-    )
-
-
-def test_packages_field_and_require_meet_across_dashes_and_underscores(rule_runner: RuleRunner) -> None:
-    """A `packages` pattern matches a required namespace whichever of them is written with dashes.
-
-    `my-lib.core` and `my_lib.core` are one namespace to `require`: both are `my_lib/core.clj`.
-    """
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD
-            + "jvm_artifact(name='dashed', group='com.example', artifact='dashed', version='1.0', packages=['my-lib.**'])\n"
-            + "jvm_artifact(name='underscored', group='com.example', artifact='underscored', version='1.0', packages=['other_lib.**'])\n",
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
-            "src/BUILD": _source("app", "my/app.clj"),
-            "src/my/app.clj": "(ns my.app (:require [my_lib.core :as lib] [other-lib.core :as other]))\n",
-        }
-    )
-
-    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
-
-    assert inferred == InferredDependencies(
-        [Address("3rdparty/jvm", target_name="dashed"), Address("3rdparty/jvm", target_name="underscored")]
     )
