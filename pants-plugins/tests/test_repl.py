@@ -23,7 +23,7 @@ from pants_backend_clojure.goals.repl import (
     ClojureRepl,
     _jdk_requests_for,
     _newest_jdk,
-    _prepare_repl_for_workspace,
+    _repl_env,
 )
 from pants_backend_clojure.goals.repl import rules as repl_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
@@ -412,7 +412,9 @@ def test_repl_argv_includes_jdk_paths(rule_runner: RuleRunner) -> None:
     argv_str = " ".join(request.args)
 
     # Should contain {chroot} prefix for JDK paths when run_in_workspace=True
-    assert "{chroot}" in argv_str, "JDK paths must use {chroot} prefix for run_in_workspace=True"
+    assert "{chroot}/__jdk/jdk.sh" in request.args, "JDK paths must use {chroot} prefix for run_in_workspace=True"
+    assert "{chroot}/__java_home/bin/java" in request.args
+    assert "{chroot}" in argv_str
 
     # Should still reference bash and clojure.main
     assert any("bash" in arg for arg in request.args)
@@ -510,7 +512,7 @@ def test_repl_classpath_includes_source_roots(rule_runner: RuleRunner) -> None:
         pytest.fail("-cp argument not found in argv")
 
 
-def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None:
+def test_repl_env_only_prefixes_coursier_cache_paths() -> None:
     """Non-path `COURSIER_*` values must pass through the workspace rewrite untouched.
 
     The rewrite visits every env var whose name starts with `COURSIER`. Pants sets cache
@@ -518,13 +520,6 @@ def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None
     upgrade in Pants (pantsbuild/pants#23792) adds the plain flag
     `COURSIER_MAVEN_SETTINGS=false`. Prefixing that flag would corrupt it.
     """
-    # Only these attributes of JdkEnvironment are read; the values mirror Pants's ClassVars.
-    jdk = SimpleNamespace(
-        bin_dir="__jdk",
-        jdk_preparation_script="__jdk/jdk.sh",
-        java_home="__java_home",
-        coursier=SimpleNamespace(cache_dir=".cache"),
-    )
     env = {
         "COURSIER_CACHE": ".cache/0f3a9c/jdk",
         "COURSIER_ARCHIVE_CACHE": ".cache/arc",
@@ -532,12 +527,10 @@ def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None
         "COURSIER_MAVEN_SETTINGS": "false",
         "LANG": "en_US.UTF-8",
     }
+    # Only these attributes of JdkEnvironment are read; the values mirror Pants's ClassVars.
+    jdk = SimpleNamespace(env=env, coursier=SimpleNamespace(cache_dir=".cache"))
 
-    argv, prefixed_env = _prepare_repl_for_workspace(
-        ["__jdk/jdk.sh", "__java_home/bin/java", "-cp", ".:lib/a.jar", "clojure.main"],
-        env,
-        jdk,  # type: ignore[arg-type]
-    )
+    prefixed_env = _repl_env(jdk)  # type: ignore[arg-type]
 
     assert prefixed_env["COURSIER_CACHE"] == "{chroot}/.cache/0f3a9c/jdk"
     assert prefixed_env["COURSIER_ARCHIVE_CACHE"] == "{chroot}/.cache/arc"
@@ -545,9 +538,97 @@ def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None
     assert prefixed_env["COURSIER_MAVEN_SETTINGS"] == "false"
     assert prefixed_env["LANG"] == "en_US.UTF-8"
     assert prefixed_env["PANTS_INTERNAL_ABSOLUTE_PREFIX"] == "{chroot}/"
-    assert argv == ("{chroot}/__jdk/jdk.sh", "{chroot}/__java_home/bin/java", "-cp", ".:{chroot}/lib/a.jar", "clojure.main")
     # The caller's dict is not mutated.
     assert env["COURSIER_CACHE"] == ".cache/0f3a9c/jdk"
+
+
+# -----------------------------------------------------------------------------------------------
+# The command line of a REPL
+#
+# A REPL runs in the workspace, so that it sees the source files as they are edited. What Pants
+# provides for it (the JDK, the JARs) is elsewhere, under a directory that Pants names when it
+# starts the process and that is written `{chroot}` until then.
+# -----------------------------------------------------------------------------------------------
+
+_CLOJARS = "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']"
+_MAIN = {
+    ClojureRepl: ("clojure.main", "--repl"),
+    ClojureNRepl: ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "7888"),
+}
+
+
+def _repl_request(rule_runner: RuleRunner, repl_type: type[ReplImplementation], options: Iterable[str] = ()) -> ReplRequest:
+    write_clojure_project(
+        rule_runner,
+        {
+            "src/app/BUILD": "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])",
+            "src/app/core.clj": "(ns app.core)\n",
+        },
+    )
+    rule_runner.set_options(
+        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']", _CLOJARS, *options],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    tgt = rule_runner.get_target(Address(spec_path="src/app", target_name="lib", relative_file_path="core.clj"))
+    return rule_runner.request(ReplRequest, [repl_type(targets=(tgt,))])
+
+
+@pytest.mark.parametrize("repl_type", [ClojureRepl, ClojureNRepl])
+def test_repl_command_line(rule_runner: RuleRunner, repl_type: type[ReplImplementation]) -> None:
+    request = _repl_request(rule_runner, repl_type)
+
+    bash, prepare_jdk, java, cp_flag, classpath, *rest = request.args
+    assert bash.endswith("/bash")
+    assert (prepare_jdk, java, cp_flag) == ("{chroot}/__jdk/jdk.sh", "{chroot}/__java_home/bin/java", "-cp")
+    # The source root is in the workspace, as it is written; every JAR is Pants' to provide.
+    entries = classpath.split(":")
+    assert entries[0] == "src"
+    assert len(entries) > 1
+    assert all(entry.startswith("{chroot}/") and entry.endswith(".jar") for entry in entries[1:])
+    assert any("org.clojure_clojure" in entry for entry in entries)
+    # Then the options of the JVM, and what it is to run.
+    assert tuple(rest) == ("-Dclojure.main.report=stderr", *_MAIN[repl_type])
+
+
+@pytest.mark.parametrize("repl_type", [ClojureRepl, ClojureNRepl])
+def test_repl_jvm_options_are_the_global_ones_and_then_the_repls_own(rule_runner: RuleRunner, repl_type: type[ReplImplementation]) -> None:
+    """`[jvm].global_options` are for every JVM that Pants starts, and a REPL is one.
+
+    They come first, and `[clojure-repl].jvm_options` last: a JVM takes the last of two settings
+    of one thing. An option is passed on as it is written, whatever is in it: one that names a
+    JAR by its path is not a classpath, and is not Pants' to rewrite.
+    """
+    request = _repl_request(
+        rule_runner,
+        repl_type,
+        [
+            "--jvm-global-options=['-Dfor.every.jvm=1', '-Dclojure.main.report=file']",
+            "--clojure-repl-jvm-options=['-Xmx3g', '-javaagent:/opt/agents/profiler.jar=port=1:2', '-Dwith.space=a b']",
+        ],
+    )
+
+    options = request.args[5 : -len(_MAIN[repl_type])]
+    assert options == (
+        "-Dfor.every.jvm=1",
+        "-Dclojure.main.report=file",
+        "-Dclojure.main.report=stderr",
+        "-Xmx3g",
+        "-javaagent:/opt/agents/profiler.jar=port=1:2",
+        "-Dwith.space=a b",
+    )
+    assert request.args[-len(_MAIN[repl_type]) :] == _MAIN[repl_type]
+
+
+def test_which_repls_take_arguments_after_the_targets() -> None:
+    """`pants repl ... -- args` puts `args` at the end of the command line.
+
+    `clojure.main --repl` hands them to the session as `*command-line-args*`, and `nrepl.cmdline`
+    reads them as more of its own options. Rebel Readline's main takes arguments and does
+    nothing with them, so Pants is to refuse them for it and not drop them in silence.
+    """
+    assert ClojureRepl.supports_args is True
+    assert ClojureNRepl.supports_args is True
+    assert ClojureRebelRepl.supports_args is False
 
 
 # NOTE: No test requests the Rebel Readline REPL. Coursier hangs fetching

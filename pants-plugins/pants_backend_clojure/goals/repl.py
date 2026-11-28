@@ -20,9 +20,10 @@ from pants.jvm.resolve.common import ArtifactRequirement, ArtifactRequirements, 
 from pants.jvm.resolve.coursier_fetch import ToolClasspathRequest, materialize_classpath_for_tool
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
-from pants.option.option_types import BoolOption, IntOption, StrOption
+from pants.option.option_types import BoolOption, IntOption, StrListOption, StrOption
 from pants.option.subsystem import Subsystem
 from pants.util.logging import LogLevel
+from pants.util.strutil import softwrap
 
 from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysisRequest,
@@ -36,53 +37,61 @@ from pants_backend_clojure.target_types import (
 )
 from pants_backend_clojure.utils.source_roots import determine_source_root
 
+# A REPL runs in the workspace (`run_in_workspace=True`), so that it sees the source files as
+# they are edited. What Pants provides for it (the JDK, the JARs of the classpath) is in another
+# directory, which Pants names when it starts the process: until then it is written `{chroot}`.
+_CHROOT = "{chroot}"
 
-def _prepare_repl_for_workspace(argv: Iterable[str], env: dict[str, str], jdk: JdkEnvironment) -> tuple[tuple[str, ...], dict[str, str]]:
-    """Prepare argv and env for run_in_workspace=True by prefixing paths with {chroot}/.
 
-    When run_in_workspace=True, the REPL runs in the user's workspace directory,
-    but JDK files are materialized via immutable_input_digests in a sandbox.
-    Prefixing JDK and coursier paths with {chroot}/ tells the engine to substitute
-    the sandbox path.
+def _repl_env(jdk: JdkEnvironment) -> dict[str, str]:
+    """The environment of a REPL: the JDK's, with what it says of Pants' directory made to fit.
 
-    This follows the pattern from pants.jvm.run._post_process_jvm_process.
+    This follows `pants.jvm.run._post_process_jvm_process`.
     """
+    env = {**jdk.env, "PANTS_INTERNAL_ABSOLUTE_PREFIX": f"{_CHROOT}/"}
+    for key, value in env.items():
+        # Only the variables that name a place in Coursier's cache: `COURSIER_MAVEN_SETTINGS=false`
+        # is no path.
+        if key.startswith("COURSIER") and value.startswith(jdk.coursier.cache_dir):
+            env[key] = f"{_CHROOT}/{value}"
+    return env
 
-    def prefixed(arg: str, prefixes: Iterable[str]) -> str:
-        # Check if any component of a colon-separated path starts with a prefix
-        # (e.g., classpath entries in -cp argument)
-        if ":" in arg:
-            parts = arg.split(":")
-            prefixed_parts = []
-            for part in parts:
-                # "." refers to workspace directory, don't prefix it
-                if part == ".":
-                    prefixed_parts.append(part)
-                # Prefix JDK/coursier paths and JAR files from digest
-                elif any(part.startswith(prefix) for prefix in prefixes) or part.endswith(".jar"):
-                    prefixed_parts.append(f"{{chroot}}/{part}")
-                else:
-                    prefixed_parts.append(part)
-            return ":".join(prefixed_parts)
-        elif any(arg.startswith(prefix) for prefix in prefixes):
-            return f"{{chroot}}/{arg}"
-        else:
-            return arg
 
-    # Prefix JDK paths in argv
-    jdk_prefixes = (jdk.bin_dir, jdk.jdk_preparation_script, jdk.java_home)
-    prefixed_argv = tuple(prefixed(arg, jdk_prefixes) for arg in argv)
+def _repl_argv(
+    setup: _ReplSetup,
+    bash: BashBinary,
+    tool_classpath: Iterable[str],
+    jvm_options: Iterable[str],
+    main: Iterable[str],
+) -> tuple[str, ...]:
+    """The command line of a REPL: the JVM, its classpath, its options, and what it is to run.
 
-    # Prefix coursier cache paths in environment variables
-    prefixed_env = {
-        **env,
-        "PANTS_INTERNAL_ABSOLUTE_PREFIX": "{chroot}/",
-    }
-    for key in list(prefixed_env.keys()):
-        if key.startswith("COURSIER"):
-            prefixed_env[key] = prefixed(prefixed_env[key], (jdk.coursier.cache_dir,))
+    Each part is put where it belongs as it is made. The source roots are in the workspace; the
+    JARs, of the targets and of the tool (`tool_classpath`, already under `{chroot}`), and the JDK
+    are Pants' to provide. Nothing is rewritten afterwards, so a JVM option is passed on as the
+    user wrote it, whatever is in it.
 
-    return prefixed_argv, prefixed_env
+    The options are those of `[jvm].global_options`, then the one that has `clojure.main` print
+    what it knows of an exception it ends on (left alone it puts that in a temporary file, and
+    prints the file's name), then `jvm_options`: a JVM takes the last of two settings of one thing.
+    """
+    jdk = setup.jdk
+    # Pants' classpath for a Clojure target has its source files as entries, which is how they
+    # reach the goals that run in a sandbox. Here they are read from the source roots, as they
+    # are in the workspace, and a source file is no entry of a JVM's classpath: only the JARs are.
+    jars = [entry for entry in setup.classpath.args(prefix=_CHROOT) if entry.endswith(".jar")]
+    classpath = [*sorted(setup.source_roots), *jars, *tool_classpath]
+    return (
+        bash.path,
+        f"{_CHROOT}/{jdk.jdk_preparation_script}",
+        f"{_CHROOT}/{jdk.java_home}/bin/java",
+        "-cp",
+        ":".join(classpath),
+        *jdk.global_jvm_options,
+        "-Dclojure.main.report=stderr",
+        *jvm_options,
+        *main,
+    )
 
 
 class ClojureReplSubsystem(Subsystem):
@@ -105,6 +114,20 @@ class ClojureReplSubsystem(Subsystem):
             "  pants repl projects/foo/src/foo.clj  # All java21 sources available\n"
             "  pants repl --no-clojure-repl-load-resolve-sources projects/foo/src/foo.clj  # Only foo's deps"
         ),
+    )
+
+    jvm_options = StrListOption(
+        help=softwrap(
+            """
+            List of JVM options to pass to the JVM of a REPL, of whichever shell, such as
+            `-Djdk.attach.allowAttachSelf` or `-Xmx4g`.
+
+            Options set here will be added to those set in `[jvm].global_options`. Pants does not
+            set the heap size of a REPL, so `-Xmx` belongs here (it is not accepted in
+            `[jvm].global_options`).
+            """
+        ),
+        advanced=True,
     )
 
 
@@ -337,7 +360,10 @@ async def _prepare_repl_setup(
 
 
 class ClojureRepl(ReplImplementation):
-    """Standard clojure.main REPL."""
+    """Standard clojure.main REPL.
+
+    Arguments after `--` on the command line are the session's `*command-line-args*`.
+    """
 
     name = "clojure"
     supports_args = True
@@ -364,22 +390,10 @@ async def create_clojure_repl_request(
         MergeDigests(setup.classpath.digests()),
     )
 
-    # Build command for clojure.main REPL
-    # Source roots are added to classpath so Clojure can find source files
-    classpath_entries = [*sorted(setup.source_roots), *setup.classpath.args()]
-    argv = [
-        *setup.jdk.args(bash, classpath_entries),
-        "clojure.main",
-        "--repl",
-    ]
-
-    # Prepare for run_in_workspace=True by prefixing JDK/coursier paths with {chroot}/
-    argv, extra_env = _prepare_repl_for_workspace(argv, setup.jdk.env, setup.jdk)
-
     return ReplRequest(
         digest=input_digest,
-        args=argv,
-        extra_env=extra_env,
+        args=_repl_argv(setup, bash, (), clojure_repl_subsystem.jvm_options, ("clojure.main", "--repl")),
+        extra_env=_repl_env(setup.jdk),
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
@@ -389,7 +403,11 @@ async def create_clojure_repl_request(
 
 
 class ClojureNRepl(ReplImplementation):
-    """nREPL server for editor integration."""
+    """nREPL server for editor integration.
+
+    Arguments after `--` on the command line are more options for `nrepl.cmdline`, such as
+    `--middleware`; one that Pants also gives (`--bind`, `--port`) is the one that holds.
+    """
 
     name = "nrepl"
     supports_args = True
@@ -438,36 +456,17 @@ async def create_nrepl_request(
         ),
     )
 
-    # Source roots are added to classpath so Clojure can find source files
-    classpath_entries = [
-        *sorted(setup.source_roots),
-        *setup.classpath.args(),
-        *nrepl_classpath.classpath_entries(),
-    ]
-
     # The server is started by nREPL's own command line. Unlike `nrepl.server/start-server`, it
     # writes the port to `.nrepl-port` in the directory it runs in, which is the build root and
     # where editors look for it, and removes the file when it ends. It prints one line, in the
     # form editors read the port from; with port 0 that line and the file have the port nREPL
     # was given. Host and port are arguments to it, and not text in a Clojure form.
-    argv = [
-        *setup.jdk.args(bash, classpath_entries),
-        "clojure.main",
-        "-m",
-        "nrepl.cmdline",
-        "--bind",
-        nrepl_subsystem.host,
-        "--port",
-        str(nrepl_subsystem.port),
-    ]
-
-    # Prepare for run_in_workspace=True by prefixing JDK/coursier paths with {chroot}/
-    argv, extra_env = _prepare_repl_for_workspace(argv, setup.jdk.env, setup.jdk)
+    main = ("clojure.main", "-m", "nrepl.cmdline", "--bind", nrepl_subsystem.host, "--port", str(nrepl_subsystem.port))
 
     return ReplRequest(
         digest=input_digest,
-        args=argv,
-        extra_env=extra_env,
+        args=_repl_argv(setup, bash, nrepl_classpath.classpath_entries(_CHROOT), clojure_repl_subsystem.jvm_options, main),
+        extra_env=_repl_env(setup.jdk),
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
@@ -477,10 +476,13 @@ async def create_nrepl_request(
 
 
 class ClojureRebelRepl(ReplImplementation):
-    """Rebel Readline enhanced REPL."""
+    """Rebel Readline enhanced REPL.
+
+    It takes no arguments after `--`: Rebel Readline's main does nothing with any.
+    """
 
     name = "rebel"
-    supports_args = True
+    supports_args = False
 
 
 @rule(desc="Create Rebel Readline REPL", level=LogLevel.DEBUG)
@@ -526,29 +528,13 @@ async def create_rebel_repl_request(
         ),
     )
 
-    # Build Rebel Readline REPL startup command
-    # Source roots are added to classpath so Clojure can find source files
-    classpath_entries = [
-        *sorted(setup.source_roots),
-        *setup.classpath.args(),
-        *rebel_classpath.classpath_entries(),
-    ]
-
     # Rebel Readline is a Clojure namespace, invoked via clojure.main -m
-    argv = [
-        *setup.jdk.args(bash, classpath_entries),
-        "clojure.main",
-        "-m",
-        "rebel-readline.main",
-    ]
-
-    # Prepare for run_in_workspace=True by prefixing JDK/coursier paths with {chroot}/
-    argv, extra_env = _prepare_repl_for_workspace(argv, setup.jdk.env, setup.jdk)
+    main = ("clojure.main", "-m", "rebel-readline.main")
 
     return ReplRequest(
         digest=input_digest,
-        args=argv,
-        extra_env=extra_env,
+        args=_repl_argv(setup, bash, rebel_classpath.classpath_entries(_CHROOT), clojure_repl_subsystem.jvm_options, main),
+        extra_env=_repl_env(setup.jdk),
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
