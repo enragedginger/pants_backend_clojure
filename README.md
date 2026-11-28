@@ -165,7 +165,7 @@ pants fmt ::
 # Check for errors
 pants check ::
 
-# Build an uberjar
+# Build an uberjar: needs a clojure_deploy_jar target, described below
 pants package src/myapp:deploy
 ```
 
@@ -192,8 +192,9 @@ Requires and imports inside a `(comment ...)` block are not dependencies either,
 not your clj-kondo config sets `:skip-comments`. A dev tool that a comment block loads is
 therefore not on the classpath unless something depends on it. To have it in `pants repl`,
 depend on it from a target that no `clojure_deploy_jar` depends on, such as a `clojure_source`
-for a `dev/user.clj`: by default the REPL loads every source in the resolve. Listing the tool in
-the `dependencies` of application code would put it in your deploy jars.
+for a `dev/user.clj`: by default the REPL loads every source in the resolve. (The directory
+needs a source root like any other: with `root_patterns` set, `"dev"` has to be among them.)
+Listing the tool in the `dependencies` of application code would put it in your deploy jars.
 
 ### `clojure_test` / `clojure_tests`
 

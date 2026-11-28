@@ -21,7 +21,7 @@ from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import AllTargets, Targets
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmResolveField
-from pants.source.source_root import SourceRootsRequest, get_optional_source_roots
+from pants.source.source_root import SourceRootConfig, SourceRootsRequest, get_optional_source_roots
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
@@ -86,11 +86,12 @@ def _root_needed(file_path: str, namespace: str) -> str | None:
     return None
 
 
-def _source_roots_warning(resolve: str, misfits: list[tuple[str, str, str, str]]) -> str:
+def _source_roots_warning(resolve: str, misfits: list[tuple[str, str, str, str]], root_patterns: tuple[str, ...]) -> str:
     """What to say of files whose source root is not the one their namespace needs.
 
     `misfits` has, for each: the file, a namespace it declares, the source root Pants has for
-    it, and the one from which that namespace would load.
+    it, and the one from which that namespace would load. `root_patterns` are those of
+    `[source]` as they are set.
     """
     examples = "\n".join(
         f"  {file} declares `{namespace}`: Pants has `{has}` for its source root, and it loads only from `{needs}`."
@@ -111,13 +112,23 @@ def _source_roots_warning(resolve: str, misfits: list[tuple[str, str, str, str]]
     # Where the root Pants has is above the one needed, Pants has not been told of the one
     # needed, and naming it mends it. Where it is below, something makes a root of a directory
     # that is part of the namespace, and no pattern added would change that.
+    #
+    # What is suggested is to be put in place of what is set, so it has what is set in it: a
+    # pattern taken away would leave files that load today with another root, or with none.
     if all(has == "." or needs.startswith(f"{has}/") for _, _, has, needs in misfits):
-        patterns = sorted({"src", *("/" if needs == "." else PurePath(needs).name for needs in needed)})
-        quoted = ", ".join(f'"{pattern}"' for pattern in patterns)
-        message += (
-            " Unless told otherwise it knows a directory named `src` for one, and not, for example, one named `test`. "
-            f"To tell it of these: `root_patterns = [{quoted}]` (what is set there replaces the defaults)."
-        )
+        names = sorted({PurePath(needs).name for needs in needed})
+        if root_patterns == tuple(SourceRootConfig.DEFAULT_ROOT_PATTERNS):
+            kept = ["/", "src"]
+            message += (
+                " Unless told otherwise it knows the root of the repository and a directory named `src` for source "
+                "roots (and `src/java` and the like), and not, for example, one named `test`. What is set in "
+                "`root_patterns` replaces those defaults, so keep the ones you use:"
+            )
+        else:
+            kept = list(root_patterns)
+            message += " To add these to the patterns that are set:"
+        quoted = ", ".join(f'"{pattern}"' for pattern in [*kept, *(name for name in names if name not in kept)])
+        message += f" `root_patterns = [{quoted}]`."
     return message + " `pants roots` lists the source roots Pants has found."
 
 
@@ -126,6 +137,7 @@ async def map_first_party_clojure_namespaces(
     request: FirstPartyClojureNamespacesRequest,
     clojure_targets: AllClojureTargets,
     jvm: JvmSubsystem,
+    source_root_config: SourceRootConfig,
 ) -> FirstPartyClojureNamespaces:
     targets = [tgt for tgt in clojure_targets if tgt[JvmResolveField].normalized_value(jvm) == request.resolve]
 
@@ -169,7 +181,7 @@ async def map_first_party_clojure_namespaces(
                 needed, namespace = next(iter(needed_by.items()))
                 misfits.append((file_path, namespace, source_root.path, needed))
         if misfits:
-            logger.warning(_source_roots_warning(request.resolve, misfits))
+            logger.warning(_source_roots_warning(request.resolve, misfits, tuple(source_root_config.root_patterns)))
 
     return FirstPartyClojureNamespaces(FrozenDict({namespace: tuple(sorted(providers[namespace])) for namespace in sorted(providers)}))
 

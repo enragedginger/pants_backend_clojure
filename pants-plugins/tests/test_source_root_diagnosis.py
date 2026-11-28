@@ -82,7 +82,9 @@ def test_tests_under_a_test_directory_that_pants_was_not_told_of(rule_runner: Ru
     assert warning.count(" declares `") == 2
     # What is needed, and how to say so.
     assert "app/test, lib/test" in warning
-    assert 'root_patterns = ["src", "test"]' in warning
+    # The defaults that such a repository relies on are kept: what is set replaces them all.
+    assert 'root_patterns = ["/", "src", "test"]' in warning
+    assert "replaces" in warning
     assert "`pants roots`" in warning
     # Nothing is said of the files under `src`, which Pants does take for a root.
     assert "core.clj declares" not in warning
@@ -134,3 +136,34 @@ def test_file_that_pants_has_no_source_root_for_is_left_to_the_goals_that_need_o
     files = {"other/BUILD": _SOURCES, "other/app/core.clj": "(ns app.core)\n"}
 
     assert _warnings(rule_runner, caplog, files, ("--source-root-patterns=['src']",)) == []
+
+
+def test_patterns_that_are_set_already_are_kept_in_what_is_suggested(rule_runner: RuleRunner, caplog) -> None:
+    """What is suggested is to be set in place of what is there, and must not take away a root that works."""
+    files = {**_project("app"), "lib/BUILD": _SOURCES, "lib/shared/core.clj": "(ns shared.core)\n"}
+
+    [warning] = _warnings(rule_runner, caplog, files, ("--source-root-patterns=['/', 'lib']",))
+
+    assert "4 Clojure files" in warning
+    assert "lib/shared/core.clj" not in warning
+    assert 'root_patterns = ["/", "lib", "src", "test"]' in warning
+    assert "Unless told otherwise" not in warning
+
+
+def test_cljc_file_and_a_file_with_two_namespaces(rule_runner: RuleRunner, caplog) -> None:
+    """A `.cljc` file is found by its namespace as a `.clj` file is. And a file is in its place if
+    one of the namespaces it declares is the one its path stands for from the root Pants has."""
+    files = {
+        "src/BUILD": "clojure_sources(sources=['**/*.clj', '**/*.cljc'])\n",
+        "src/app/shared.cljc": "(ns app.shared)\n",
+        "src/app/two.clj": "(ns app.two)\n\n(ns two)\n",
+        "test/BUILD": "clojure_tests(sources=['**/*_test.cljc'])\n",
+        "test/app/shared_test.cljc": "(ns app.shared-test)\n",
+    }
+
+    [warning] = _warnings(rule_runner, caplog, files)
+
+    assert "1 Clojure file " in warning
+    assert "test/app/shared_test.cljc declares `app.shared-test`" in warning
+    assert "two.clj" not in warning
+    assert "shared.cljc declares" not in warning
