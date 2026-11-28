@@ -108,6 +108,38 @@ even after deleting the release there.
 Publishing uses trusted publishing via the `testpypi` / `pypi` GitHub
 environments, so there are no tokens to pass.
 
+## Lockfiles of the JVM tools
+
+tools.build is run from a lockfile that is shipped inside the plugin:
+`pants-plugins/pants_backend_clojure/subsystems/tools_build.lock`. It is for the default
+version of the tool (`default_version` in `subsystems/tools_build.py`), and it has to be
+regenerated whenever that version changes:
+
+```bash
+pants generate-lockfiles --resolve=clojure-tools-build \
+  --clojure-tools-build-lockfile=pants-plugins/pants_backend_clojure/subsystems/tools_build.lock \
+  --generate-lockfiles-custom-command="the command in docs/releasing.md, under Lockfiles of the JVM tools"
+```
+
+The second argument is needed: with the lockfile option at its default, Pants refuses to
+generate a lockfile for a tool that uses the one shipped with it. The third is what the
+lockfile's own first lines say to run to regenerate it; without it they would name a command
+that does not work for this file. Run with nothing changed, the command writes the file that
+is there, byte for byte.
+
+The lockfile is a `resources` target that the plugin's `python_sources` depend on
+(`pants-plugins/BUILD`), which is what puts it into the wheel. Before a release, see that it is
+there:
+
+```bash
+pants package pants-plugins:wheel
+unzip -l dist/pants_backend_clojure-*.whl | grep '\.lock'
+tar tzf dist/pants_backend_clojure-*.tar.gz | grep '\.lock'
+```
+
+A test (`tests/test_tools_build_tool.py`) checks that the classpath of the tool is the one of
+the shipped lockfile, and fails if the default version and the lockfile disagree.
+
 ## Multi-Pants-version support
 
 The plugin is tested against multiple Pants versions using per-version Python resolves.
