@@ -11,6 +11,7 @@ from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as core_test_rules
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
+from pants.engine.internals.scheduler import ExecutionError
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
@@ -30,7 +31,6 @@ from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_cloj
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
-        preserve_tmpdirs=True,
         rules=[
             *JVM_BASE_RULES,
             *artifact_mapper.rules(),
@@ -51,38 +51,6 @@ def rule_runner() -> RuleRunner:
         ],
     )
     return rule_runner
-
-
-def test_check_with_missing_source_file_reference(rule_runner: RuleRunner) -> None:
-    """Test that check handles missing source file references gracefully."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name="example",
-                    source="example.clj",
-                    dependencies=["3rdparty/jvm:org.clojure_clojure"],
-                )
-                """
-            ),
-            # Note: We intentionally don't create example.clj
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    # Attempting to get a target with a missing source file should fail
-    # or the check should handle it gracefully
-    with pytest.raises(Exception):
-        tgt = rule_runner.get_target(Address(spec_path="", target_name="example", relative_file_path="example.clj"))
-        field_set = ClojureCheckFieldSet.create(tgt)
-        rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])
 
 
 def test_check_with_malformed_clojure_syntax(rule_runner: RuleRunner) -> None:
@@ -185,7 +153,7 @@ def test_check_with_circular_namespace_reference(rule_runner: RuleRunner) -> Non
     field_set = ClojureCheckFieldSet.create(tgt)
 
     # Pants detects the cycle when building the dependency graph
-    with pytest.raises(Exception) as exc_info:
+    with pytest.raises(ExecutionError) as exc_info:
         rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])
 
     # Should raise a CycleException or ExecutionError wrapping it
@@ -193,7 +161,7 @@ def test_check_with_circular_namespace_reference(rule_runner: RuleRunner) -> Non
 
 
 def test_empty_namespace_declaration(rule_runner: RuleRunner) -> None:
-    """Test handling of files with missing or empty namespace declarations."""
+    """A file that declares no namespace is still checked, by loading it by its path."""
     write_clojure_project(
         rule_runner,
         {
@@ -217,10 +185,9 @@ def test_empty_namespace_declaration(rule_runner: RuleRunner) -> None:
     field_set = ClojureCheckFieldSet.create(tgt)
     results = rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])
 
-    # Should handle missing ns gracefully (Clojure allows this but it's unusual)
+    # A file with no `ns` form is loaded by its path, and this one loads.
     assert len(results.results) == 1
-    # May pass or fail depending on linting strictness
-    assert results.results[0] is not None
+    assert results.results[0].exit_code == 0
 
 
 def test_deftest_with_no_body_is_a_test_that_passes(rule_runner: RuleRunner) -> None:

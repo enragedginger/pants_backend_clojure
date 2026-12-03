@@ -177,7 +177,7 @@ async def _classpath_entries(roots: CoarsenedTargets, classpath: Classpath, fact
         except (ClasspathSourceMissing, ClasspathSourceAmbiguity, ClasspathRootOnlyWasInner):
             unknown.add(component)
     results = await concurrently(get_fallible_classpath_entry(**implicitly({request: ClasspathEntryRequest})) for _, request in requests)
-    for (component, _), result in zip(requests, results):
+    for (component, _), result in zip(requests, results, strict=True):
         if result.output is None:
             unknown.add(component)
         else:
@@ -564,13 +564,16 @@ async def package_clojure_deploy_jar(
     # a `resources` target can.
     provided_jars = await concurrently(coursier_fetch_one_coord(entry, **implicitly()) for entry in provided_deps.lockfile_entries)
     listed = [
-        *((entry.coord.to_coord_str(), jar.digest, jar.filenames[0]) for entry, jar in zip(provided_deps.lockfile_entries, provided_jars)),
+        *(
+            (entry.coord.to_coord_str(), jar.digest, jar.filenames[0])
+            for entry, jar in zip(provided_deps.lockfile_entries, provided_jars, strict=True)
+        ),
         *((name, digest, name) for digest, name in classpaths.provided_first_party_jars),
     ]
     provided_jar_listings = await concurrently(
         list_jar_entries(JarEntriesRequest(digest, filename), **implicitly()) for _, digest, filename in listed
     )
-    for (description, _, _), listing in zip(listed, provided_jar_listings):
+    for (description, _, _), listing in zip(listed, provided_jar_listings, strict=True):
         if listing.error is not None:
             logger.warning(
                 f"Could not read the provided JAR {description} to find the Clojure namespaces in it: "

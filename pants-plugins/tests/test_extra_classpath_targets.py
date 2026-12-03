@@ -192,7 +192,6 @@ _JVM_RESOLVES = {"java17": "locks/jvm/java17.lock.jsonc"}
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     return RuleRunner(
-        preserve_tmpdirs=True,
         target_types=[
             ClojureSourceTarget,
             ClojureDeployJarTarget,

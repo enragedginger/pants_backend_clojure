@@ -216,7 +216,8 @@ def test_what_is_of_another_resolve_is_not_in_the_file(rule_runner: RuleRunner) 
     assert result.exit_code == 0
     content = _written(rule_runner)
     assert _paths(content) == (["project/src"], ["project/test"])
-    assert "guava" not in content and "elsewhere" not in content
+    assert "guava" not in content
+    assert "elsewhere" not in content
     assert "pants generate-deps-edn --resolve=jvm-default)" in content.splitlines()[0]
 
 
@@ -232,7 +233,8 @@ def test_repositories_are_those_of_coursier_without_their_credentials(rule_runne
         ' :mvn/repos {"clojars" {:url "https://repo.clojars.org/"}\n             "nexus-example-com" {:url "https://nexus.example.com/releases"}}'
         in content
     )
-    assert "s3cr3t" not in content and "deploy" not in content
+    assert "s3cr3t" not in content
+    assert "deploy" not in content
     [warning] = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and "password" in r.getMessage()]
     assert "~/.m2/settings.xml" in warning
 
@@ -251,7 +253,8 @@ def test_aliases_start_what_pants_repl_would_at_the_versions_set_for_it(rule_run
     assert (
         f':rebel {{:extra-deps {{com.bhauman/rebel-readline {{:mvn/version "0.1.5"}}}}{main_opts}["-m" "rebel-readline.main"]}}' in content
     )
-    assert "clj -M:nrepl " in result.stdout and "clj -M:rebel " in result.stdout
+    assert "clj -M:nrepl " in result.stdout
+    assert "clj -M:rebel " in result.stdout
     assert "nrepl.server" not in result.stdout
 
 

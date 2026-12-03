@@ -154,7 +154,7 @@ async def map_first_party_clojure_namespaces(
     # For each file that provides a namespace: the source roots that would do, each with a
     # namespace of the file that it would do for.
     roots_needed: dict[str, dict[str, str]] = {}
-    for tgt, source_files, analysis in zip(targets, all_source_files, analyses):
+    for tgt, source_files, analysis in zip(targets, all_source_files, analyses, strict=True):
         for file_path in source_files.files:
             for namespace in analysis.namespace_definitions.get(file_path, ()):
                 if provides_namespace(file_path, namespace):

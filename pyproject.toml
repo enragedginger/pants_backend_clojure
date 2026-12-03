@@ -3,4 +3,6 @@ line-length = 140
 target-version = "py314"
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]
+select = ["E", "F", "I", "B", "PT"]
+# PT006: the names of a parametrize are written both as one string and as a tuple here.
+ignore = ["PT006"]

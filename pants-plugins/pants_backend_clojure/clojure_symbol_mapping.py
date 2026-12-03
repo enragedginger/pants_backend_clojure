@@ -237,7 +237,7 @@ async def map_third_party_clojure_namespaces(
     )
 
     in_jars: defaultdict[str, set[Address]] = defaultdict(set)
-    for (entry, address), jar_entries in zip(declared, all_jar_entries):
+    for (entry, address), jar_entries in zip(declared, all_jar_entries, strict=True):
         if jar_entries.error is not None:
             logger.warning(
                 f"Could not read the JAR of {address} ({entry.coord.to_coord_str()}) to find the Clojure namespaces it "

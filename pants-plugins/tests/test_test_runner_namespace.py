@@ -39,7 +39,6 @@ _FAILS = "\n\n(deftest fails\n  (is (= 5 (+ 2 2))))\n"
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     return RuleRunner(
-        preserve_tmpdirs=True,
         rules=[
             *JVM_BASE_RULES,
             *artifact_mapper.rules(),
