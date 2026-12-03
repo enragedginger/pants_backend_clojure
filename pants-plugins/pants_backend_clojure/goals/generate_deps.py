@@ -10,6 +10,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+import shlex
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import PurePath
@@ -206,9 +207,10 @@ def deps_of_resolve(
             deps[symbol] = f"{{:local/root {edn_string(_relative_to(output_directory, target.jar))}}}"
             continue
         entry = locked.get((group, artifact))
-        if target.url is not None or (entry is not None and entry.remote_url is not None):
+        url_of_jar = target.url or (entry.remote_url if entry is not None else None)
+        if url_of_jar is not None:
             warnings.append(
-                f"{described} is left out: it is fetched from a URL ({target.url or (entry.remote_url if entry else None)}), and "
+                f"{described} is left out: it is fetched from a URL ({_without_userinfo(url_of_jar)}), and "
                 "deps.edn has no coordinate for a JAR at a URL. Download it and name it with `:local/root` in a deps.edn of "
                 "your own, if you need it."
             )
@@ -243,6 +245,15 @@ def deps_of_resolve(
 # -----------------------------------------------------------------------------------------------
 # :mvn/repos
 # -----------------------------------------------------------------------------------------------
+
+
+def _without_userinfo(url: str) -> str:
+    """A URL without the `user:password@` of it, for a message: a log is read by more people than a BUILD file."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return "<a URL that cannot be read>"
+    return urlunsplit((parts.scheme, parts.netloc.rpartition("@")[2], parts.path, parts.query, parts.fragment))
 
 
 def mvn_repos(urls: Iterable[str]) -> tuple[dict[str, str], bool]:
@@ -448,8 +459,8 @@ async def generate_deps_edn_goal(
     content = format_deps_edn(
         DepsEdn(
             resolve=resolve,
-            regenerate=f"pants generate-deps-edn --resolve={resolve}"
-            + ("" if output_path == "deps.edn" else f" --output-path={output_path}"),
+            regenerate=f"pants generate-deps-edn --resolve={shlex.quote(resolve)}"
+            + ("" if output_path == "deps.edn" else f" --output-path={shlex.quote(output_path)}"),
             paths=tuple(sorted(_relative_to(output_directory, path) for path in paths)),
             test_paths=tuple(sorted(_relative_to(output_directory, path) for path in test_paths)),
             deps=deps,

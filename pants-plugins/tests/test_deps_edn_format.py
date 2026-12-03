@@ -147,8 +147,9 @@ def test_jar_of_the_repository_is_a_local_root_from_where_the_file_is_written() 
     "lockfile, declared, said",
     [
         pytest.param(
-            [_entry("com.acme:by-url:1.0", remote_url="https://example.com/by-url.jar")],
-            {("com.acme", "by-url"): DeclaredArtifact(url="https://example.com/by-url.jar")},
+            [_entry("com.acme:by-url:1.0", remote_url="https://deploy:s3cr3t@example.com/by-url.jar")],
+            {("com.acme", "by-url"): DeclaredArtifact(url="https://deploy:s3cr3t@example.com/by-url.jar")},
+            # The user and password of the URL are not in the message.
             "com.acme:by-url is left out: it is fetched from a URL (https://example.com/by-url.jar)",
             id="an artifact fetched from a URL",
         ),

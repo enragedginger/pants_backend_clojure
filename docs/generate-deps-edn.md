@@ -118,7 +118,11 @@ Those of `[coursier].repos` in `pants.toml`:
 A repository's name is `clojars` or `central` for those two, and otherwise made from its host
 (`nexus-example-com`); a second one of a name gets a number (`central-1`). The Clojure CLI has
 repositories of its own by the names `central` and `clojars`, and the ones here take their
-place: with a mirror of Maven Central in `[coursier].repos`, the Clojure CLI uses the mirror.
+place. A mirror is given the name `central` only when its host is `repo1.maven.org` or
+`repo.maven.apache.org`, or has `maven-central` in it; a mirror at any other host
+(`nexus.example.com/repository/maven-central/`) gets a name of its own, and the Clojure CLI then
+asks its built-in `central` and `clojars` as well. Where those must not be asked, as behind a
+firewall, name the mirror `central` in a `deps.edn` or `~/.clojure/deps.edn` of your own.
 
 **Credentials are not written.** If a URL in `[coursier].repos` has a user and a password in
 it (`https://user:secret@nexus.example.com/...`), the file has the URL without them, and the
