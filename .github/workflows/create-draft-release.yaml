@@ -5,7 +5,7 @@ on:
       ref:
         required: true
         type: string
-        description: "Git reference (commit SHA or tag) to release from"
+        description: "The release tag to build from: releases/v<version>, e.g., releases/v0.2.0"
       version:
         required: true
         type: string
@@ -19,11 +19,25 @@ jobs:
       contents: write
       id-token: write
 
+    timeout-minutes: 60
+
     steps:
+      # The release is created on this tag, and publish.yaml finds it by this tag, so anything
+      # else (a commit, a branch, a tag for another version) is refused before any work.
+      - name: Check that ref is the release tag of the version
+        env:
+          REF: ${{ github.event.inputs.ref }}
+          PLUGIN_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ "$REF" != "releases/v$PLUGIN_VERSION" ]; then
+            echo "ERROR: ref must be releases/v$PLUGIN_VERSION for version $PLUGIN_VERSION, not $REF." 1>&2
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || github.ref }}
+          ref: refs/tags/${{ github.event.inputs.ref }}
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v5

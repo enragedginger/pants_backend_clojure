@@ -32,6 +32,19 @@ jobs:
             echo "ERROR: Release $RELEASE_TAG does not contain all of the expected assets." 1>&2
             exit 1
           fi
+          # The assets are what is uploaded, so they must be of the version that the tag names.
+          version="${RELEASE_TAG#releases/v}"
+          if [ "$version" = "$RELEASE_TAG" ]; then
+            echo "ERROR: $RELEASE_TAG is not a release tag: one is named releases/v<version>." 1>&2
+            exit 1
+          fi
+          for asset in "pants_backend_clojure-$version-py3-none-any.whl" "pants_backend_clojure-$version.tar.gz"; do
+            if ! jq -e --arg name "$asset" '[.assets[].name] | index($name) != null' release-info.json > /dev/null; then
+              echo "ERROR: Release $RELEASE_TAG has no asset named $asset. It has:" 1>&2
+              jq -r '.assets[].name' release-info.json 1>&2
+              exit 1
+            fi
+          done
           echo "SUCCESS: Release $RELEASE_TAG appears to be ready for distribution."
         env:
           GH_TOKEN: ${{ github.token }}
