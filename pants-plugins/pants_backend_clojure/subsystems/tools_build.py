@@ -45,7 +45,7 @@ class ToolsBuildSubsystem(JvmToolBase):
 
     @classproperty
     def default_lockfile_url(cls) -> str:
-        return shipped_lockfile_url(cls)
+        return shipped_lockfile_url(cls.default_lockfile_resource[1])
 
     compile_jvm_options = StrListOption(
         help=softwrap(

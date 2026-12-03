@@ -588,7 +588,7 @@ def test_reports_of_one_run_are_written_side_by_side(rule_runner: RuleRunner) ->
         "TEST-app.passes-test.xml",
     ]
     assert sorted({path.split("/")[1].rpartition("@resolve=")[2] for path in written}) == ["jvm-default", "other"]
-    failures = {path: ET.parse(Path(rule_runner.build_root, path)).getroot().get("failures") for path in written}
+    failures = {path: ET.parse(Path(rule_runner.build_root, path)).getroot().get("failures", "") for path in written}
     assert sorted(failures.values()) == ["0", "0", "1", "1"]
 
 

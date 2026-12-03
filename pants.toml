@@ -9,6 +9,7 @@ backend_packages = [
   "pants.backend.plugin_development",
   "pants.backend.experimental.python.lint.ruff.check",
   "pants.backend.experimental.python.lint.ruff.format",
+  "pants.backend.python.typecheck.mypy",
 ]
 
 [python-infer]

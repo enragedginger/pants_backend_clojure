@@ -187,7 +187,7 @@ class RebelSubsystem(JvmToolBase):
 
     @classproperty
     def default_lockfile_url(cls) -> str:
-        return shipped_lockfile_url(cls)
+        return shipped_lockfile_url(cls.default_lockfile_resource[1])
 
 
 async def _get_all_clojure_targets_in_resolve(all_targets: AllTargets, jvm: JvmSubsystem, resolve_name: str) -> tuple[Address, ...]:

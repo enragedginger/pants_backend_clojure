@@ -241,7 +241,7 @@ def _left_out_jars(
     """
     left_out = {entry.file_name for entry in provided.lockfile_entries}
     compiled_together = []
-    provided_first_party = []
+    provided_first_party: list[tuple[Digest, str]] = []
     for component, jars in _own_jars(entries).items():
         # A third-party JAR is the lockfile's business, above: an artifact's entry names its
         # dependencies' JARs too, and whether those go is not decided by who names them.
@@ -367,6 +367,8 @@ async def package_clojure_deploy_jar(
     - Transitive namespace compilation
     """
     main_namespace = field_set.main.value
+    # `main` is a required field, so Pants has refused a target without it before this runs.
+    assert main_namespace is not None
     skip_aot = main_namespace == "clojure.main"
 
     # Get transitive targets to find all Clojure sources
