@@ -366,7 +366,7 @@ def _no_tests_message(path: str, namespace: str, in_overrides: str) -> str:
         f"{namespace} ran no tests: no `deftest` of it was run, and nothing was asserted. A test file that tests "
         "nothing would pass for the wrong reason, so this is a failure.\n\n"
         f"If {path} holds helpers and no tests, it should not belong to a `clojure_tests` or `clojure_test` target "
-        "(by default a `clojure_tests` target takes the files named `test_*` as well as those named `*_test`). If it "
+        "(by default a `clojure_tests` target takes the files named `*_test.clj` and `*_test.cljc`). If it "
         "is right that it runs no tests, as with tests that a fixture leaves out here, set `allow_no_tests=True` on "
         f'its target; for one file of a `clojure_tests` target, that is `overrides={{"{in_overrides}": {{"allow_no_tests": True}}}}`.\n'
     )

@@ -46,16 +46,17 @@ pants repl --shell=clojure projects/example/project-a/src:java17
 pants repl --shell=nrepl projects/example/project-a/src:java17
 ```
 
-- Starts nREPL server on port 7888 (configurable)
+- Starts an nREPL server on a free port that the OS picks (the default, `[nrepl].port = 0`)
 - For editor integration (Calva, CIDER, Cursive, etc.)
-- Configure port: `--nrepl-port=<port>`; with `--nrepl-port=0` nREPL takes a free port
+- For a fixed port: `--nrepl-port=<port>`, or `port` under `[nrepl]` in `pants.toml`
 - Writes the port to `.nrepl-port` in the build root, where editors look for a running
   server, and removes the file when the server ends (Ctrl-C). Keep `.nrepl-port` out of
   version control. A server that is killed outright leaves the file behind. Two servers in
   one build root share the one `.nrepl-port`: the later one writes its port over the
   other's, and whichever ends first removes the file while the other still runs.
 - Prints one line when it is ready:
-  `nREPL server started on port 7888 on host localhost - nrepl://localhost:7888`
+  `nREPL server started on port 54321 on host localhost - nrepl://localhost:54321`
+  (the port differs from run to run unless one is set)
 - The server is started by nREPL's own command line (`nrepl.cmdline`), so nREPL's config
   files are read as they are outside Pants: `.nrepl.edn` in the build root and
   `~/.nrepl/nrepl.edn` (or `nrepl.edn` in the directory that `NREPL_CONFIG_DIR` names). The
@@ -194,7 +195,7 @@ pants help-advanced clojure-repl  # jvm_options is listed here
 pants help nrepl
 ```
 
-- `--nrepl-port=<port>`: Port to bind to (default: 7888)
+- `--nrepl-port=<port>`: Port to bind to (default: 0, a free port that the OS picks)
 - `--nrepl-host=<host>`: Host to bind to (default: 127.0.0.1)
 - `--nrepl-version=<version>`: nREPL version (default: 1.4.0)
 
@@ -261,7 +262,8 @@ lists the ones it has found.
 
 ### "Address already in use" (nREPL)
 
-**Cause**: Port 7888 is already in use
+**Cause**: A fixed port was set (`--nrepl-port` or `[nrepl].port`) and it is already in use.
+The default, 0, cannot collide.
 
 **Solution**: Specify a different port, or 0 to have nREPL take a free one (it prints the
 port and writes it to `.nrepl-port`):

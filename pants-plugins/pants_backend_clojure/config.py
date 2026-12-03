@@ -17,4 +17,4 @@ CLOJURE_SOURCE_EXTENSIONS = (".clj", ".cljc")
 CLOJURE_TEST_EXTENSIONS = (".clj", ".cljc")
 
 # Test file patterns
-CLOJURE_TEST_PATTERNS = ("*_test.clj", "*_test.cljc", "test_*.clj", "test_*.cljc")
+CLOJURE_TEST_PATTERNS = ("*_test.clj", "*_test.cljc")

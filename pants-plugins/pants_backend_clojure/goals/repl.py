@@ -143,9 +143,10 @@ class NReplSubsystem(Subsystem):
     )
 
     port = IntOption(
-        default=7888,
+        default=0,
         help=(
-            "Port for nREPL server to bind to. Use 0 to let the OS pick a free ephemeral port.\n\n"
+            "Port for nREPL server to bind to. With 0, the default, the OS picks a free port, so two servers "
+            "never collide.\n\n"
             "The port in use is printed on startup and written to `.nrepl-port` in the build root, which is where "
             "editors look for it. The file is removed when the server ends."
         ),

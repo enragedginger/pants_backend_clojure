@@ -111,8 +111,6 @@ def test_clojure_sources_default_globs() -> None:
         "*.cljc",
         "!*_test.clj",
         "!*_test.cljc",
-        "!test_*.clj",
-        "!test_*.cljc",
     )
 
 
@@ -266,8 +264,6 @@ def test_clojure_tests_default_globs() -> None:
     assert ClojureTestsGeneratorSourcesField.default == (
         "*_test.clj",
         "*_test.cljc",
-        "test_*.clj",
-        "test_*.cljc",
     )
 
 
@@ -275,8 +271,12 @@ def test_clojure_sources_excludes_tests_by_default() -> None:
     """Test that clojure_sources excludes test files by default."""
     assert "!*_test.clj" in ClojureSourcesGeneratorSourcesField.default
     assert "!*_test.cljc" in ClojureSourcesGeneratorSourcesField.default
-    assert "!test_*.clj" in ClojureSourcesGeneratorSourcesField.default
-    assert "!test_*.cljc" in ClojureSourcesGeneratorSourcesField.default
+
+
+def test_a_file_named_test_something_is_a_source_by_default() -> None:
+    """`test_helpers.clj` is a helper in Clojure's naming, not a test: a test namespace ends in `-test`."""
+    assert not any("test_*" in glob for glob in ClojureSourcesGeneratorSourcesField.default)
+    assert not any("test_*" in glob for glob in ClojureTestsGeneratorSourcesField.default)
 
 
 def test_generate_clojure_test_targets(rule_runner: RuleRunner) -> None:
