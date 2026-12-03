@@ -41,6 +41,8 @@ python_distribution(
     name="wheel",
     dependencies=[
         ":pants-plugin-sources@parametrize=pants-2.33",
+        # At the root of what setuptools builds from, where it looks for a licence file.
+        "//:license",
         "!!3rdparty/python:pants-2.33#pantsbuild.pants",
         "!!3rdparty/python:pants-2.33#pantsbuild.pants.testutil",
     ],

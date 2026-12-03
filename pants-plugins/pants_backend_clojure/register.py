@@ -1,5 +1,8 @@
 """Clojure backend for Pants."""
 
+from pants.jvm import jvm_common
+from pants.jvm.dependency_inference import artifact_mapper
+
 from pants_backend_clojure import (
     clojure_symbol_mapping,
     compile_clj,
@@ -38,6 +41,9 @@ def target_types():
         ClojureTestTarget,
         ClojureTestsGeneratorTarget,
         ClojureDeployJarTarget,
+        # `jvm_artifact` and the other JVM targets, which every JVM backend of Pants registers:
+        # with them the plugin loads without `pants.backend.experimental.java` beside it.
+        *jvm_common.target_types(),
     ]
 
 
@@ -59,4 +65,11 @@ def rules():
         *namespace_analysis.rules(),
         *tools_build.rules(),
         *tools_build_uberjar.rules(),
+        *jvm_common.rules(),
+        *artifact_mapper.rules(),
     ]
+
+
+def build_file_aliases():
+    """`jvm_exclude` and the other names that BUILD files of JVM code use."""
+    return jvm_common.build_file_aliases()

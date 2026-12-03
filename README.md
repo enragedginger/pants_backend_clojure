@@ -67,7 +67,6 @@ Add the plugin to your `pants.toml`:
 pants_version = "2.33.2"
 plugins = ["pants-backend-clojure==0.3.0"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
 
@@ -84,6 +83,10 @@ repos = [
 [jvm.resolves]
 jvm-default = "locks/jvm-default.lock"
 ```
+
+The plugin brings `jvm_artifact` and the rest of Pants' JVM support with it. For Java sources
+beside the Clojure ones (`java_sources`, `junit_tests`), add `"pants.backend.experimental.java"`
+to `backend_packages` as well.
 
 ## Quick Start
 
@@ -641,7 +644,6 @@ Load the plugin directly from source with no build step. In the consuming projec
 [GLOBAL]
 pythonpath = ["/path/to/pants-backend-clojure/pants-plugins"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
 ```
@@ -663,7 +665,6 @@ Then in the consuming project's `pants.toml`:
 [GLOBAL]
 plugins = ["pants-backend-clojure==0.3.0"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
 
