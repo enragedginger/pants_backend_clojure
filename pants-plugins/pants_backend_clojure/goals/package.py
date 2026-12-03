@@ -61,7 +61,6 @@ from pants_backend_clojure.target_types import (
     ClojureMainNamespaceField,
     ClojureProvidedDependenciesField,
     ClojureSourceField,
-    ClojureTestSourceField,
 )
 from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarRequest,
@@ -375,9 +374,7 @@ async def package_clojure_deploy_jar(
     trans_targets = await transitive_targets(TransitiveTargetsRequest([field_set.address]), **implicitly())
 
     # Find all Clojure source targets in dependencies
-    clojure_source_targets = [
-        tgt for tgt in trans_targets.dependencies if tgt.has_field(ClojureSourceField) or tgt.has_field(ClojureTestSourceField)
-    ]
+    clojure_source_targets = [tgt for tgt in trans_targets.dependencies if tgt.has_field(ClojureSourceField)]
 
     # Find non-Clojure targets that register a ClasspathEntryRequest (e.g., tailwind_css).
     # These must be explicit root addresses because Pants resource generators use
@@ -425,15 +422,13 @@ async def package_clojure_deploy_jar(
         )
 
         first_party_source_fields = [
-            tgt[ClojureSourceField] if tgt.has_field(ClojureSourceField) else tgt[ClojureTestSourceField]
-            for tgt in clojure_source_targets
-            if tgt.address not in provided_deps.addresses
+            tgt[ClojureSourceField] for tgt in clojure_source_targets if tgt.address not in provided_deps.addresses
         ]
         if first_party_source_fields:
             first_party_sources = await determine_source_files(
                 SourceFilesRequest(
                     first_party_source_fields,
-                    for_sources_types=(ClojureSourceField, ClojureTestSourceField),
+                    for_sources_types=(ClojureSourceField,),
                 ),
             )
             stripped_sources = await strip_source_roots(first_party_sources)
@@ -465,12 +460,7 @@ async def package_clojure_deploy_jar(
     # =========================================================================
 
     # Get source files for validation
-    source_fields = []
-    for tgt in clojure_source_targets:
-        if tgt.has_field(ClojureSourceField):
-            source_fields.append(tgt[ClojureSourceField])
-        elif tgt.has_field(ClojureTestSourceField):
-            source_fields.append(tgt[ClojureTestSourceField])
+    source_fields = [tgt[ClojureSourceField] for tgt in clojure_source_targets]
 
     if not source_fields:
         raise ValueError(
@@ -507,26 +497,18 @@ async def package_clojure_deploy_jar(
     )
 
     # Get stripped source files for RUNTIME first-party code (excluding provided)
-    runtime_source_fields = [
-        tgt[ClojureSourceField] if tgt.has_field(ClojureSourceField) else tgt[ClojureTestSourceField]
-        for tgt in clojure_source_targets
-        if tgt.address not in provided_deps.addresses
-    ]
+    runtime_source_fields = [tgt[ClojureSourceField] for tgt in clojure_source_targets if tgt.address not in provided_deps.addresses]
 
     # Get stripped source files for PROVIDED first-party code
     # These are needed for compilation but should not be packaged
-    provided_source_fields = [
-        tgt[ClojureSourceField] if tgt.has_field(ClojureSourceField) else tgt[ClojureTestSourceField]
-        for tgt in clojure_source_targets
-        if tgt.address in provided_deps.addresses
-    ]
+    provided_source_fields = [tgt[ClojureSourceField] for tgt in clojure_source_targets if tgt.address in provided_deps.addresses]
 
     # Get both sets of stripped sources
     if runtime_source_fields:
         runtime_sources = await determine_source_files(
             SourceFilesRequest(
                 runtime_source_fields,
-                for_sources_types=(ClojureSourceField, ClojureTestSourceField),
+                for_sources_types=(ClojureSourceField,),
             ),
         )
         stripped_runtime_sources = await strip_source_roots(runtime_sources)
@@ -540,7 +522,7 @@ async def package_clojure_deploy_jar(
         provided_sources = await determine_source_files(
             SourceFilesRequest(
                 provided_source_fields,
-                for_sources_types=(ClojureSourceField, ClojureTestSourceField),
+                for_sources_types=(ClojureSourceField,),
             ),
         )
         stripped_provided_sources = await strip_source_roots(provided_sources)
