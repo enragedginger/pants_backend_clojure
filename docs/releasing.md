@@ -45,6 +45,8 @@ git push origin releases/v0.2.0
    - **version**: the version string without any prefix (e.g., `0.2.0`).
      This must exactly match `PLUGIN_VERSION`, or the package step fails
      when it can't find `dist/pants_backend_clojure-<version>-...`.
+   The workflow stops at its first step unless **ref** is exactly
+   `releases/v<version>`, and the checkout fails if no such tag exists.
 4. Click **Run workflow**
 
 Or from the CLI:
