@@ -113,7 +113,7 @@ def test_package_simple_deploy_jar(rule_runner: RuleRunner) -> None:
 
     # Should produce a JAR artifact
     assert len(result.artifacts) == 1
-    assert result.artifacts[0].relpath.endswith(".jar")
+    assert (result.artifacts[0].relpath or "").endswith(".jar")
 
 
 def test_package_deploy_jar_includes_source_files(rule_runner: RuleRunner) -> None:

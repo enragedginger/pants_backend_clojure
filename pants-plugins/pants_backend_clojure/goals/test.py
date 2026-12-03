@@ -312,7 +312,7 @@ def _forward_slot_var(process: Process, slot_var: str | None) -> Process:
 
 
 class ClojureTestRequest(TestRequest):
-    tool_subsystem = ClojureTestSubsystem
+    tool_subsystem = ClojureTestSubsystem  # type: ignore[assignment]
     field_set_type = ClojureTestFieldSet
     supports_debug = True
 
@@ -454,6 +454,7 @@ async def setup_clojure_test_for_target(
     # Get environment variables: merge [test].extra_env_vars with per-target extra_env_vars
     field_set_extra_env = await environment_vars_subset(
         EnvironmentVarsRequest(request.field_set.extra_env_vars.value or ()),
+        **implicitly(),
     )
     extra_env = {**test_extra_env.env, **field_set_extra_env}
 

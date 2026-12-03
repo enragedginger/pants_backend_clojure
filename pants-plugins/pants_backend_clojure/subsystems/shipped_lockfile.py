@@ -18,9 +18,10 @@ _REPOSITORY = "https://github.com/enragedginger/pants_backend_clojure"
 SHIPPED_LOCKFILES = "pants_backend_clojure.subsystems"
 
 
-def shipped_lockfile_url(tool: type[JvmToolBase]) -> str:
-    """What the help of a tool's `lockfile` option links to. Pants' own would look for the file in Pants."""
-    return f"{_REPOSITORY}/blob/main/pants-plugins/pants_backend_clojure/subsystems/{tool.default_lockfile_resource[1]}"
+def shipped_lockfile_url(file_name: str) -> str:
+    """What the help of a tool's `lockfile` option links to, for the lockfile of that name in this
+    package. Pants' own would look for the file in Pants."""
+    return f"{_REPOSITORY}/blob/main/pants-plugins/pants_backend_clojure/subsystems/{file_name}"
 
 
 def classpath_request_of(tool: JvmToolBase) -> ToolClasspathRequest:
@@ -32,13 +33,15 @@ def classpath_request_of(tool: JvmToolBase) -> ToolClasspathRequest:
     what was set and what to do.
     """
     scope = tool.options_scope
+    # What the tool is called: each of the plugin's tools has a `name`, which `JvmToolBase` does not declare.
+    name = getattr(tool, "name", scope)
     if tool.lockfile == DEFAULT_TOOL_LOCKFILE and tool.version != tool.default_version:
         raise ValueError(
             softwrap(
                 f"""
                 `[{scope}].version` is set to {tool.version}, and the lockfile that comes with the
-                plugin is for {tool.name} {tool.default_version}. A lockfile is what says which JARs
-                {tool.name} is made of, so another version needs one of its own.
+                plugin is for {name} {tool.default_version}. A lockfile is what says which JARs
+                {name} is made of, so another version needs one of its own.
 
                 Set `[{scope}].lockfile` to a path in the repository, such as `locks/{scope}.lock`,
                 and run `pants generate-lockfiles --resolve={scope}`. Or leave `version` unset to

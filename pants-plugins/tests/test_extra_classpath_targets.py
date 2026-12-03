@@ -128,6 +128,7 @@ async def compile_mock_asset(
 
     target = request.component.representative
     output_path = target[MockAssetOutputPathField].value
+    assert output_path is not None
 
     # Create a simple output file (simulates CSS compilation etc.)
     content_digest = await create_digest(CreateDigest([FileContent(output_path, b"/* compiled asset */\n")]))
@@ -337,7 +338,7 @@ def test_deploy_jar_without_custom_target_still_works(
     result = rule_runner.request(BuiltPackage, [field_set])
 
     assert len(result.artifacts) == 1
-    assert result.artifacts[0].relpath.endswith(".jar")
+    assert (result.artifacts[0].relpath or "").endswith(".jar")
 
 
 def test_source_only_deploy_jar_includes_custom_classpath_entry_target(

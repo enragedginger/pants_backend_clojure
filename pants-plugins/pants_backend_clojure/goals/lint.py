@@ -100,7 +100,7 @@ _NOT_LINTING = "clj-kondo v"
 
 class CljKondoRequest(LintTargetsRequest):
     field_set_type = CljKondoFieldSet
-    tool_subsystem = CljKondo
+    tool_subsystem = CljKondo  # type: ignore[assignment]
     partitioner_type = PartitionerType.CUSTOM
 
 

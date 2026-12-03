@@ -22,7 +22,7 @@ from pants_backend_clojure.target_types import CljfmtFieldSet
 
 class CljfmtRequest(FmtTargetsRequest):
     field_set_type = CljfmtFieldSet
-    tool_subsystem = Cljfmt
+    tool_subsystem = Cljfmt  # type: ignore[assignment]
     partitioner_type = PartitionerType.DEFAULT_SINGLE_PARTITION
 
 

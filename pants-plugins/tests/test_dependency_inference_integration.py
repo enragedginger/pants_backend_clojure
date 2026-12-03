@@ -784,7 +784,7 @@ def test_plugin_inference_requests_that_apply_to_a_target(rule_runner: RuleRunne
     applicable = sorted(
         request_type.__name__
         for request_type in union_membership[InferDependenciesRequest]
-        if request_type.__module__.startswith("pants_backend_clojure.") and request_type.infer_from.is_applicable(target)
+        if request_type.__module__.startswith("pants_backend_clojure.") and request_type.infer_from.is_applicable(target)  # type: ignore[misc]
     )
 
     assert applicable == [
