@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pants.option.option_types import BoolOption, IntOption, SkipOption, StrListOption
+from pants.option.option_types import IntOption, SkipOption, StrListOption
 from pants.option.subsystem import Subsystem
 from pants.util.strutil import softwrap
 
@@ -22,30 +22,6 @@ class ClojureCheckSubsystem(Subsystem):
     )
 
     skip = SkipOption("check")
-
-    use_aot = BoolOption(
-        default=False,
-        help=softwrap(
-            """
-            Use AOT compilation instead of namespace loading for checking.
-
-            Namespace loading (default) is faster and sufficient for most cases.
-            AOT compilation is more thorough and validates :gen-class and other
-            AOT-specific features, but is slower.
-            """
-        ),
-    )
-
-    fail_on_warnings = BoolOption(
-        default=False,
-        help=softwrap(
-            """
-            Treat Clojure compilation warnings as errors.
-
-            When enabled, warnings such as reflection warnings will cause the check to fail.
-            """
-        ),
-    )
 
     timeout = IntOption(
         default=None,

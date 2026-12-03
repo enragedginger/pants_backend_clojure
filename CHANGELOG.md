@@ -7,6 +7,164 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+This release comes from a review of the whole plugin. Most of it is fixes, and several of
+them change what a build does. Read "Upgrading" before you take it.
+
+### Upgrading
+
+Each item is something that can change or break an existing repository.
+
+**Options and fields that were renamed or removed**
+
+- `[clojure-test-runner].args` and `[clojure-check].args` are now `jvm_options`. Each list
+  element is one JVM option, with no shell-style splitting. A `pants.toml` with the old name
+  fails with "Invalid option 'args'". `-Xmx` is refused there by Pants; use
+  `[GLOBAL].process_per_child_memory_usage`.
+- Removed options: `[clojure-check].use_aot` and `fail_on_warnings` (they did nothing),
+  `[clj-kondo].use_cache`, and the whole `[clojure-infer]` scope (it was never registered).
+- Removed fields: `experimental_provides_types` on the source and test targets, and `main` on
+  `clojure_source` and `clojure_sources`. A BUILD file that sets them fails with an
+  unrecognized-field error.
+- Setting `[clojure-tools-build].version` or `[rebel-repl].version` to anything but the
+  default now also needs a lockfile: set `lockfile` under the same heading and run
+  `pants generate-lockfiles --resolve=clojure-tools-build` (or `rebel-repl`). Without it the
+  goal stops and says so.
+
+**Defaults that changed**
+
+- `clojure_tests` takes `*_test.clj` and `*_test.cljc` by default and no longer `test_*.clj`.
+  `clojure_sources` no longer leaves `test_*` files out. A real test in a file named
+  `test_foo.clj` that relied on the default becomes a source and stops running: rename it or
+  set `sources`.
+- `[nrepl].port` defaults to 0, a free port that the OS picks, instead of 7888. The port is in
+  the banner and in `.nrepl-port`. Set `[nrepl].port = 7888` to keep the old one.
+- A test file that runs no tests and asserts nothing now fails. Move helper files to a
+  `clojure_sources` target, or set `allow_no_tests=True` on the target (for one file, through
+  `overrides`).
+
+**Source roots**
+
+- `pants repl` and `pants generate-deps-edn` now take source roots from Pants, as `test`,
+  `check` and `package` always did. A repository with `src/` and `test/` that never configured
+  `[source]` must set `root_patterns = ["src", "test"]` (or `marker_filenames`), or namespaces
+  under `test/` no longer load in the REPL. `pants roots` shows what Pants has. Pants now warns,
+  once per resolve, when Clojure files declare namespaces that cannot be loaded from its
+  source roots, and says what to set.
+
+**Dependency inference finds different things**
+
+- Requires and imports inside `#?(:cljs ...)` and inside top-level `(comment ...)` blocks are
+  no longer dependencies. A dev tool that only a comment block loads is no longer on the
+  classpath or in deploy jars; depend on it from a dev-only target to have it in `pants repl`.
+- First-party namespaces are found by the `ns` form a file declares, not by its path. Two files
+  that declare one namespace in a resolve give an ambiguity warning and need an explicit
+  dependency. A namespace that exists only in another resolve is no longer inferred.
+- More third-party namespaces are inferred: libraries whose `ns` form carries metadata
+  (data.json, tools.cli, tools.logging and most of clojure-contrib), `javax.*` artifacts, and
+  Java classes used by full name without an `:import`. Expect new ambiguity warnings where two
+  artifacts provide the same namespace or share a group; `packages=` on the right artifact or
+  a `!` ignore settles each.
+- A `packages=` pattern on a `jvm_artifact` now wins over what any JAR holds, and the most
+  specific pattern wins. A broad pattern such as `clojure.**` claims other libraries'
+  namespaces, so keep patterns narrow.
+- A missing or unreadable lockfile for a resolve that Clojure targets use is an error, for
+  `dependencies`, `dependents`, `peek` and `paths` as well as builds. A clj-kondo failure on one
+  file fails inference for the resolve instead of silently giving no dependencies.
+- Run `pants dependencies ::` before and after the upgrade on a real repository and read the
+  difference.
+
+**Deploy jars**
+
+- `provided` leaves out a provided target and what only it leads to. A dependency that the
+  rest of the application also uses stays in the jar; earlier releases dropped it. Jars can get
+  larger. To keep a shared library out, name it in `provided` too.
+- Classes compiled from a provided library that ships source are left out with its JAR. Where
+  the jar's compiled code refers to such a class by name (a record, a type, a protocol's
+  interface), the library has to be supplied compiled where the jar runs.
+- A first-party file now always beats a library's file of the same path. Between libraries the
+  winner follows classpath order.
+- Licence files of dependencies (`LICENSE`, `META-INF/LICENSE`) are kept and merged. They used
+  to be left out of every jar.
+- Earlier releases documented direct linking as always on. Jars were never compiled with it,
+  and still are not unless `direct_linking=True` is set.
+
+**Lint and format**
+
+- `pants lint` can report new findings: clj-kondo now sees your dependencies (arity checks and
+  the like), cross-namespace checks between first-party files work, and the configs that
+  libraries ship for their macros apply. `[clj-kondo].use_classpath = false` turns the
+  dependency part off.
+- `[clj-kondo].args` now take effect, and may not contain `--dependencies`, `--skip-lint`,
+  `--cache` or `--cache-dir`.
+- cljfmt failures (a file it cannot parse, rejected `[cljfmt].args`, an unreadable config) now
+  fail `pants fmt` and `pants lint` instead of reporting no changes.
+- Only `.cljfmt.edn` or `cljfmt.edn` at the repository root is used as cljfmt's config. A
+  personal `~/.config/clj-kondo/config.edn` no longer affects `pants lint` or inference.
+
+**Other**
+
+- `pants check` starts a fresh JVM for each file, and results cached by 0.3.0 are not reused.
+  Checks that passed wrongly on a reused JVM can fail after the upgrade.
+- `pants check` prints `Loaded:`, `Failed to load` and `Skipped:` in plain ASCII.
+- `pants generate-deps-edn` lists only the artifacts the resolve declares, at the lockfile's
+  versions, and no longer every lockfile entry with `:exclusions [*/*]`. It refuses to
+  overwrite a `deps.edn` it did not write unless `--overwrite` is passed.
+- nREPL is started by its own command line, so `.nrepl.edn` and `~/.nrepl/nrepl.edn` are read.
+  Middleware named there must be on the REPL classpath or the server does not start.
+
+### Added
+
+- `direct_linking` field on `clojure_deploy_jar` (default `False`).
+- `overrides` field on `clojure_sources` and `clojure_tests`.
+- `skip_clojure_check` field, and `[clojure-check].timeout` to stop a check that never
+  finishes loading.
+- `allow_no_tests` field on `clojure_test` and `clojure_tests`.
+- JUnit XML reports: `pants test --test-report` writes one per Clojure test file under
+  `dist/test/reports/`.
+- `pants repl --shell=nrepl` writes `.nrepl-port` in the build root and removes it on exit.
+  Arguments after `--` reach nREPL's command line.
+- `[clojure-repl].jvm_options` and `[rebel-repl].jvm_options`. REPLs also get
+  `[jvm].global_options`.
+- `[clojure-tools-build].jvm_options`, `compile_jvm_options` (where `-Xmx` for a large compile
+  goes) and `timeout` (default 600 seconds).
+- tools.build and Rebel Readline are resolved from lockfiles shipped with the plugin, so their
+  JARs are pinned with checksums.
+- `[jvm].reproducible_jars` is honoured by deploy jars.
+- Source-only jars (`main="clojure.main"`) are built by tools.build like compiled ones, and
+  carry their dependencies' `META-INF/services`, `data_readers` and multi-release classes.
+- A `(gen-class :name ... :main true)` form at the top level is accepted in place of the
+  `:gen-class` clause of `ns`.
+- The generated `deps.edn` has `:nrepl` and `:rebel` aliases that start (`clj -M:nrepl`), paths
+  relative to the file, and resources directories.
+- The plugin loads with `pants_backend_clojure` alone in `backend_packages`.
+  `pants.backend.experimental.java` is needed only for Java sources.
+- A Pants older than 2.33 gets an error that names the version needed.
+- The wheel and the source archive include `LICENSE`.
+
+### Fixed
+
+- `skip_cljfmt`, `skip_clj_kondo` and `[clj-kondo].skip` now skip, and the two fields are
+  accepted on `clojure_sources` and `clojure_tests`.
+- `pants test` finds a test file's namespace as Clojure reads it: capitals or `!` in the name,
+  an `ns` form in a comment above the real one, and metadata on the `ns` form no longer run
+  the wrong namespace or fail to load.
+- A namespace that fails to load, or a fixture that throws, prints its full error in the test
+  output instead of the path of a temp file.
+- `pants check` loads a file that has no `ns` form by its path, and names a file with several
+  `ns` forms by the one at its path.
+- `pants repl` takes its JDK from the requested targets, not from the alphabetically first
+  Clojure target of the resolve.
+- A top-level `src/` or `test/` gets the inferred dependency on its sibling `resources/`.
+- The main class of a deploy jar is right for a `ns` form with metadata, a `:gen-class :name`
+  with metadata or a dash, and is no longer read from comments.
+- Providing an artifact no longer also leaves out one whose name begins the same way (`lib`
+  and `lib_2.13`).
+- tools.build's working files stay inside the Pants sandbox.
+- clj-kondo no longer shares one cache across every run on the machine.
+- The download mapping for a cljfmt binary that does not exist (macOS on Intel) is removed.
+- `generate-deps-edn` writes repository URLs without their user and password, and does not
+  print them in warnings.
+
 ## [0.3.0] - 2026-11-24
 
 ### Changed
@@ -44,6 +202,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (OS-assigned ephemeral port) the message previously printed
   "nREPL server started on port 0". The `[nrepl].port` help text now also
   documents the `0` auto-select behavior.
+
+## [0.2.4] - 2026-05-25
+
+### Added
+
+- `environment` field on `clojure_source(s)`, `clojure_test(s)` and `clojure_deploy_jar`, so
+  tests and packaging can run in a configured Pants environment (for example remote
+  execution) instead of always running locally.
 
 ## [0.2.3] - 2026-05-24
 
