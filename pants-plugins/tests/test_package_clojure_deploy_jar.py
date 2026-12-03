@@ -44,7 +44,6 @@ _JVM_RESOLVES = {
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
-        preserve_tmpdirs=True,
         target_types=[ClojureSourceTarget, ClojureDeployJarTarget, JvmArtifactTarget],
         rules=[
             *JVM_BASE_RULES,

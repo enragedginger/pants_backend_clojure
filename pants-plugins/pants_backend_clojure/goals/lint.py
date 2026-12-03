@@ -353,7 +353,7 @@ async def partition_clj_kondo_by_resolve(
     )
     return Partitions(
         Partition(tuple(resolves_to_field_sets[resolve]), CljKondoPartitionMetadata(resolve=resolve, analysis_digest=analysis))
-        for resolve, analysis in zip(resolves, analyses)
+        for resolve, analysis in zip(resolves, analyses, strict=True)
     )
 
 

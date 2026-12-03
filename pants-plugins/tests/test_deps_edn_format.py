@@ -223,7 +223,8 @@ def test_credentials_in_a_repository_url_are_not_written() -> None:
     assert repos == {"nexus-example-com": "https://nexus.example.com/repository/releases?x=1", "1-8081": "https://[::1]:8081/r"}
     assert had_credentials is True
     content = format_deps_edn(DepsEdn("r", "pants generate-deps-edn --resolve=r", (), (), {}, repos, "1.4.0", "0.1.4"))
-    assert "s3cr3t" not in content and "token" not in content
+    assert "s3cr3t" not in content
+    assert "token" not in content
 
 
 # -----------------------------------------------------------------------------------------------

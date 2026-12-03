@@ -29,7 +29,6 @@ from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_cloj
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
-        preserve_tmpdirs=True,
         rules=[
             *JVM_BASE_RULES,
             *artifact_mapper.rules(),

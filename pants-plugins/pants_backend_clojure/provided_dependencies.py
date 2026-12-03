@@ -308,7 +308,7 @@ async def resolve_provided_dependencies(
         return _NOTHING_PROVIDED
 
     provided_addresses = await resolve_unparsed_address_inputs(request.field.to_unparsed_address_inputs(), **implicitly())
-    named_by = dict(zip(provided_addresses, await concurrently(_targets_named_by(address) for address in provided_addresses)))
+    named_by = dict(zip(provided_addresses, await concurrently(_targets_named_by(address) for address in provided_addresses), strict=True))
     root_targets = list({target.address: target for targets in named_by.values() for target in targets}.values())
     roots = frozenset(target.address for target in root_targets)
 
