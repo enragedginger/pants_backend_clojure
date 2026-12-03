@@ -700,6 +700,7 @@ change that).
 - [Third-party dependencies](docs/THIRD_PARTY_DEPENDENCIES.md): how a `require` finds its `jvm_artifact`, and `packages=`
 - [AOT compilation](docs/aot_compilation.md): what a deploy jar compiles, `:gen-class`, direct linking
 - [Provided dependencies](docs/provided_dependencies.md): what `provided` leaves out of a jar
+- [JDKs and resolves](docs/jdk_and_resolves.md): why a resolve does not choose a JDK, and nailgun on JDKs after 17
 - [Uberjars compared](docs/uberjar_comparison.md): how these jars differ from Leiningen's and from tools.build used by hand
 
 ## Example Projects
