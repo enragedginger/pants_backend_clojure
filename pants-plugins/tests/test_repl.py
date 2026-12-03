@@ -553,7 +553,7 @@ def test_repl_env_only_prefixes_coursier_cache_paths() -> None:
 _CLOJARS = "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']"
 _MAIN = {
     ClojureRepl: ("clojure.main", "--repl"),
-    ClojureNRepl: ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "7888"),
+    ClojureNRepl: ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "0"),
 }
 
 
@@ -931,7 +931,7 @@ def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
     request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
 
     # Starts an nREPL server by nREPL's own command line, with the nREPL jar on the classpath.
-    assert request.args[-7:] == ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "7888")
+    assert request.args[-7:] == ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "0")
     classpath = request.args[request.args.index("-cp") + 1].split(":")
     assert any("nrepl" in entry and entry.endswith(".jar") for entry in classpath)
     assert request.run_in_workspace is True
