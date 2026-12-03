@@ -660,8 +660,8 @@ backend_packages = [
 ```
 
 No rebuild is needed, but a running Pants daemon keeps the plugin code it started with: after
-changing the plugin, run the consuming project's commands with `--no-pantsd`, or the old code
-answers. This way of loading does not test packaging or dependency metadata.
+changing the plugin, restart the consuming project's daemon or run its commands with
+`--no-pantsd`, or the old code answers. This way of loading does not test packaging or dependency metadata.
 
 ### Full validation: local wheel
 

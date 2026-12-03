@@ -1,5 +1,7 @@
 [GLOBAL]
 pants_version = "2.33.2"
+# Off because Pants' javac hangs under nailgun on JDK 21, which the java21 example targets use
+# (seen with Pants 2.33.2). The plugin's own JVM processes never use nailgun, whatever is set here.
 process_execution_local_enable_nailgun = false
 pythonpath = ["%(buildroot)s/pants-plugins"]
 backend_packages = [

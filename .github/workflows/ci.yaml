@@ -44,10 +44,6 @@ jobs:
       - name: Lint and typecheck
         run: "pants lint check ::"
 
-      # pants.toml turns nailgun off; a user's Pants has it on unless they say otherwise.
-      - name: Check the example projects with nailgun on
-        run: "pants --process-execution-local-enable-nailgun check projects::"
-
       # The plugin's own tests, and the example projects' tests run by the plugin.
       - name: Run tests
         run: "pants test ::"

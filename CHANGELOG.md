@@ -70,6 +70,13 @@ Each item is something that can change or break an existing repository.
 - A missing or unreadable lockfile for a resolve that Clojure targets use is an error, for
   `dependencies`, `dependents`, `peek` and `paths` as well as builds. A clj-kondo failure on one
   file fails inference for the resolve instead of silently giving no dependencies.
+- A `jvm_artifact` that sets `packages=` still has its JAR read, so a pattern on a JAR that
+  bundles other libraries no longer narrows it; put the pattern on the namespace's real owner.
+- Only `resources`, `resource`, `files`, `file` and generic `target` targets named `resources`
+  are inferred as the sibling `resources/` of a `src/` or `test/`. A `resources/BUILD` that
+  does not parse fails inference instead of dropping the dependency.
+- A broken `.clj-kondo/config.edn` in the repository fails inference, `check`, `package` and
+  `repl` with clj-kondo's error.
 - Run `pants dependencies ::` before and after the upgrade on a real repository and read the
   difference.
 
@@ -85,6 +92,11 @@ Each item is something that can change or break an existing repository.
   winner follows classpath order.
 - Licence files of dependencies (`LICENSE`, `META-INF/LICENSE`) are kept and merged. They used
   to be left out of every jar.
+- A provided Java or `resources` target is left out of the jar even when kept code depends on
+  it.
+- New errors when packaging: a main namespace with `:gen-class` and no `-main` function on a
+  class that can only be started; and, for source-only jars, a path that is a file in one JAR
+  and a directory in another, or a dependency JAR that cannot be read.
 - Earlier releases documented direct linking as always on. Jars were never compiled with it,
   and still are not unless `direct_linking=True` is set.
 
@@ -108,7 +120,8 @@ Each item is something that can change or break an existing repository.
 - `pants check` prints `Loaded:`, `Failed to load` and `Skipped:` in plain ASCII.
 - `pants generate-deps-edn` lists only the artifacts the resolve declares, at the lockfile's
   versions, and no longer every lockfile entry with `:exclusions [*/*]`. It refuses to
-  overwrite a `deps.edn` it did not write unless `--overwrite` is passed.
+  overwrite a `deps.edn` it did not write unless `--overwrite` is passed, and stops with "No
+  source root found" where a Clojure file has none.
 - nREPL is started by its own command line, so `.nrepl.edn` and `~/.nrepl/nrepl.edn` are read.
   Middleware named there must be on the REPL classpath or the server does not start.
 

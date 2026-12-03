@@ -63,15 +63,17 @@ jobs:
 
       - name: Package the plugin
         id: package
+        env:
+          PLUGIN_VERSION: ${{ github.event.inputs.version }}
         run: |
           pants package pants-plugins:wheel
-          wheel_file="dist/pants_backend_clojure-${{ github.event.inputs.version }}-py3-none-any.whl"
+          wheel_file="dist/pants_backend_clojure-$PLUGIN_VERSION-py3-none-any.whl"
           if [ ! -r "$wheel_file" ]; then
             ls dist/* || true
             echo "ERROR: No wheel file found at $wheel_file." 1>&2
             exit 1
           fi
-          source_archive_file="dist/pants_backend_clojure-${{ github.event.inputs.version }}.tar.gz"
+          source_archive_file="dist/pants_backend_clojure-$PLUGIN_VERSION.tar.gz"
           if [ ! -r "$source_archive_file" ]; then
             ls dist/* || true
             echo "ERROR: No source archive found at $source_archive_file." 1>&2
@@ -113,10 +115,13 @@ jobs:
 
       - name: Upload artifacts to draft release
         run: |
-          gh release upload ${{ github.event.inputs.ref }} ${{ steps.package.outputs.wheel-local-path }}
-          gh release upload ${{ github.event.inputs.ref }} ${{ steps.package.outputs.source-archive-file }}
+          gh release upload "$REF" "$WHEEL"
+          gh release upload "$REF" "$SOURCE_ARCHIVE"
         env:
           GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.inputs.ref }}
+          WHEEL: ${{ steps.package.outputs.wheel-local-path }}
+          SOURCE_ARCHIVE: ${{ steps.package.outputs.source-archive-file }}
 
       - name: Upload pants.log
         if: always()
