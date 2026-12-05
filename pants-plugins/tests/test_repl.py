@@ -10,10 +10,11 @@ from pants.core.goals.repl import ReplImplementation, ReplRequest
 from pants.core.target_types import GenericTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
+from pants.engine.fs import DigestContents
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import Target
-from pants.jvm.jdk_rules import JdkRequest
+from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest
 from pants.jvm.target_types import JvmArtifactTarget, JvmJdkField
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.goals.repl import (
@@ -980,9 +981,30 @@ def test_nrepl_host_and_port_are_arguments_of_nrepls_own_command_line(rule_runne
 
 _ALL_REPLS = [ClojureRepl, ClojureNRepl, ClojureRebelRepl]
 
-# No such JDK exists, so preparing it fails. That makes the JDK a REPL request settles on
-# observable without downloading a second real JDK.
+# No such JDK exists. That makes the JDK a REPL request settles on observable without
+# downloading a second real JDK: see `_jdk_asked_of_coursier`.
 _NO_SUCH_JDK = "nosuchvendor:99"
+
+
+def _jdk_asked_of_coursier(rule_runner: RuleRunner, repl: ReplImplementation) -> str:
+    """Text that names the JDK Coursier was asked for when the REPL was prepared.
+
+    Pants finds a JDK with `$(cs java-home --jvm=ID)/bin/java -version`. For an ID that does not
+    exist Coursier prints nothing, and what happens next depends on the machine:
+
+    - Where there is no `/bin/java` (macOS), the command fails, and the error names the ID.
+    - Where there is one (most Linux systems), the command passes and the REPL is prepared on
+      that Java. The ID is then in the script Pants writes to put the JDK in place.
+
+    So this returns the error in the first case and the script in the second. Either names
+    the JDK that was asked for, and no other.
+    """
+    try:
+        request = rule_runner.request(ReplRequest, [repl])
+    except ExecutionError as e:
+        return str(e)
+    scripts = rule_runner.request(DigestContents, [request.immutable_input_digests[JdkEnvironment.bin_dir]])
+    return next(file.content.decode() for file in scripts if file.path == "jdk.sh")
 
 
 def _two_project_repl(
@@ -1011,13 +1033,18 @@ def test_repl_jdk_ignores_targets_that_were_not_requested(rule_runner: RuleRunne
     """A target loaded only because it shares the resolve does not choose the JDK.
 
     `a` sorts before the requested `z` and names a JDK that does not exist. The REPL for `z`
-    must start on `z`'s JDK (the default, as `z` names none), so the request succeeds.
+    must start on `z`'s JDK (the default, as `z` names none), so the request succeeds and
+    `a`'s JDK is never asked for.
     """
     targets = _two_project_repl(rule_runner, jdk_of_a=_NO_SUCH_JDK, jdk_of_z=None)
+    repl = ClojureRepl(targets=(targets["z"],))
 
-    request = rule_runner.request(ReplRequest, [ClojureRepl(targets=(targets["z"],))])
+    request = rule_runner.request(ReplRequest, [repl])
 
     assert "clojure.main" in request.args
+    asked_for = _jdk_asked_of_coursier(rule_runner, repl)
+    assert "--jvm=" in asked_for
+    assert _NO_SUCH_JDK not in asked_for
     # `a` really was loaded alongside `z`: its source root is on the classpath.
     classpath_entries = request.args[request.args.index("-cp") + 1].split(":")
     assert {"a", "z"} <= set(classpath_entries)
@@ -1028,26 +1055,18 @@ def test_repl_jdk_comes_from_the_requested_target(rule_runner: RuleRunner, repl_
     """The requested target's `jdk` is the one prepared, for every shell.
 
     The requested `z` names a JDK that does not exist, while `a`, which sorts first and is
-    loaded with it, names none. Preparing the REPL must therefore fail on `z`'s JDK. The
-    failure comes before the nREPL or Rebel jars are fetched, so all three shells can be
-    checked here.
+    loaded with it, names none. Preparing the REPL must therefore ask Coursier for `z`'s JDK.
     """
     targets = _two_project_repl(rule_runner, jdk_of_a=None, jdk_of_z=_NO_SUCH_JDK)
 
-    with pytest.raises(ExecutionError) as exc_info:
-        rule_runner.request(ReplRequest, [repl_type(targets=(targets["z"],))])
-
-    assert _NO_SUCH_JDK in str(exc_info.value)
+    assert _NO_SUCH_JDK in _jdk_asked_of_coursier(rule_runner, repl_type(targets=(targets["z"],)))
 
 
 def test_repl_jdk_comes_from_the_requested_target_in_hermetic_mode(rule_runner: RuleRunner) -> None:
     """The same holds with `load_resolve_sources` off, where only the requested targets are loaded."""
     targets = _two_project_repl(rule_runner, jdk_of_a=None, jdk_of_z=_NO_SUCH_JDK, extra_args=["--no-clojure-repl-load-resolve-sources"])
 
-    with pytest.raises(ExecutionError) as exc_info:
-        rule_runner.request(ReplRequest, [ClojureRepl(targets=(targets["z"],))])
-
-    assert _NO_SUCH_JDK in str(exc_info.value)
+    assert _NO_SUCH_JDK in _jdk_asked_of_coursier(rule_runner, ClojureRepl(targets=(targets["z"],)))
 
 
 def _jvm_target(name: str, jdk: str | None) -> Target:

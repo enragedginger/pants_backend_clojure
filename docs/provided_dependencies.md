@@ -173,6 +173,10 @@ full list of a kept library's dependencies holds no provided artifact at all, th
 kept as well. When `provided` is used with such a lockfile, Pants warns and names it; regenerating
 it with a newer Coursier, pinned as the README's Known Issues shows, is the fix.
 
+The same warning appears for a lockfile that is correct, where a library's POM excludes a
+dependency of one of its own dependencies (`<exclusions>`). Regenerating changes nothing then,
+and the warning can be ignored or silenced with `[GLOBAL].ignore_warnings`.
+
 ### AOT Compilation
 
 Provided dependencies are **available during AOT compilation**. The Pants backend ensures that:
