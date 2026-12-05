@@ -128,13 +128,13 @@ async def check_clojure_field_set(
         **implicitly(),
     )
 
-    # Collect namespaces from analysis, falling back to path inference for syntax errors
+    # Collect namespaces from analysis, falling back to path inference when there is none
     namespaces = []
     for file_path in sources.files:
         namespace = namespace_analysis.namespaces.get(file_path)
 
-        # If parsing fails, infer namespace from file path
-        # This handles files with syntax errors that prevent parsing
+        # A file with no readable `ns` form has no entry in the analysis: infer the namespace
+        # from its path, so that loading it reports whatever is wrong with it.
         if not namespace:
             namespace = path_to_namespace(file_path)
 
@@ -179,7 +179,10 @@ async def check_clojure_field_set(
         *clspath.args(),
     ]
 
-    # Create JVM process to run the check
+    # Create JVM process to run the check.
+    # It must be a fresh JVM every time, so no nailgun: a nailgun server is reused for any later
+    # run with the same classpath, and `require` on a namespace that JVM has already loaded does
+    # nothing, so an edited file would pass without being read.
     jvm_proc = JvmProcess(
         jdk=jdk,
         classpath_entries=classpath_entries,
@@ -188,6 +191,7 @@ async def check_clojure_field_set(
         description=f"Check Clojure compilation: {field_set.address}",
         level=LogLevel.DEBUG,
         extra_jvm_options=extra_jvm_args,
+        use_nailgun=False,
     )
 
     process = await jvm_process(**implicitly({jvm_proc: JvmProcess}))

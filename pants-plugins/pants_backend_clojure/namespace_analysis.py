@@ -9,7 +9,6 @@ binary.
 from __future__ import annotations
 
 import json
-import logging
 from dataclasses import dataclass
 
 from pants.core.util_rules.config_files import ConfigFilesRequest, find_config_file
@@ -27,7 +26,25 @@ from pants.util.strutil import pluralize
 
 from pants_backend_clojure.subsystems.clj_kondo import CljKondo
 
-logger = logging.getLogger(__name__)
+
+class ClojureNamespaceAnalysisError(Exception):
+    """clj-kondo did not produce an analysis that can be used."""
+
+
+# 0: no lint findings. 2 and 3: findings (warnings, errors); the analysis is printed all the same.
+_CLJ_KONDO_ANALYSED_EXIT_CODES = (0, 2, 3)
+
+
+def _summarise(files: tuple[str, ...], limit: int = 10) -> str:
+    shown = ", ".join(files[:limit])
+    return shown if len(files) <= limit else f"{shown} and {len(files) - limit} more"
+
+
+def _excerpt(output: bytes, limit: int = 2000) -> str:
+    text = output.decode(errors="replace").strip()
+    if not text:
+        return "(empty)"
+    return text if len(text) <= limit else f"{text[:limit]}\n... ({len(text) - limit} more characters)"
 
 
 @dataclass(frozen=True)
@@ -56,29 +73,23 @@ class ClojureNamespaceAnalysis:
     imports: FrozenDict[str, tuple[str, ...]]
 
 
-@rule(desc="Analyze Clojure namespaces with clj-kondo", level=LogLevel.DEBUG)
-async def analyze_clojure_namespaces(
+@dataclass(frozen=True)
+class ClojureNamespaceAnalysisProcess:
+    """The clj-kondo process that analyses the files of a ClojureNamespaceAnalysisRequest.
+
+    A product of its own so that tests can run the real process and look at its exit code, which
+    decides whether Pants caches the analysis.
+    """
+
+    process: Process
+
+
+@rule
+async def clojure_namespace_analysis_process(
     request: ClojureNamespaceAnalysisRequest,
     clj_kondo: CljKondo,
     platform: Platform,
-) -> ClojureNamespaceAnalysis:
-    """Analyze Clojure source files to extract namespace metadata.
-
-    Uses clj-kondo in batch mode to analyze all files in a single invocation.
-    File paths in the result match those in the input Snapshot.
-
-    Error Handling:
-    - If clj-kondo fails to parse a file, that file is omitted from results
-    - clj-kondo non-zero exit codes (from lint warnings) are ignored
-    - Empty or malformed JSON output returns empty analysis
-    """
-    if not request.snapshot.files:
-        return ClojureNamespaceAnalysis(
-            namespaces=FrozenDict({}),
-            requires=FrozenDict({}),
-            imports=FrozenDict({}),
-        )
-
+) -> ClojureNamespaceAnalysisProcess:
     # Download clj-kondo binary
     downloaded = await download_external_tool(clj_kondo.get_request(platform))
 
@@ -107,41 +118,85 @@ async def analyze_clojure_namespaces(
     # path. This matters because Pants runs the process with PATH="", so a bare name
     # would be subject to platform-dependent PATH resolution and could fail to start
     # the binary under local execution.
-    result = await execute_process(
+    #
+    # The inline config turns every linter off (`^:replace`, so that the user's config file
+    # cannot turn one back on; config scoped to a namespace still can, see
+    # `analyze_clojure_namespaces`). clj-kondo exits 2 or 3 when it has lint findings, which most real
+    # code does, and Pants only caches a process that exits 0: with the linters on, the analysis
+    # of most files would be recomputed after every pantsd restart and on every CI run. The
+    # analysis does not depend on the linters.
+    return ClojureNamespaceAnalysisProcess(
         Process(
             argv=[
                 downloaded.exe,
                 "--lint",
                 *request.snapshot.files,
                 "--config",
-                "{:output {:analysis {:java-class-usages true} :format :json}}",
+                "{:linters ^:replace {} :output {:analysis {:java-class-usages true} :format :json}}",
             ],
             input_digest=input_digest,
             description=f"Analyze {pluralize(len(request.snapshot.files), 'Clojure file')} with clj-kondo",
             level=LogLevel.DEBUG,
-        ),
-        **implicitly(),
+        )
     )
 
-    # Parse JSON output - clj-kondo may return non-zero for lint warnings, that's ok
-    try:
-        stdout = result.stdout.decode()
-        if not stdout.strip():
-            # Empty output - return empty analysis
-            return ClojureNamespaceAnalysis(
-                namespaces=FrozenDict({}),
-                requires=FrozenDict({}),
-                imports=FrozenDict({}),
-            )
-        parsed = json.loads(stdout)
-        # clj-kondo nests the analysis data under an "analysis" key
-        analysis = parsed.get("analysis", {})
-    except (json.JSONDecodeError, UnicodeDecodeError) as e:
-        logger.warning(f"Failed to parse clj-kondo output: {e}")
+
+@rule(desc="Analyze Clojure namespaces with clj-kondo", level=LogLevel.DEBUG)
+async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -> ClojureNamespaceAnalysis:
+    """Analyze Clojure source files to extract namespace metadata.
+
+    Uses clj-kondo in batch mode to analyze all files in a single invocation.
+    File paths in the result match those in the input Snapshot.
+
+    Error Handling:
+    - A file clj-kondo cannot read to the end still gets an entry for whatever it could read,
+      which normally includes the `ns` form
+    - If clj-kondo fails, or does not print a JSON analysis, the rule raises
+      ClojureNamespaceAnalysisError with clj-kondo's output
+    """
+    if not request.snapshot.files:
         return ClojureNamespaceAnalysis(
             namespaces=FrozenDict({}),
             requires=FrozenDict({}),
             imports=FrozenDict({}),
+        )
+
+    analysis_process = await clojure_namespace_analysis_process(request, **implicitly())
+    result = await execute_process(analysis_process.process, **implicitly())
+
+    # An empty analysis would surface far from here, as missing dependencies or a main namespace
+    # that cannot be found, so anything short of a usable analysis is an error.
+    #
+    # Exit code 0 is the normal case. 2 and 3 mean lint findings, with the analysis printed all the
+    # same. The linters are off, but config scoped to a namespace (`:config-in-ns`, or metadata on
+    # the `ns` form) can still turn one on; such a file is analysed, though Pants will not cache
+    # the result. Any other exit code means clj-kondo itself failed.
+    #
+    # clj-kondo prints a JSON object with an "analysis" key even for an empty file. Its usage
+    # text, printed with exit code 0 when the arguments are wrong, is one example of output that
+    # is not that.
+    problem: str | None = None
+    analysis: dict = {}
+    if result.exit_code not in _CLJ_KONDO_ANALYSED_EXIT_CODES:
+        problem = "failed"
+    else:
+        try:
+            parsed = json.loads(result.stdout.decode())
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            parsed = None
+        # clj-kondo nests the analysis data under an "analysis" key
+        if isinstance(parsed, dict) and isinstance(parsed.get("analysis"), dict):
+            analysis = parsed["analysis"]
+        else:
+            problem = "printed no analysis"
+    if problem:
+        raise ClojureNamespaceAnalysisError(
+            f"clj-kondo {problem} (exit code {result.exit_code}) while analysing namespaces in "
+            f"{_summarise(request.snapshot.files)}. If Pants can see `.clj-kondo/config.edn` (it is "
+            "ignored by default), the run reads it, so check that file if the output below does not "
+            "explain the failure.\n\n"
+            f"stderr:\n{_excerpt(result.stderr)}\n\n"
+            f"stdout:\n{_excerpt(result.stdout)}"
         )
 
     # Build result mappings using relative file paths

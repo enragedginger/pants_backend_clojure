@@ -8,6 +8,8 @@ from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.source_files import SourceFiles, SourceFilesRequest
 from pants.engine.addresses import Address
 from pants.engine.fs import Digest, DigestContents
+from pants.engine.internals.scheduler import ExecutionError
+from pants.engine.process import ProcessExecutionFailure
 from pants.engine.rules import QueryRule
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.fmt import CljfmtRequest
@@ -139,7 +141,11 @@ def test_already_formatted_code(rule_runner: RuleRunner) -> None:
 
 
 def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
-    """Test that skip_cljfmt field prevents formatting."""
+    """Test that skip_cljfmt field prevents formatting.
+
+    `pants fmt` formats exactly the targets its field set is applicable to, so a skipped target
+    must not be applicable, and an ordinary one must be.
+    """
     rule_runner.write_files(
         {
             "BUILD": dedent(
@@ -148,6 +154,10 @@ def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
                     name='skipped',
                     source='skipped.clj',
                     skip_cljfmt=True,
+                )
+                clojure_source(
+                    name='formatted',
+                    source='formatted.clj',
                 )
                 """
             ),
@@ -159,18 +169,15 @@ def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
                   (+    x    1))
                 """
             ),
+            "formatted.clj": "(ns example.formatted)\n",
         }
     )
 
-    tgt = Address("", target_name="skipped")
+    skipped = rule_runner.get_target(Address("", target_name="skipped"))
+    formatted = rule_runner.get_target(Address("", target_name="formatted"))
 
-    # When skip_cljfmt=True, the target shouldn't be included in formatting
-    # The field set should not be created or should be filtered out
-    # This test verifies that the skip field is respected
-    field_set = CljfmtRequest.field_set_type.create(rule_runner.get_target(tgt))
-
-    # Check that skip_cljfmt is set to True
-    assert field_set.skip_cljfmt.value is True
+    assert not CljfmtRequest.field_set_type.is_applicable(skipped)
+    assert CljfmtRequest.field_set_type.is_applicable(formatted)
 
 
 def test_format_multiple_files(rule_runner: RuleRunner) -> None:
@@ -289,3 +296,104 @@ def test_cljfmt_respects_skip_option(rule_runner: RuleRunner) -> None:
     )
     # If we get here without error, the option exists
     assert True
+
+
+# -----------------------------------------------------------------------------------------------
+# cljfmt failures
+#
+# A FmtResult cannot say "cljfmt failed": it only carries the files before and after. So the rule
+# has to raise, or `pants fmt` reports "made no changes" and `pants lint` passes.
+# -----------------------------------------------------------------------------------------------
+
+_UNBALANCED = dedent(
+    """\
+    (ns example.bad)
+
+    (defn broken [x y
+    """
+)
+
+
+def _cljfmt_failure(rule_runner: RuleRunner, targets: list[Address], *, extra_args: list[str] | None = None) -> str:
+    """Run cljfmt expecting the rule to raise; return the error text the user would see."""
+    with pytest.raises(ExecutionError) as exc_info:
+        run_cljfmt(rule_runner, targets, extra_args=extra_args)
+    assert len(exc_info.value.wrapped_exceptions) == 1
+    wrapped = exc_info.value.wrapped_exceptions[0]
+    assert isinstance(wrapped, ProcessExecutionFailure)
+    return str(wrapped)
+
+
+def test_unparseable_file_fails(rule_runner: RuleRunner) -> None:
+    """A file cljfmt cannot parse is an error that names the file, not "no changes"."""
+    rule_runner.write_files(
+        {
+            "BUILD": "clojure_source(name='bad', source='bad.clj')",
+            "bad.clj": _UNBALANCED,
+        }
+    )
+
+    error = _cljfmt_failure(rule_runner, [Address("", target_name="bad")])
+
+    assert "Failed to format file: bad.clj" in error
+
+
+def test_unparseable_file_fails_the_whole_batch(rule_runner: RuleRunner) -> None:
+    """One unparseable file fails the batch, even though cljfmt formats the files around it.
+
+    The rule cannot return the files that were formatted and also report the one that failed,
+    and reporting the failure matters more.
+    """
+    rule_runner.write_files(
+        {
+            "BUILD": dedent(
+                """\
+                clojure_source(name='a_good', source='a_good.clj')
+                clojure_source(name='bad', source='bad.clj')
+                clojure_source(name='z_good', source='z_good.clj')
+                """
+            ),
+            "a_good.clj": "(ns example.a-good)\n(defn foo [  x  ] x)\n",
+            "bad.clj": _UNBALANCED,
+            "z_good.clj": "(ns example.z-good)\n(defn bar [  y  ] y)\n",
+        }
+    )
+
+    error = _cljfmt_failure(
+        rule_runner,
+        [Address("", target_name="a_good"), Address("", target_name="bad"), Address("", target_name="z_good")],
+    )
+
+    # cljfmt 0.16.2 does reformat the other two files here (its stderr says so); that work is
+    # given up in order to report the failure.
+    assert "Failed to format file: bad.clj" in error
+
+
+def test_invalid_cljfmt_args_fail(rule_runner: RuleRunner) -> None:
+    """An argument cljfmt rejects is an error, not "no changes"."""
+    rule_runner.write_files(
+        {
+            "BUILD": "clojure_source(name='example', source='example.clj')",
+            "example.clj": "(ns example.core)\n(defn foo  [x]  x)\n",
+        }
+    )
+
+    error = _cljfmt_failure(rule_runner, [Address("", target_name="example")], extra_args=["--cljfmt-args=--no-such-option"])
+
+    assert "Unknown option" in error
+    assert "--no-such-option" in error
+
+
+def test_malformed_config_file_fails(rule_runner: RuleRunner) -> None:
+    """A config file cljfmt cannot read is an error, not "no changes"."""
+    rule_runner.write_files(
+        {
+            ".cljfmt.edn": "{:indents {my-macro [[:block 1]",
+            "BUILD": "clojure_source(name='example', source='example.clj')",
+            "example.clj": "(ns example.core)\n(defn foo  [x]  x)\n",
+        }
+    )
+
+    error = _cljfmt_failure(rule_runner, [Address("", target_name="example")])
+
+    assert "EOF while reading" in error

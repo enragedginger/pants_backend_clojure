@@ -9,6 +9,7 @@ from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as test_goal_rules
 from pants.core.target_types import FilesGeneratorTarget, FileTarget
 from pants.engine.addresses import Address
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.target_types import JvmArtifactTarget
@@ -346,7 +347,11 @@ def test_test_with_global_extra_env_vars(rule_runner: RuleRunner) -> None:
 
 
 def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
-    """Test that missing namespace declaration produces clear error message."""
+    """Test that missing namespace declaration produces clear error message.
+
+    The file's comment must not spell out an ns form: the runner finds the namespace with a
+    regex over the whole file, comments included, and would take one from there.
+    """
     write_clojure_project(
         rule_runner,
         {
@@ -362,7 +367,7 @@ def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
             ),
             "no_namespace_test.clj": dedent(
                 """\
-                ; Missing (ns ...) declaration
+                ; This file declares no namespace.
                 (require '[clojure.test :refer [deftest is]])
 
                 (deftest test-something
@@ -372,16 +377,14 @@ def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
         },
     )
 
-    # The ValueError is raised within the Pants rule engine, which catches it
-    # and reports it as an execution error. So we check that the test fails.
-    try:
-        result = run_clojure_test(rule_runner, "tests", "no_namespace_test.clj")
-        # If we get here, the test ran but should have failed
-        assert False, "Expected test execution to fail due to missing namespace"
-    except Exception as e:
-        # Verify the error message is helpful
-        error_str = str(e)
-        assert "namespace" in error_str.lower() or "ns" in error_str.lower()
+    # The rule raises a ValueError, which the engine reports as an ExecutionError.
+    with pytest.raises(ExecutionError) as exc_info:
+        run_clojure_test(rule_runner, "tests", "no_namespace_test.clj")
+
+    assert len(exc_info.value.wrapped_exceptions) == 1
+    error = exc_info.value.wrapped_exceptions[0]
+    assert isinstance(error, ValueError)
+    assert "Could not find namespace declaration in no_namespace_test.clj" in str(error)
 
 
 def test_syntax_error_in_test_fails_with_message(rule_runner: RuleRunner) -> None:

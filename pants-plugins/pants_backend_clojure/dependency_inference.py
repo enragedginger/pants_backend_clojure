@@ -2,8 +2,17 @@
 
 from __future__ import annotations
 
+import os
 from dataclasses import dataclass
 
+from pants.build_graph.address import ResolveError
+from pants.core.target_types import (
+    FilesGeneratingSourcesField,
+    FileSourceField,
+    GenericTarget,
+    ResourcesGeneratingSourcesField,
+    ResourceSourceField,
+)
 from pants.core.util_rules.source_files import (
     SourceFilesRequest,
     determine_source_files,
@@ -13,6 +22,7 @@ from pants.engine.internals.graph import (
     OwnersRequest,
     determine_explicitly_provided_dependencies,
     find_owners,
+    resolve_target,
     resolve_targets,
 )
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
@@ -21,6 +31,7 @@ from pants.engine.target import (
     FieldSet,
     InferDependenciesRequest,
     InferredDependencies,
+    WrappedTargetRequest,
 )
 from pants.engine.unions import UnionRule
 from pants.jvm.dependency_inference.artifact_mapper import (
@@ -40,19 +51,17 @@ from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysisRequest,
     analyze_clojure_namespaces,
 )
-from pants_backend_clojure.target_types import (
-    ClojureSourceField,
-    ClojureTestSourceField,
-)
-from pants_backend_clojure.utils.namespace_parser import (
-    is_jdk_class,
-    namespace_to_paths,
-)
+from pants_backend_clojure.target_types import ClojureSourceField
+from pants_backend_clojure.utils.namespace_parser import namespace_to_paths
 
 
 @dataclass(frozen=True)
 class ClojureSourceDependenciesInferenceFieldSet(FieldSet):
-    """FieldSet for inferring dependencies of Clojure source files."""
+    """FieldSet for inferring dependencies of Clojure source and test files.
+
+    `clojure_test`'s source field subclasses ClojureSourceField, so this applies to test targets
+    too. A second, test-only field set would make every test target be inferred twice.
+    """
 
     required_fields = (ClojureSourceField, JvmDependenciesField, JvmResolveField)
 
@@ -62,28 +71,10 @@ class ClojureSourceDependenciesInferenceFieldSet(FieldSet):
     resolve: JvmResolveField
 
 
-@dataclass(frozen=True)
-class ClojureTestDependenciesInferenceFieldSet(FieldSet):
-    """FieldSet for inferring dependencies of Clojure test files."""
-
-    required_fields = (ClojureTestSourceField, JvmDependenciesField, JvmResolveField)
-
-    address: Address
-    source: ClojureTestSourceField
-    dependencies: JvmDependenciesField
-    resolve: JvmResolveField
-
-
 class InferClojureSourceDependencies(InferDependenciesRequest):
-    """Request to infer dependencies for Clojure source files."""
+    """Request to infer dependencies for Clojure source and test files."""
 
     infer_from = ClojureSourceDependenciesInferenceFieldSet
-
-
-class InferClojureTestDependencies(InferDependenciesRequest):
-    """Request to infer dependencies for Clojure test files."""
-
-    infer_from = ClojureTestDependenciesInferenceFieldSet
 
 
 @dataclass(frozen=True)
@@ -99,26 +90,20 @@ class ClojureMapping:
     ambiguous_modules: FrozenDict[tuple[str, str], tuple[Address, ...]]
 
 
-async def _infer_clojure_dependencies_impl(
-    field_set: ClojureSourceDependenciesInferenceFieldSet | ClojureTestDependenciesInferenceFieldSet,
+@rule(desc="Infer Clojure dependencies", level=LogLevel.DEBUG)
+async def infer_clojure_source_dependencies(
+    request: InferClojureSourceDependencies,
     jvm: JvmSubsystem,
     symbol_mapping: SymbolMapping,
     clojure_mapping: ClojureNamespaceMapping,
 ) -> InferredDependencies:
-    """Shared implementation for inferring dependencies of Clojure files.
+    """Infer dependencies for a Clojure source or test file from its :require and :import forms.
 
-    This function handles both source and test files, extracting required namespaces
-    and imported Java classes, then resolving them to target dependencies.
-
-    Args:
-        field_set: The field set for the target being analyzed (source or test)
-        jvm: JVM subsystem for resolve information
-        symbol_mapping: Mapping for resolving Java class dependencies
-        clojure_mapping: Mapping for resolving third-party Clojure namespace dependencies
-
-    Returns:
-        InferredDependencies containing all resolved dependencies
+    Required namespaces and imported Java classes are extracted with clj-kondo, then resolved
+    to target dependencies.
     """
+    field_set = request.field_set
+
     # Get explicitly provided dependencies for disambiguation and source file
     explicitly_provided_deps, source_files = await concurrently(
         determine_explicitly_provided_dependencies(
@@ -216,12 +201,12 @@ async def _infer_clojure_dependencies_impl(
 
     # Handle Java class imports using SymbolMapping
     for class_name in imported_classes:
-        # Skip JDK classes (implicit in classpath)
-        if is_jdk_class(class_name):
-            continue
-
         # Query symbol mapping for this class
-        # This handles both first-party Java sources and third-party artifacts
+        # This handles both first-party Java sources and third-party artifacts.
+        # JDK classes are looked up like any other, as in the Java backend. They normally have no
+        # owner; an artifact whose packages cover a JDK package (group `javax`, say) will own
+        # them. They must not be skipped by package prefix, because `javax.` is also home to
+        # third-party artifacts (servlet, inject, annotation, ...).
         symbol_matches = symbol_mapping.addresses_for_symbol(class_name, my_resolve)
 
         # Flatten matches from all namespaces and add to dependencies
@@ -237,28 +222,6 @@ async def _infer_clojure_dependencies_impl(
                 dependencies.add(maybe_disambiguated)
 
     return InferredDependencies(sorted(dependencies))
-
-
-@rule(desc="Infer Clojure source dependencies", level=LogLevel.DEBUG)
-async def infer_clojure_source_dependencies(
-    request: InferClojureSourceDependencies,
-    jvm: JvmSubsystem,
-    symbol_mapping: SymbolMapping,
-    clojure_mapping: ClojureNamespaceMapping,
-) -> InferredDependencies:
-    """Infer dependencies for a Clojure source file by analyzing its :require and :import forms."""
-    return await _infer_clojure_dependencies_impl(request.field_set, jvm, symbol_mapping, clojure_mapping)
-
-
-@rule(desc="Infer Clojure test dependencies", level=LogLevel.DEBUG)
-async def infer_clojure_test_dependencies(
-    request: InferClojureTestDependencies,
-    jvm: JvmSubsystem,
-    symbol_mapping: SymbolMapping,
-    clojure_mapping: ClojureNamespaceMapping,
-) -> InferredDependencies:
-    """Infer dependencies for a Clojure test file by analyzing its :require and :import forms."""
-    return await _infer_clojure_dependencies_impl(request.field_set, jvm, symbol_mapping, clojure_mapping)
 
 
 @dataclass(frozen=True)
@@ -333,48 +296,67 @@ class ClojureResourceDependencyInferenceFieldSet(FieldSet):
 class InferClojureResourceDependencyRequest(InferDependenciesRequest):
     """Infer dependency on sibling resources directory.
 
-    In Polylith-style layouts, each brick has src/, test/, and resources/
-    directories. The resources/ directory should always be on the classpath
-    alongside source code — this mirrors deps.edn's {:paths ["src" "resources"]}.
+    A `resources/` directory next to `src/` and `test/` should always come along with the
+    source code, as with deps.edn's {:paths ["src" "resources"]}. The layout may be at the root
+    of the repo or, Polylith-style, repeated in each brick.
     """
 
     infer_from = ClojureResourceDependencyInferenceFieldSet
+
+
+# The source fields of the target types a sibling `resources` target may be.
+_SIBLING_RESOURCES_FIELDS = (
+    ResourcesGeneratingSourcesField,
+    ResourceSourceField,
+    FilesGeneratingSourcesField,
+    FileSourceField,
+)
 
 
 @rule(desc="Infer dependency on sibling resources for Clojure targets.")
 async def infer_clojure_resource_dependency(
     request: InferClojureResourceDependencyRequest,
 ) -> InferredDependencies:
-    """If a clojure_sources target is at .../src, look for targets in .../resources.
+    """A Clojure target defined in `src` or `test` depends on the `resources` target next door.
 
-    In Polylith-style layouts, each brick has src/, test/, and resources/
-    directories. This mirrors deps.edn's {:paths ["src" "resources"]}.
+    That is, `[<dir>/]src:lib` and `[<dir>/]test:tests` depend on `[<dir>/]resources:resources`,
+    when such a target exists and holds resources or files (`resources`, `resource`, `files` or
+    `file`), or is a generic `target` grouping them. This mirrors deps.edn's `{:paths ["src" "resources"]}`, at the root of the repo or
+    in each brick of a Polylith-style layout. Resources go on the classpath; files do not, but
+    the test goal copies them into the sandbox for tests that read them by path.
     """
-    src_path = request.field_set.address.spec_path
-    if not src_path:
+    parent_dir, dir_name = os.path.split(request.field_set.address.spec_path)
+    if dir_name not in ("src", "test"):
         return InferredDependencies([])
 
-    # Compute sibling resources path: .../src -> .../resources
-    parts = src_path.rsplit("/", 1)
-    if not (len(parts) == 2 and parts[1] in ("src", "test")):
-        return InferredDependencies([])
-
-    # Look for a `resources` target in the sibling directory.
-    # Convention: the target is named "resources" in the BUILD file.
-    resources_address = Address(f"{parts[0]}/resources", target_name="resources")
+    # Convention: the target is named "resources", which is also the name a `resources()` target
+    # gets by default in a directory of that name.
+    resources_address = Address(os.path.join(parent_dir, "resources"), target_name="resources")
     try:
-        # Validate the target exists by resolving it
-        await resolve_targets(**implicitly({Addresses([resources_address]): Addresses}))
-        return InferredDependencies([resources_address])
-    except Exception:
+        wrapped_target = await resolve_target(
+            WrappedTargetRequest(
+                resources_address,
+                description_of_origin=f"the sibling resources directory of {request.field_set.address}",
+            ),
+            **implicitly(),
+        )
+    except ResolveError:
+        # Raised when the directory has no BUILD file, and when its BUILD files define no target
+        # of that name. Anything else, such as a BUILD file that does not parse, is a real error.
         return InferredDependencies([])
+
+    # A target of another kind that merely happens to be named "resources" is not a dependency.
+    # A generic `target` is accepted: it has no sources of its own and can only group others.
+    target = wrapped_target.target
+    if not (isinstance(target, GenericTarget) or any(target.has_field(field) for field in _SIBLING_RESOURCES_FIELDS)):
+        return InferredDependencies([])
+    return InferredDependencies([resources_address])
 
 
 def rules():
     return [
         *collect_rules(),
         UnionRule(InferDependenciesRequest, InferClojureSourceDependencies),
-        UnionRule(InferDependenciesRequest, InferClojureTestDependencies),
         UnionRule(InferDependenciesRequest, InferClojureRuntimeDependencyRequest),
         UnionRule(InferDependenciesRequest, InferClojureResourceDependencyRequest),
     ]

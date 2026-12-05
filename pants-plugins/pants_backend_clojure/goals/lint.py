@@ -193,12 +193,15 @@ async def clj_kondo_lint(
         cache_args = ["--cache-dir", ".clj-kondo/.cache"]
         cache_mapping = {"clj_kondo_cache": ".clj-kondo/.cache"}
 
-    # Step 7: Build command line
+    # Step 7: Build command line.
+    # User args go before `--lint`: an option placed between `--lint` and the file paths leaves
+    # `--lint` with no paths (the paths become that option's values), and clj-kondo then prints
+    # its usage text and exits 0 without linting anything.
     argv = [
         downloaded_clj_kondo.exe,
         *cache_args,  # --cache-dir .clj-kondo/.cache (if enabled)
-        "--lint",  # lint source files only (first-party)
         *clj_kondo.args,
+        "--lint",  # lint source files only (first-party)
         *source_files.snapshot.files,
     ]
 

@@ -1,7 +1,7 @@
 """Utilities for Clojure namespace and file path conversions.
 
 This module provides utility functions for converting between Clojure
-namespace names and file paths, as well as checking for JDK classes.
+namespace names and file paths.
 
 For parsing Clojure source files to extract namespaces, requires, and imports,
 use the ClojureNamespaceAnalysis rule from pants_backend_clojure.namespace_analysis,
@@ -73,23 +73,3 @@ def class_to_path(class_name: str) -> str:
 
     path = class_name.replace(".", "/")
     return f"{path}.java"
-
-
-def is_jdk_class(class_name: str) -> bool:
-    """Check if a class is part of the JDK (implicit dependency).
-
-    Args:
-        class_name: The fully-qualified Java class name.
-
-    Returns:
-        True if the class is part of the JDK, False otherwise.
-
-    JDK packages include:
-        - java.* (java.lang, java.util, java.io, etc.)
-        - javax.* (javax.swing, javax.sql, etc.)
-        - sun.* (internal, discouraged but sometimes used)
-        - jdk.* (JDK 9+ modules)
-    """
-    from pants_backend_clojure.config import JDK_PACKAGE_PREFIXES
-
-    return any(class_name.startswith(prefix) for prefix in JDK_PACKAGE_PREFIXES)

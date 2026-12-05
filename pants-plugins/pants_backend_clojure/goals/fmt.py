@@ -9,9 +9,9 @@ from pants.core.util_rules.external_tool import (
 )
 from pants.core.util_rules.partitions import PartitionerType
 from pants.engine.fs import MergeDigests
-from pants.engine.intrinsics import execute_process, merge_digests
+from pants.engine.intrinsics import merge_digests
 from pants.engine.platform import Platform
-from pants.engine.process import Process
+from pants.engine.process import Process, execute_process_or_raise
 from pants.engine.rules import collect_rules, implicitly, rule
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
@@ -68,16 +68,22 @@ async def cljfmt_fmt(
         *request.snapshot.files,
     ]
 
-    # Execute cljfmt
-    result = await execute_process(
-        Process(
-            argv=argv,
-            input_digest=input_digest,
-            output_files=request.snapshot.files,
-            description=f"Run cljfmt on {pluralize(len(request.snapshot.files), 'file')}.",
-            level=LogLevel.DEBUG,
-        ),
-        **implicitly(),
+    # Execute cljfmt, raising if it exits non-zero. As of cljfmt 0.16.2 it does so for a file it
+    # cannot parse (exit 2), an argument it rejects and a config file it cannot read (exit 1).
+    # A FmtResult cannot say "failed", and Pants treats every FmtResult as a success (see
+    # `_do_fix` in pants.core.goals.fix), so without raising those cases would be reported as
+    # "made no changes" by `fmt` and as a pass by `lint`. cljfmt does format the other files of a
+    # batch that holds an unparseable one; raising gives that work up in order to report the file.
+    result = await execute_process_or_raise(
+        **implicitly(
+            Process(
+                argv=argv,
+                input_digest=input_digest,
+                output_files=request.snapshot.files,
+                description=f"Run cljfmt on {pluralize(len(request.snapshot.files), 'file')}.",
+                level=LogLevel.DEBUG,
+            )
+        )
     )
 
     return await FmtResult.create(request, result)

@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import uuid
+from collections.abc import Iterable
 from textwrap import dedent
 
 import pytest
@@ -18,10 +20,10 @@ from pants_backend_clojure.target_types import (
 from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
 
 
-@pytest.fixture
-def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
+def _make_rule_runner(bootstrap_args: Iterable[str] = ()) -> RuleRunner:
+    return RuleRunner(
         preserve_tmpdirs=True,
+        bootstrap_args=bootstrap_args,
         rules=[
             *JVM_BASE_RULES,
             *external_tool.rules(),
@@ -35,7 +37,11 @@ def rule_runner() -> RuleRunner:
             JvmArtifactTarget,
         ],
     )
-    return rule_runner
+
+
+@pytest.fixture
+def rule_runner() -> RuleRunner:
+    return _make_rule_runner()
 
 
 def run_clojure_check(
@@ -215,3 +221,45 @@ def test_check_with_macro_usage(rule_runner: RuleRunner) -> None:
 
     # Should pass - valid macro usage
     assert results.results[0].exit_code == 0
+
+
+def test_check_rechecks_an_edited_file_under_nailgun() -> None:
+    """A file that passed check and was then broken must fail the next check.
+
+    Regression test. With nailgun enabled (the Pants default) the check used to run in a JVM
+    that Pants keeps alive and reuses for later runs with the same classpath. In a JVM that has
+    already loaded a namespace, `(require 'example)` does nothing, so the edited file was never
+    read and the check passed.
+
+    The test can only catch that while the reused JVM survives the check script's `System/exit`,
+    which nailgun arranges with a security manager. That holds on the JDK the tests use (11); on
+    a JDK without security managers the first check would end the JVM and this test would pass
+    with or without the fix.
+    """
+    # Nailgun is an execution option, read once when the scheduler is created, so it can only be
+    # set through bootstrap args (`set_options` is too late). It is on by default; naming it
+    # keeps this test meaningful if that default ever changes.
+    rule_runner = _make_rule_runner(bootstrap_args=["--process-execution-local-enable-nailgun"])
+    assert rule_runner.options_bootstrapper.bootstrap_options.for_global_scope().process_execution_local_enable_nailgun
+
+    # Unique per run, so neither check can be answered from the process cache: a cache hit on
+    # the first check would leave no JVM holding the namespace, and the bug would not show.
+    run_id = uuid.uuid4().hex
+
+    def write_example(greet_body: str) -> None:
+        write_clojure_project(
+            rule_runner,
+            {
+                "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
+                "example.clj": f'(ns example)\n(def run-id "{run_id}")\n(defn greet [name] {greet_body})\n',
+            },
+        )
+
+    write_example('(str "Hello, " name)')
+    first = run_clojure_check(rule_runner, "", "example.clj")
+    assert first.results[0].exit_code == 0
+
+    write_example("(missing-fn name)")
+    second = run_clojure_check(rule_runner, "", "example.clj")
+    assert second.results[0].exit_code != 0
+    assert "missing-fn" in second.results[0].stdout + second.results[0].stderr

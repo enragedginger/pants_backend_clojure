@@ -5,7 +5,6 @@ from textwrap import dedent
 import pytest
 from pants.core.goals.lint import LintResult
 from pants.core.util_rules import config_files, external_tool, source_files
-from pants.core.util_rules.source_files import SourceFiles, SourceFilesRequest
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
 from pants.jvm import classpath, jvm_common, non_jvm_dependencies
@@ -40,7 +39,6 @@ def rule_runner() -> RuleRunner:
             *source_files.rules(),
             *target_types_rules(),
             QueryRule(LintResult, [CljKondoRequest.Batch]),
-            QueryRule(SourceFiles, [SourceFilesRequest]),
         ],
         target_types=[
             ClojureSourceTarget,
@@ -68,10 +66,6 @@ def run_clj_kondo(
         env_inherit={"PATH", "PYENV_ROOT", "HOME"},
     )
     field_sets = [CljKondoRequest.field_set_type.create(rule_runner.get_target(address)) for address in targets]
-    input_sources = rule_runner.request(
-        SourceFiles,
-        [SourceFilesRequest(field_set.sources for field_set in field_sets)],
-    )
     lint_result = rule_runner.request(
         LintResult,
         [
@@ -162,7 +156,11 @@ def test_lint_unresolved_symbol(rule_runner: RuleRunner) -> None:
 
 
 def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
-    """Test that skip_clj_kondo field prevents linting."""
+    """Test that skip_clj_kondo field prevents linting.
+
+    `pants lint` lints exactly the targets its field set is applicable to, so a skipped target
+    must not be applicable, and an ordinary one must be.
+    """
     rule_runner.write_files(
         {
             "BUILD": dedent(
@@ -171,6 +169,10 @@ def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
                     name='skipped',
                     source='skipped.clj',
                     skip_clj_kondo=True,
+                )
+                clojure_source(
+                    name='linted',
+                    source='linted.clj',
                 )
                 """
             ),
@@ -183,16 +185,15 @@ def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
                     x))
                 """
             ),
+            "linted.clj": "(ns example.linted)\n",
         }
     )
 
-    tgt = Address("", target_name="skipped")
+    skipped = rule_runner.get_target(Address("", target_name="skipped"))
+    linted = rule_runner.get_target(Address("", target_name="linted"))
 
-    # When skip_clj_kondo=True, the field set should have skip enabled
-    field_set = CljKondoRequest.field_set_type.create(rule_runner.get_target(tgt))
-
-    # Check that skip_clj_kondo is set to True
-    assert field_set.skip_clj_kondo.value is True
+    assert not CljKondoRequest.field_set_type.is_applicable(skipped)
+    assert CljKondoRequest.field_set_type.is_applicable(linted)
 
 
 def test_lint_multiple_files(rule_runner: RuleRunner) -> None:
@@ -529,3 +530,37 @@ def test_lint_invalid_arity(rule_runner: RuleRunner) -> None:
     output = lint_result.stdout + lint_result.stderr
     # clj-kondo reports: "called with X args but expects Y"
     assert ("args" in output.lower() and "expects" in output.lower()) or "arity" in output.lower()
+
+
+def test_clj_kondo_args_are_passed_as_options(rule_runner: RuleRunner) -> None:
+    """`[clj-kondo].args` must reach clj-kondo as options, and the files must still be linted.
+
+    Regression test. The args used to be placed between `--lint` and the file paths, which left
+    `--lint` with no paths: clj-kondo then printed its usage text and exited 0, so `pants lint`
+    passed without linting anything.
+    """
+    rule_runner.write_files(
+        {
+            "BUILD": "clojure_source(name='example', source='example.clj')",
+            "example.clj": dedent(
+                """\
+                (ns example)
+
+                (defn foo [x]
+                  (let [y 10]
+                    x))
+                """
+            ),
+        }
+    )
+    tgt = Address("", target_name="example")
+
+    # Without args, the unused binding (a warning, and the file's only finding) fails the lint.
+    assert run_clj_kondo(rule_runner, [tgt]).exit_code != 0
+
+    lint_result = run_clj_kondo(rule_runner, [tgt], extra_args=["--clj-kondo-args=--fail-level error"])
+
+    # The file was linted: the warning is reported.
+    assert "unused binding y" in lint_result.stdout
+    # The option took effect: a warning no longer fails the lint.
+    assert lint_result.exit_code == 0

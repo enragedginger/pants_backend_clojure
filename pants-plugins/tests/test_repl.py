@@ -1,21 +1,29 @@
 from __future__ import annotations
 
+from collections.abc import Iterable
 from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
-from pants.core.goals.repl import ReplRequest
+from pants.core.goals.repl import ReplImplementation, ReplRequest
+from pants.core.target_types import GenericTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
+from pants.engine.fs import DigestContents
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.jvm.target_types import JvmArtifactTarget
+from pants.engine.target import Target
+from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest
+from pants.jvm.target_types import JvmArtifactTarget, JvmJdkField
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.goals.repl import (
     ClojureNRepl,
     ClojureRebelRepl,
     ClojureRepl,
     _build_nrepl_start_code,
+    _jdk_requests_for,
+    _newest_jdk,
     _prepare_repl_for_workspace,
 )
 from pants_backend_clojure.goals.repl import rules as repl_rules
@@ -565,25 +573,10 @@ def test_nrepl_start_code_reports_actual_bound_port() -> None:
     assert "started on port 0" not in code
 
 
-# NOTE: nREPL tests are skipped because they require fetching the nREPL artifact
-# from Maven repositories, which may not be accessible in the test environment.
-# The nREPL implementation is functional and can be tested manually with:
-#   pants repl --repl-shell=nrepl <target-spec>
-
-# @pytest.mark.skip(reason="Requires nREPL artifact from Maven Central")
-# def test_nrepl_request_includes_nrepl_server(rule_runner: RuleRunner) -> None:
-#     """Test that nREPL request includes nREPL server startup command."""
-#     # Test implementation available but skipped due to Maven repository dependency
-
-
-# NOTE: Rebel Readline tests are also skipped for the same Maven repository reasons.
-# The Rebel implementation is functional and can be tested manually with:
+# NOTE: No test requests the Rebel Readline REPL. Coursier hangs fetching
+# com.bhauman:rebel-readline in the test environment (the nREPL jar, also on Clojars, fetches
+# fine; see test_repl_nrepl_load_resolve_sources). Rebel can be tried by hand with:
 #   pants repl --repl-shell=rebel <target-spec>
-
-# @pytest.mark.skip(reason="Requires Rebel Readline artifact from Maven Central")
-# def test_rebel_repl_request_includes_rebel_main(rule_runner: RuleRunner) -> None:
-#     """Test that Rebel REPL request includes rebel-readline.main."""
-#     # Test implementation available but skipped due to Maven repository dependency
 
 
 def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -> None:
@@ -846,79 +839,189 @@ def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunne
 
 def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
     """Test that nREPL also respects --clojure-repl-load-resolve-sources flag."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "project_a/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_a/a.clj": dedent(
-                """\
-                (ns project-a)
 
-                (defn a-fn [] "a")
-                """
-            ),
-        },
-    )
+    def project(name: str) -> dict[str, str]:
+        return {
+            f"{name}/BUILD": "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])",
+            f"{name}/{name}.clj": f"(ns {name})\n",
+        }
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
+    write_clojure_project(rule_runner, {**project("project_a"), **project("project_b")})
+    # nREPL is published on Clojars, which is not among Pants' default Coursier repositories, so
+    # the test has to name it (as a repo using the plugin does in pants.toml).
+    coursier_repos = [
+        "https://repo.clojars.org/",
+        "https://maven-central.storage-download.googleapis.com/maven2",
+        "https://repo1.maven.org/maven2",
     ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
-
-    # This test verifies the rule executes without errors
-    # Actual nREPL functionality would require Maven artifacts
-    repl = ClojureNRepl(targets=(tgt,))
-    # Note: This will fail to fetch nREPL from Maven, but we can skip it
-    # since the integration test environment doesn't have network access
-
-
-def test_repl_rebel_load_resolve_sources(rule_runner: RuleRunner) -> None:
-    """Test that Rebel REPL also respects --clojure-repl-load-resolve-sources flag."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "project_a/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_a/a.clj": dedent(
-                """\
-                (ns project-a)
-
-                (defn a-fn [] "a")
-                """
-            ),
-        },
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+            f"--coursier-repos={repr(coursier_repos)}",
+        ],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
+    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="project_a.clj"))
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
+    request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
+
+    # Starts an nREPL server through clojure.main, with the nREPL jar on the classpath.
+    assert request.args[-3:-1] == ("clojure.main", "-e")
+    assert "nrepl.server/start-server" in request.args[-1]
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    assert any("nrepl" in entry and entry.endswith(".jar") for entry in classpath)
+    assert request.run_in_workspace is True
+    # load_resolve_sources is on by default: project_b comes along with the requested project_a.
+    assert {"project_a", "project_b"} <= set(classpath)
+
+
+# -----------------------------------------------------------------------------------------------
+# Which JDK the REPL runs on
+#
+# The JDK comes from the targets the user asked for. With `load_resolve_sources` on (the
+# default) every Clojure target in the resolve is loaded too, and those must not decide it.
+# -----------------------------------------------------------------------------------------------
+
+_ALL_REPLS = [ClojureRepl, ClojureNRepl, ClojureRebelRepl]
+
+# No such JDK exists. That makes the JDK a REPL request settles on observable without
+# downloading a second real JDK: see `_jdk_asked_of_coursier`.
+_NO_SUCH_JDK = "nosuchvendor:99"
+
+
+def _jdk_asked_of_coursier(rule_runner: RuleRunner, repl: ReplImplementation) -> str:
+    """Text that names the JDK Coursier was asked for when the REPL was prepared.
+
+    Pants finds a JDK with `$(cs java-home --jvm=ID)/bin/java -version`. For an ID that does not
+    exist Coursier prints nothing, and what happens next depends on the machine:
+
+    - Where there is no `/bin/java` (macOS), the command fails, and the error names the ID.
+    - Where there is one (most Linux systems), the command passes and the REPL is prepared on
+      that Java. The ID is then in the script Pants writes to put the JDK in place.
+
+    So this returns the error in the first case and the script in the second. Either names
+    the JDK that was asked for, and no other.
+    """
+    try:
+        request = rule_runner.request(ReplRequest, [repl])
+    except ExecutionError as e:
+        return str(e)
+    scripts = rule_runner.request(DigestContents, [request.immutable_input_digests[JdkEnvironment.bin_dir]])
+    return next(file.content.decode() for file in scripts if file.path == "jdk.sh")
+
+
+def _two_project_repl(
+    rule_runner: RuleRunner, *, jdk_of_a: str | None, jdk_of_z: str | None, extra_args: Iterable[str] = ()
+) -> dict[str, Target]:
+    """Write projects `a` and `z` in one resolve, each with an optional `jdk`; return their targets."""
+
+    def project(name: str, jdk: str | None) -> dict[str, str]:
+        jdk_field = f"jdk='{jdk}', " if jdk else ""
+        dependencies = "dependencies=['3rdparty/jvm:org.clojure_clojure']"
+        return {
+            f"{name}/BUILD": f"clojure_source(name='lib', source='{name}.clj', {jdk_field}{dependencies})",
+            f"{name}/{name}.clj": f"(ns {name})\n",
+        }
+
+    write_clojure_project(rule_runner, {**project("a", jdk_of_a), **project("z", jdk_of_z)})
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+            # Where preparing the missing JDK does not fail, the nREPL and Rebel jars are fetched too.
+            "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']",
+            *extra_args,
+        ],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    return {name: rule_runner.get_target(Address(name, target_name="lib")) for name in ("a", "z")}
+
+
+def test_repl_jdk_ignores_targets_that_were_not_requested(rule_runner: RuleRunner) -> None:
+    """A target loaded only because it shares the resolve does not choose the JDK.
+
+    `a` sorts before the requested `z` and names a JDK that does not exist. The REPL for `z`
+    must start on `z`'s JDK (the default, as `z` names none), so the request succeeds and
+    `a`'s JDK is never asked for.
+    """
+    targets = _two_project_repl(rule_runner, jdk_of_a=_NO_SUCH_JDK, jdk_of_z=None)
+    repl = ClojureRepl(targets=(targets["z"],))
+
+    request = rule_runner.request(ReplRequest, [repl])
+
+    assert "clojure.main" in request.args
+    asked_for = _jdk_asked_of_coursier(rule_runner, repl)
+    assert "--jvm=" in asked_for
+    assert _NO_SUCH_JDK not in asked_for
+    # `a` really was loaded alongside `z`: its source root is on the classpath.
+    classpath_entries = request.args[request.args.index("-cp") + 1].split(":")
+    assert {"a", "z"} <= set(classpath_entries)
+
+
+@pytest.mark.parametrize("repl_type", _ALL_REPLS)
+def test_repl_jdk_comes_from_the_requested_target(rule_runner: RuleRunner, repl_type: type[ReplImplementation]) -> None:
+    """The requested target's `jdk` is the one prepared, for every shell.
+
+    The requested `z` names a JDK that does not exist, while `a`, which sorts first and is
+    loaded with it, names none. Preparing the REPL must therefore ask Coursier for `z`'s JDK.
+    """
+    targets = _two_project_repl(rule_runner, jdk_of_a=None, jdk_of_z=_NO_SUCH_JDK)
+
+    assert _NO_SUCH_JDK in _jdk_asked_of_coursier(rule_runner, repl_type(targets=(targets["z"],)))
+
+
+def test_repl_jdk_comes_from_the_requested_target_in_hermetic_mode(rule_runner: RuleRunner) -> None:
+    """The same holds with `load_resolve_sources` off, where only the requested targets are loaded."""
+    targets = _two_project_repl(rule_runner, jdk_of_a=None, jdk_of_z=_NO_SUCH_JDK, extra_args=["--no-clojure-repl-load-resolve-sources"])
+
+    assert _NO_SUCH_JDK in _jdk_asked_of_coursier(rule_runner, ClojureRepl(targets=(targets["z"],)))
+
+
+def _jvm_target(name: str, jdk: str | None) -> Target:
+    return ClojureSourceTarget({"source": f"{name}.clj", **({"jdk": jdk} if jdk else {})}, Address(name, target_name="lib"))
+
+
+def test_jdk_requests_for_targets_are_distinct_and_in_order() -> None:
+    targets = [
+        _jvm_target("a", None),
+        _jvm_target("b", "temurin:21"),
+        _jvm_target("c", None),
+        _jvm_target("d", "temurin:21"),
+        _jvm_target("e", "system"),
     ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
 
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
+    assert _jdk_requests_for(targets) == (JdkRequest.SOURCE_DEFAULT, JdkRequest("temurin:21"), JdkRequest.SYSTEM)
 
-    # This test verifies the rule executes without errors
-    # Actual Rebel functionality would require Maven artifacts
-    repl = ClojureRebelRepl(targets=(tgt,))
-    # Note: This will fail to fetch Rebel Readline from Maven, but we can skip it
-    # since the integration test environment doesn't have network access
+
+def test_jdk_requests_for_no_jvm_targets_is_the_default() -> None:
+    not_a_jvm_target = GenericTarget({}, Address("misc", target_name="group"))
+    assert not not_a_jvm_target.has_field(JvmJdkField)
+
+    assert _jdk_requests_for([]) == (JdkRequest.SOURCE_DEFAULT,)
+    assert _jdk_requests_for([not_a_jvm_target]) == (JdkRequest.SOURCE_DEFAULT,)
+
+
+def test_jdk_request_for_a_jvm_target_without_a_jdk_is_the_default() -> None:
+    """Any target with a `jdk` field counts, a `jvm_artifact` included; leaving it unset means the default."""
+    artifact = JvmArtifactTarget({"group": "g", "artifact": "a", "version": "1"}, Address("3rdparty", target_name="a"))
+    assert artifact.has_field(JvmJdkField)
+
+    assert _jdk_requests_for([artifact, _jvm_target("b", "temurin:21")]) == (JdkRequest.SOURCE_DEFAULT, JdkRequest("temurin:21"))
+
+
+def test_newest_jdk_wins_when_requested_targets_disagree() -> None:
+    """Requested targets that name different JDKs get the one with the highest major version.
+
+    That is what Pants' Scala REPL does. A target that names no JDK counts as the default JDK,
+    whatever version that turns out to be.
+    """
+    jdk_11, jdk_21, jdk_17 = (SimpleNamespace(jre_major_version=version) for version in (11, 21, 17))
+
+    assert _newest_jdk([jdk_11, jdk_21, jdk_17]) is jdk_21  # type: ignore[list-item]
+    assert _newest_jdk([jdk_17]) is jdk_17  # type: ignore[list-item]
+
+    # Two vendors' builds of one version: the first requested wins.
+    other_17 = SimpleNamespace(jre_major_version=17)
+    assert _newest_jdk([jdk_11, jdk_17, other_17]) is jdk_17  # type: ignore[list-item]
+    assert _newest_jdk([other_17, jdk_17]) is other_17  # type: ignore[list-item]

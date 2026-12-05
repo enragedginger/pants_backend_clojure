@@ -7,6 +7,7 @@ from pants.build_graph.address import Address
 from pants.core.environments.rules import EnvironmentNameRequest
 from pants.core.environments.target_types import LOCAL_ENVIRONMENT_MATCHER
 from pants.engine.internals.graph import _TargetParametrizations, _TargetParametrizationsRequest
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import Target
 from pants.jvm import jvm_common
@@ -18,6 +19,8 @@ from pants.jvm.target_types import (
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
 from pants_backend_clojure.target_types import (
+    CljfmtFieldSet,
+    CljKondoFieldSet,
     ClojureDeployJarTarget,
     ClojureMainNamespaceField,
     ClojureSourceField,
@@ -30,6 +33,8 @@ from pants_backend_clojure.target_types import (
     ClojureTestSourceField,
     ClojureTestTarget,
     ClojureTestTimeoutField,
+    SkipCljfmtField,
+    SkipCljKondoField,
 )
 from pants_backend_clojure.target_types import rules as target_types_rules
 
@@ -631,3 +636,116 @@ def test_clojure_deploy_jar_field_set_defaults_to_local(rule_runner: RuleRunner)
     target = rule_runner.get_target(Address("src", target_name="app"))
     field_set = ClojureDeployJarFieldSet.create(target)
     assert EnvironmentNameRequest.from_field_set(field_set).raw_value == LOCAL_ENVIRONMENT_MATCHER
+
+
+# -----------------------------------------------------------------------------------------------
+# Skip fields (`skip_cljfmt`, `skip_clj_kondo`)
+# -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("generator", "file_name"),
+    [
+        ("clojure_sources", "example.clj"),
+        ("clojure_tests", "example_test.clj"),
+    ],
+)
+def test_generators_pass_skip_fields_to_generated_targets(rule_runner: RuleRunner, generator: str, file_name: str) -> None:
+    """`skip_cljfmt` and `skip_clj_kondo` set on a generator must reach the targets it generates.
+
+    Almost every target comes from a generator, so this is how users set the skip fields.
+    """
+    rule_runner.write_files(
+        {
+            "src/clj/BUILD": f'{generator}(name="lib", skip_cljfmt=True, skip_clj_kondo=True)\n',
+            f"src/clj/{file_name}": "",
+        }
+    )
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+        ]
+    )
+
+    target = rule_runner.get_target(Address("src/clj", target_name="lib", relative_file_path=file_name))
+
+    assert target[SkipCljfmtField].value is True
+    assert target[SkipCljKondoField].value is True
+    assert not CljfmtFieldSet.is_applicable(target)
+    assert not CljKondoFieldSet.is_applicable(target)
+
+
+@pytest.mark.parametrize(
+    ("generator", "file_name"),
+    [
+        ("clojure_sources", "example.clj"),
+        ("clojure_tests", "example_test.clj"),
+    ],
+)
+def test_generated_targets_are_formatted_and_linted_by_default(rule_runner: RuleRunner, generator: str, file_name: str) -> None:
+    """Without the skip fields, generated source and test targets are formatted and linted."""
+    rule_runner.write_files(
+        {
+            "src/clj/BUILD": f'{generator}(name="lib")\n',
+            f"src/clj/{file_name}": "",
+        }
+    )
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+        ]
+    )
+
+    target = rule_runner.get_target(Address("src/clj", target_name="lib", relative_file_path=file_name))
+
+    assert target[SkipCljfmtField].value is False
+    assert target[SkipCljKondoField].value is False
+    assert CljfmtFieldSet.is_applicable(target)
+    assert CljKondoFieldSet.is_applicable(target)
+
+
+# -----------------------------------------------------------------------------------------------
+# JVM fields that Clojure source and test targets must not have
+# -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    "target",
+    [
+        'clojure_source(name="t", source="example.clj", {field})',
+        'clojure_sources(name="t", {field})',
+        'clojure_test(name="t", source="example_test.clj", {field})',
+        'clojure_tests(name="t", {field})',
+    ],
+    ids=["clojure_source", "clojure_sources", "clojure_test", "clojure_tests"],
+)
+@pytest.mark.parametrize(
+    "field",
+    [
+        # Pants core reads this on every target that has it and fails JVM dependency inference
+        # for the whole repo unless a first-party type mapping backs the claim. The plugin has
+        # no such mapping, so on a Clojure target the field could only ever break the build.
+        'experimental_provides_types=["example.Thing"]',
+        # The JVM `main()` class of a runnable source. Nothing reads it on a Clojure target;
+        # `clojure_deploy_jar` has its own `main` field, which is a namespace. Only the source
+        # targets ever had it, so the two test-target cases have always passed.
+        'main="example.Main"',
+    ],
+    ids=["experimental_provides_types", "main"],
+)
+def test_source_and_test_targets_reject_jvm_only_fields(rule_runner: RuleRunner, target: str, field: str) -> None:
+    rule_runner.write_files(
+        {
+            "src/clj/BUILD": target.format(field=field) + "\n",
+            "src/clj/example.clj": "",
+            "src/clj/example_test.clj": "",
+        }
+    )
+
+    with pytest.raises(ExecutionError) as exc_info:
+        rule_runner.get_target(Address("src/clj", target_name="t"))
+
+    field_name = field.partition("=")[0]
+    assert f"Unrecognized field `{field_name}=" in str(exc_info.value)

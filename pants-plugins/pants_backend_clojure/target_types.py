@@ -24,8 +24,6 @@ from pants.engine.target import (
 from pants.jvm.target_types import (
     JvmDependenciesField,
     JvmJdkField,
-    JvmMainClassNameField,
-    JvmProvidesTypesField,
     JvmResolveField,
     OutputPathField,
 )
@@ -67,6 +65,10 @@ class CljfmtFieldSet(FieldSet):
     sources: ClojureSourceField
     skip_cljfmt: SkipCljfmtField
 
+    @classmethod
+    def opt_out(cls, tgt: Target) -> bool:
+        return tgt.get(SkipCljfmtField).value
+
 
 @dataclass(frozen=True)
 class CljKondoFieldSet(FieldSet):
@@ -77,6 +79,10 @@ class CljKondoFieldSet(FieldSet):
     sources: ClojureSourceField
     skip_clj_kondo: SkipCljKondoField
     resolve: JvmResolveField
+
+    @classmethod
+    def opt_out(cls, tgt: Target) -> bool:
+        return tgt.get(SkipCljKondoField).value
 
 
 @dataclass(frozen=True)
@@ -99,8 +105,6 @@ class ClojureSourceTarget(Target):
         JvmDependenciesField,
         ClojureSourceField,
         JvmResolveField,
-        JvmMainClassNameField,
-        JvmProvidesTypesField,
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
@@ -134,8 +138,8 @@ class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
         JvmDependenciesField,
         JvmResolveField,
         JvmJdkField,
-        JvmMainClassNameField,
-        JvmProvidesTypesField,
+        SkipCljfmtField,
+        SkipCljKondoField,
     )
     help = "Generate a `clojure_source` target for each file in the `sources` field."
 
@@ -167,7 +171,6 @@ class ClojureTestTarget(Target):
         ClojureTestExtraEnvVarsField,
         JvmDependenciesField,
         JvmResolveField,
-        JvmProvidesTypesField,
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
@@ -222,8 +225,9 @@ class ClojureTestsGeneratorTarget(TargetFilesGenerator):
         ClojureTestExtraEnvVarsField,
         JvmDependenciesField,
         JvmJdkField,
-        JvmProvidesTypesField,
         JvmResolveField,
+        SkipCljfmtField,
+        SkipCljKondoField,
     )
     help = "Generate a `clojure_test` target for each file in the `sources` field."
 
