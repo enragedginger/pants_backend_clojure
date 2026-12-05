@@ -258,8 +258,8 @@ class ClojureMainNamespaceField(StringField):
     help = (
         "Main namespace for the executable JAR. This namespace will be AOT compiled "
         "along with all namespaces it transitively requires.\n\n"
-        "The namespace must include (:gen-class) in its ns declaration and define "
-        "a -main function.\n\n"
+        "The namespace must have (:gen-class) in its ns declaration and, to be started "
+        "with `java -jar`, define a -main function.\n\n"
         "Example:\n"
         "  (ns my.app.core\n"
         "    (:gen-class))\n"
@@ -274,23 +274,22 @@ class ClojureMainNamespaceField(StringField):
 class ClojureProvidedDependenciesField(SpecialCasedDependencies):
     alias = "provided"
     help = (
-        "Dependencies that are 'provided' at runtime and should be excluded from the final JAR.\n\n"
-        "Similar to Maven's 'provided' scope - dependencies in this field will be available "
-        "during AOT compilation, but they (and all their transitive dependencies) will be excluded "
-        "from the packaged JAR.\n\n"
-        "For jvm_artifact targets, this includes Maven transitive dependencies that are resolved "
-        "by Coursier and stored in the lockfile. These transitive dependencies are automatically "
-        "looked up and excluded from the JAR, even if they don't have explicit Pants targets.\n\n"
-        "Matching is based on Maven groupId:artifactId coordinates (version is ignored). "
-        "This means if you mark `org.example:lib:1.0` as provided, any version of "
-        "`org.example:lib` will be excluded, along with all its Maven transitive dependencies.\n\n"
-        "Important: Dependencies listed here MUST also appear in the regular 'dependencies' field. "
-        "The 'provided' field marks which dependencies should be excluded from the JAR, "
-        "while the 'dependencies' field makes them available for compilation and dependency resolution.\n\n"
+        "Dependencies that are 'provided' where the JAR runs, and so are left out of it.\n\n"
+        "The code is compiled against them as usual. The JAR then holds everything that can be reached "
+        "from this target without passing through a provided one: the provided targets themselves, and "
+        "whatever is reachable only through them, are left out. A dependency that the rest of the "
+        "application uses too is kept (the Clojure runtime, for one, which every Clojure target depends on).\n\n"
+        "A `jvm_artifact` named here is left out even if a library that is kept depends on it, as with an "
+        "explicit 'provided' scope in Maven. Its own dependencies in the lockfile go with it unless "
+        "something kept reaches them without passing through a provided artifact. Artifacts are "
+        "matched by group and artifact; the version is ignored.\n\n"
+        "A target named here must be something the JAR would otherwise contain: one this target "
+        "depends on, in `dependencies` or through them, or an artifact that another artifact brings "
+        "in. Otherwise it has no effect, and Pants warns.\n\n"
         "Common use cases:\n"
         "- Servlet APIs or application server libraries that will be provided at runtime\n"
         "- Platform-specific dependencies that are available in the deployment environment\n"
-        "- Large runtime libraries (like Apache Spark) where all transitives should be excluded\n\n"
+        "- Large runtime libraries (like Apache Spark) that the cluster supplies\n\n"
         "Example:\n"
         "  clojure_deploy_jar(\n"
         "      name='webapp',\n"
@@ -298,6 +297,23 @@ class ClojureProvidedDependenciesField(SpecialCasedDependencies):
         "      dependencies=[':servlet-api', ':my-lib'],\n"
         "      provided=[':servlet-api'],  # Container provides this at runtime\n"
         "  )"
+    )
+
+
+class ClojureDirectLinkingField(BoolField):
+    alias = "direct_linking"
+    default = False
+    help = (
+        "Compile the JAR with Clojure's direct linking (`:direct-linking true`).\n\n"
+        "A compiled call from one function to another then becomes a static call, which is faster and makes "
+        "for smaller classes. The price is that giving a var a new function at run time (`with-redefs`, "
+        "`alter-var-root`, an instrumentation library) no longer changes what compiled callers call, except "
+        "for vars marked `^:redef` or `^:dynamic`.\n\n"
+        "It applies to every namespace compiled into the JAR: your own, and those of libraries that ship as "
+        "source. Compiled code also comes to depend on the exact classes of what it calls: a `provided` Clojure "
+        "namespace has to be there compiled, not as source, where the JAR runs.\n\n"
+        "Off by default, as it is in Clojure itself. It has no meaning for a source-only JAR "
+        '(`main="clojure.main"`), where nothing is compiled.'
     )
 
 
@@ -309,6 +325,7 @@ class ClojureDeployJarTarget(Target):
         JvmDependenciesField,
         ClojureMainNamespaceField,
         ClojureProvidedDependenciesField,
+        ClojureDirectLinkingField,
         JvmResolveField,
         JvmJdkField,
         OutputPathField,
@@ -316,10 +333,10 @@ class ClojureDeployJarTarget(Target):
     help = (
         "A Clojure application packaged as an executable JAR (uberjar).\n\n"
         "The main namespace will be AOT compiled along with all its transitive "
-        "dependencies, using direct linking for optimal performance. All dependencies "
-        "are packaged into a single JAR file that can be executed with `java -jar`.\n\n"
-        "The main namespace must include (:gen-class) in its ns declaration and "
-        "define a -main function.\n\n"
+        "dependencies. All dependencies are packaged into a single JAR file that can be "
+        "executed with `java -jar`. Set `direct_linking=True` to compile with direct linking.\n\n"
+        "The main namespace must have (:gen-class) in its ns declaration and, to be "
+        "started with `java -jar`, define a -main function.\n\n"
         "To create a source-only JAR (no AOT compilation), use 'clojure.main' as the "
         "main namespace."
     )

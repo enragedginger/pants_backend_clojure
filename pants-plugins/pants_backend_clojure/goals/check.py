@@ -96,12 +96,14 @@ def _create_loader_script(namespaces: list[str], files: list[str], skipped: list
             [clojure.main]
             [clojure.string :as str]))
 
+;; What is printed here is plain ASCII. Pants runs a process without a locale, and a JVM may
+;; then encode its output as ASCII: a tick or a cross would come out as "?".
 (def failed (atom false))
 (def error-messages (atom []))
 
 (defn report-failure [what e]
   (reset! failed true)
-  (let [msg (str "✗ Failed to load " what ": " (.getMessage e))]
+  (let [msg (str "Failed to load " what ": " (.getMessage e))]
     (swap! error-messages conj msg)
     (println msg)
     (when-let [cause (.getCause e)]
@@ -110,7 +112,7 @@ def _create_loader_script(namespaces: list[str], files: list[str], skipped: list
 (defn check-namespace [ns-sym]
   (try
     (require ns-sym)
-    (println (str "✓ Loaded: " ns-sym))
+    (println (str "Loaded: " ns-sym))
     (catch Exception e
       (report-failure ns-sym e))))
 
@@ -125,11 +127,11 @@ def _create_loader_script(namespaces: list[str], files: list[str], skipped: list
     (if (and (seq? form) (contains? #{{'in-ns 'clojure.core/in-ns}} (first form)))
       ;; Part of the namespace that loads it. Alone it has nothing to stand on, not even
       ;; clojure.core, so it can only be checked through that namespace.
-      (println (str "- Skipped: " file " (it starts with in-ns, so it is part of a namespace that loads it and cannot be loaded alone)"))
+      (println (str "Skipped: " file " (it starts with in-ns, so it is part of a namespace that loads it and cannot be loaded alone)"))
       (try
         (binding [*ns* (the-ns 'user)]
           (load (str "/" (str/replace file #"\\.cljc?$" ""))))
-        (println (str "✓ Loaded: " file))
+        (println (str "Loaded: " file))
         (catch Exception e
           (report-failure file e))))))
 
@@ -214,7 +216,7 @@ async def check_clojure_field_set(
         if reason is None:
             files.append(name.value)
         else:
-            skipped.append(f"- Skipped: {name.value} ({reason})")
+            skipped.append(f"Skipped: {name.value} ({reason})")
 
     if not namespaces and not files:
         # Nothing to check, return success

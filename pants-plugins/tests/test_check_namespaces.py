@@ -189,3 +189,17 @@ def test_timeout_leaves_a_file_that_loads_in_time_alone(rule_runner: RuleRunner)
     assert result.exit_code == 0, result.stdout
     assert "Loaded: my.app" in result.stdout
     assert "did not finish loading" not in result.stderr
+
+
+def test_status_lines_are_plain_ascii(rule_runner: RuleRunner) -> None:
+    """Pants runs the check without a locale, and a JVM may then print anything else as `?`.
+
+    So the status of a file is said in words, at the start of a line, and not with a tick or a cross.
+    """
+    passed = check(rule_runner, "my/app.clj", "(ns my.app)\n")
+    failed = check(rule_runner, "my/broken.clj", "(ns my.broken)\n\n(undefined-function)\n")
+
+    assert passed.stdout.isascii()
+    assert "Loaded: my.app" in passed.stdout.splitlines()
+    assert failed.stdout.isascii()
+    assert any(line.startswith("Failed to load my.broken: ") for line in failed.stdout.splitlines())

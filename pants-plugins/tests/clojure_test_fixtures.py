@@ -10,21 +10,32 @@ import io
 import zipfile
 from collections.abc import Iterable, Mapping
 
+from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import config_files, source_files, stripped_source_files, system_binaries
-from pants.engine.fs import DigestContents, FileDigest
-from pants.engine.rules import Rule
+from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.engine.fs import Digest, DigestContents, FileDigest, MergeDigests
+from pants.engine.process import FallibleProcessResult, Process
+from pants.engine.rules import QueryRule, Rule
 from pants.engine.unions import UnionRule
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
+from pants.jvm import classpath, jdk_rules, jvm_common, non_jvm_dependencies
+from pants.jvm.dependency_inference import artifact_mapper
+from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
 from pants.jvm.goals import lockfile
-from pants.jvm.resolve import coursier_fetch, coursier_setup
+from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess
+from pants.jvm.resolve import coursier_fetch, coursier_setup, jvm_tool
 from pants.jvm.resolve.coordinate import Coordinate, Coordinates
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, CoursierResolvedLockfile
 from pants.jvm.resolve.lockfile_metadata import JVMLockfileMetadataV1
+from pants.jvm.target_types import JvmArtifactTarget
 from pants.jvm.util_rules import rules as jdk_util_rules
-from pants.testutil.rule_runner import RuleRunner
+from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants.util.ordered_set import FrozenOrderedSet
 from pants_backend_clojure import compile_clj
+from pants_backend_clojure.target_types import (
+    ClojureDeployJarTarget,
+    ClojureSourcesGeneratorTarget,
+    ClojureSourceTarget,
+)
 from pants_backend_clojure.target_types import rules as target_types_rules
 
 # Clojure version used for tests
@@ -492,17 +503,23 @@ def open_built_jar(rule_runner: RuleRunner, built_package: BuiltPackage) -> zipf
 
 
 def local_jar_artifacts(
-    jars: Mapping[str, Iterable[str] | bytes],
+    jars: Mapping[str, Iterable[str] | Mapping[str, str] | bytes],
     *,
     packages: Mapping[str, list[str]] | None = None,
     resolve: str | None = None,
     directory: str = "3rdparty/jvm",
     lockfile: str = "3rdparty/jvm/default.lock",
+    coordinates: Mapping[str, tuple[str, str]] | None = None,
+    depends_on: Mapping[str, Iterable[str]] | None = None,
+    listed_dependencies: Mapping[str, Iterable[str]] | None = None,
+    undeclared: Iterable[str] = (),
+    extra_lockfile: str | None = None,
 ) -> dict[str, str | bytes]:
     """Files for `jvm_artifact` targets whose jars are built here, with a lockfile that pins them.
 
-    `jars` maps a target name to the entry paths of its jar, or to bytes to use as the jar
-    file as they are (for a file that is not a jar at all). Each becomes the artifact
+    `jars` maps a target name to the entry paths of its jar (empty files), to a mapping of entry
+    path to content (a library with real source in it), or to bytes to use as the jar file as
+    they are (for a file that is not a jar at all). Each becomes the artifact
     `com.example:<name>:1.0` at `<directory>:<name>`, declared with `jar=`, so nothing is
     downloaded. Use it when a test needs to say exactly what a jar holds, for instance two
     artifacts that ship the same namespace:
@@ -511,41 +528,191 @@ def local_jar_artifacts(
 
     `packages` gives a target its `packages` field. `resolve`, `directory` and `lockfile` place
     the artifacts in another resolve; call once per resolve, with a directory for each.
+
+    `coordinates` gives an artifact another group and artifact name than `com.example:<name>`
+    (the Clojure runtime must be `org.clojure:clojure`).
+
+    `depends_on` gives the lockfile its dependency edges, by name: each entry's
+    `directDependencies` is what is given, and its `dependencies` is the transitive closure of
+    that, as Coursier writes it. `listed_dependencies` overrides an entry's `dependencies`, for a
+    lockfile whose two fields disagree. A name in `undeclared` gets its lockfile entry but no
+    `jvm_artifact` target: a dependency of a declared artifact that nothing declares.
+
+    `extra_lockfile` is the text of another lockfile whose entries go into this one as well,
+    for a resolve that has real artifacts (`CLOJURE_LOCKFILE`, say) beside the local ones. The
+    `jvm_artifact` targets for those are the caller's to write.
     """
     packages = packages or {}
     assert packages.keys() <= jars.keys(), f"`packages` names artifacts that are not in `jars`: {sorted(packages.keys() - jars.keys())}"
+    coordinates = coordinates or {}
+    depends_on = {name: list(deps) for name, deps in (depends_on or {}).items()}
+    listed_dependencies = listed_dependencies or {}
+    undeclared = set(undeclared)
+    for mapping in (coordinates, depends_on, listed_dependencies):
+        assert mapping.keys() <= jars.keys(), f"not in `jars`: {sorted(mapping.keys() - jars.keys())}"
+    assert undeclared <= jars.keys(), f"`undeclared` names artifacts that are not in `jars`: {sorted(undeclared - jars.keys())}"
+    for mapping in (depends_on, listed_dependencies):
+        named = {dependency for dependencies in mapping.values() for dependency in dependencies}
+        assert named <= jars.keys(), f"dependencies that are not in `jars`: {sorted(named - jars.keys())}"
+
+    def coordinate(name: str) -> Coordinate:
+        group, artifact = coordinates.get(name, ("com.example", name))
+        return Coordinate(group=group, artifact=artifact, version="1.0")
+
+    def closure(name: str) -> list[str]:
+        seen: dict[str, None] = {}
+        todo = list(depends_on.get(name, ()))
+        while todo:
+            dependency = todo.pop(0)
+            if dependency != name and dependency not in seen:
+                seen[dependency] = None
+                todo.extend(depends_on.get(dependency, ()))
+        return list(seen)
+
     build_lines = []
     entries = []
+    requirements = []
     files: dict[str, str | bytes] = {}
     for name, jar_entries in jars.items():
         if isinstance(jar_entries, bytes):
             content = jar_entries
         else:
+            contents = jar_entries if isinstance(jar_entries, Mapping) else dict.fromkeys(jar_entries, "")
             buffer = io.BytesIO()
             with zipfile.ZipFile(buffer, "w") as jar:
-                for entry in jar_entries:
-                    jar.writestr(entry, "")
+                for entry, text in contents.items():
+                    jar.writestr(entry, text)
             content = buffer.getvalue()
-        files[f"{directory}/{name}.jar"] = content
-
-        fields = [f"name={name!r}", "group='com.example'", f"artifact={name!r}", "version='1.0'", f"jar='{name}.jar'"]
-        if name in packages:
-            fields.append(f"packages={packages[name]!r}")
-        if resolve is not None:
-            fields.append(f"resolve={resolve!r}")
-        build_lines.append(f"jvm_artifact({', '.join(fields)})\n")
+        coord = coordinate(name)
+        declared = name not in undeclared
+        if declared:
+            files[f"{directory}/{name}.jar"] = content
+            fields = [f"name={name!r}", f"group={coord.group!r}", f"artifact={coord.artifact!r}", "version='1.0'", f"jar='{name}.jar'"]
+            if name in packages:
+                fields.append(f"packages={packages[name]!r}")
+            if resolve is not None:
+                fields.append(f"resolve={resolve!r}")
+            build_lines.append(f"jvm_artifact({', '.join(fields)})\n")
+            requirements.append(f"{coord.group}:{coord.artifact}:1.0,url=not_provided,jar={directory}:{name}")
 
         entries.append(
             CoursierLockfileEntry(
-                coord=Coordinate(group="com.example", artifact=name, version="1.0"),
-                file_name=f"com.example_{name}_1.0.jar",
-                direct_dependencies=Coordinates([]),
-                dependencies=Coordinates([]),
+                coord=coord,
+                file_name=f"{coord.group}_{coord.artifact}_1.0.jar",
+                direct_dependencies=Coordinates(coordinate(d) for d in depends_on.get(name, ())),
+                dependencies=Coordinates(coordinate(d) for d in listed_dependencies.get(name, closure(name))),
                 file_digest=FileDigest(hashlib.sha256(content).hexdigest(), len(content)),
-                pants_address=f"{directory}:{name}",
+                pants_address=f"{directory}:{name}" if declared else None,
             )
         )
 
+    if extra_lockfile is not None:
+        extra = CoursierResolvedLockfile.from_serialized(extra_lockfile.encode())
+        entries.extend(extra.entries)
+        requirements.extend(extra.metadata.requirements)  # type: ignore[union-attr]
+
     files[f"{directory}/BUILD"] = "".join(build_lines)
-    files[lockfile] = _lockfile(entries, (f"com.example:{name}:1.0,url=not_provided,jar={directory}:{name}" for name in jars))
+    files[lockfile] = _lockfile(entries, requirements)
     return files
+
+
+def deploy_jar_rule_runner(*, extra_rules: Iterable = (), extra_target_types: Iterable = (), options: Iterable[str] = ()) -> RuleRunner:
+    """A RuleRunner that builds `clojure_deploy_jar` targets as a user's Pants would.
+
+    Dependency inference is registered, so Clojure targets depend on the Clojure runtime and on
+    what they require without saying so. The one resolve is `java17`, locked at
+    `locks/jvm/java17.lock.jsonc`. It can also run a built jar: see `run_built_jar`.
+
+    `extra_rules` and `extra_target_types` add to what is registered, for a test that needs
+    another backend's targets (resources, say). `options` are further Pants options.
+    """
+    # Imported here so that the many test files that never build a jar do not load every goal.
+    from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
+    from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
+    from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
+    from pants_backend_clojure.goals.package import rules as package_rules
+    from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
+    from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
+    from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
+    from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
+
+    rule_runner = RuleRunner(
+        target_types=[
+            ClojureSourceTarget,
+            ClojureSourcesGeneratorTarget,
+            ClojureDeployJarTarget,
+            JvmArtifactTarget,
+            *extra_target_types,
+        ],
+        rules=[
+            *JVM_BASE_RULES,
+            *package_rules(),
+            *tools_build_rules(),
+            *tools_build_uberjar_rules(),
+            *namespace_analysis_rules(),
+            *provided_dependencies_rules(),
+            *dependency_inference_rules(),
+            *clojure_symbol_mapping_rules(),
+            *external_tool.rules(),
+            *jvm_tool.rules(),
+            *jdk_rules.rules(),
+            *artifact_mapper.rules(),
+            *jvm_symbol_mapper.rules(),
+            *extra_rules,
+            QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
+            QueryRule(JdkEnvironment, [JdkRequest]),
+            QueryRule(Process, [JvmProcess]),
+            QueryRule(FallibleProcessResult, [Process]),
+            QueryRule(Digest, [MergeDigests]),
+        ],
+    )
+    set_deploy_jar_options(rule_runner, options)
+    return rule_runner
+
+
+def set_deploy_jar_options(rule_runner: RuleRunner, options: Iterable[str] = ()) -> None:
+    """Set the options of a runner from `deploy_jar_rule_runner` again, with other extra `options`."""
+    rule_runner.set_options(
+        ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17", *options],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+
+
+def package_deploy_jar(rule_runner: RuleRunner, address: Address) -> BuiltPackage:
+    """Build the `clojure_deploy_jar` at `address`. For a runner from `deploy_jar_rule_runner`."""
+    from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
+
+    return rule_runner.request(BuiltPackage, [ClojureDeployJarFieldSet.create(rule_runner.get_target(address))])
+
+
+def built_jar_entries(rule_runner: RuleRunner, built: BuiltPackage) -> set[str]:
+    with open_built_jar(rule_runner, built) as jar:
+        return set(jar.namelist())
+
+
+def run_built_jar(
+    rule_runner: RuleRunner, built: BuiltPackage, argv: str | list[str], supplied_at_runtime: Mapping[str, str] | None = None
+) -> FallibleProcessResult:
+    """Run `java -cp <jar>:provided <argv>`, with `supplied_at_runtime` as the files in `provided/`.
+
+    `argv` is the main class, or the main class and its arguments. The `provided/` directory
+    stands for what the place the jar is deployed to supplies: the things the jar was told to
+    leave out. For a runner from `deploy_jar_rule_runner`.
+    """
+    supplied = rule_runner.make_snapshot({f"provided/{path}": content for path, content in (supplied_at_runtime or {}).items()})
+    digest = rule_runner.request(Digest, [MergeDigests([built.digest, supplied.digest])])
+    jdk = rule_runner.request(JdkEnvironment, [JdkRequest.SOURCE_DEFAULT])
+    process = rule_runner.request(
+        Process,
+        [
+            JvmProcess(
+                jdk=jdk,
+                classpath_entries=[built.artifacts[0].relpath, "provided"],
+                argv=[argv] if isinstance(argv, str) else argv,
+                input_digest=digest,
+                description="Run the built jar",
+                use_nailgun=False,
+            )
+        ],
+    )
+    return rule_runner.request(FallibleProcessResult, [process])

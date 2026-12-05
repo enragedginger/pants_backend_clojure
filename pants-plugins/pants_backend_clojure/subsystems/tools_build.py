@@ -11,7 +11,7 @@ from pants.jvm.resolve.coursier_fetch import (
     ToolClasspathRequest,
     materialize_classpath_for_tool,
 )
-from pants.option.option_types import StrOption
+from pants.option.option_types import IntOption, StrOption
 from pants.option.subsystem import Subsystem
 from pants.util.strutil import softwrap
 
@@ -36,6 +36,22 @@ class ToolsBuildSubsystem(Subsystem):
     version = StrOption(
         default="0.10.11",
         help="Version of tools.build to use for AOT compilation and uberjar creation.",
+    )
+
+    timeout = IntOption(
+        default=600,
+        help=softwrap(
+            """
+            The number of seconds a `clojure_deploy_jar` may take to build: compiling the
+            application ahead of time, and putting the jar together. A build that takes
+            longer is stopped and fails.
+
+            Compiling loads every namespace the application requires, so a form at the top
+            level of one of them that never returns (one that starts a server, say) is what
+            this guards against. Raise it for an application that is simply large; 0 means
+            no limit.
+            """
+        ),
     )
 
 

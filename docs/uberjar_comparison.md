@@ -83,11 +83,11 @@ tools.build's `uber` function combines:
          :basis basis})
 ```
 
-**Key behavior**: When there are conflicts (same file in class-dir and a JAR), the default strategy is `:ignore` - first one wins. This means:
-- If class-dir is processed first, AOT'd third-party classes override JAR classes
-- This can cause protocol identity issues if not careful
+**Key behavior**: When the same file is in more than one place (the class-dir and a JAR, or two JARs), the default strategy is `:ignore` - the first one copied wins. What is copied first is not something `uber` promises:
+- It walks the basis's `:libs` map in the map's own order and adds the class-dir to that map. For up to seven libraries that is the order they were added, with the class-dir last, so a library's copy beats yours. For eight or more it is hash order, with the class-dir first.
+- A few kinds of file are merged instead: `META-INF/services/*` (appended), `data_readers.clj[c]` (merged), and `LICENSE`/`NOTICE`/`COPYRIGHT` files (appended when different).
 
-tools.build provides conflict handlers (`:ignore`, `:overwrite`, `:warn`, `:error`) but the default behavior can be problematic.
+tools.build provides conflict handlers (`:ignore`, `:overwrite`, `:append`, `:warn`, `:error` and others), applied by path pattern.
 
 ### pants-clojure
 
@@ -111,11 +111,13 @@ Our plugin **delegates to tools.build** for AOT compilation and uberjar creation
 
 **Key behavior**: By using tools.build, we get the same AOT and uberjar behavior that the Clojure community relies on. Pants provides the classpaths; tools.build does the compilation and packaging.
 
+**A fixed order**: We do not leave the order to `uber`. Pants names the JARs and their order, and `uber` is handed them as one library whose paths it copies in sequence: your sources and compiled classes, then JARs built from your other targets, then third-party JARs in classpath order. See [When Several Things Ship the Same File](./aot_compilation.md#when-several-things-ship-the-same-file).
+
 **Two-classpath approach**: We maintain separate classpaths for compilation vs packaging:
 - **Compile classpath**: All dependencies including `provided` (needed for type resolution)
-- **Uber classpath**: Runtime dependencies excluding `provided` (what goes in the JAR)
+- **Uber classpath**: The dependencies of what the JAR keeps, less the JARs that `provided` leaves out
 
-Custom gen-class names work correctly because tools.build handles them natively:
+Custom gen-class names work: the class to start is read from the `:gen-class`, and its name goes into the manifest as written:
 
 ```clojure
 (ns my.app
@@ -130,7 +132,7 @@ Custom gen-class names work correctly because tools.build handles them natively:
 | Third-party in final JAR | Yes | Yes | Yes |
 | Dependency resolution | Leiningen/Maven | tools.deps | Pants/Coursier |
 | AOT/uberjar creation | Leiningen internals | tools.build | tools.build |
-| Conflict resolution | Last wins (JAR merge order) | Configurable strategies | tools.build default |
+| Conflict resolution | Last wins (JAR merge order) | First wins, in map order; configurable handlers | First wins, in a stated order: yours, then third-party in classpath order |
 | Custom gen-class :name | Broken if filtering enabled | Works | Works |
 | Provided dependencies | Profile-based | Manual alias | Native `provided` field |
 | Macro-generated classes | Works | Works | Works |
@@ -184,9 +186,7 @@ Tests explicitly show both sources and classes in the final JAR:
 
 ### pants-clojure
 
-Since we delegate to tools.build, source file handling follows tools.build's behavior. For AOT-compiled JARs, source files are typically not included since the compiled classes are used instead.
-
-For source-only JARs (`main="clojure.main"`), source files ARE included since there's no AOT compilation.
+Your Clojure source files are in the JAR in both modes. For an AOT-compiled JAR they sit beside the classes compiled from them; for a source-only JAR (`main="clojure.main"`) they are all there is.
 
 ## Macro-Generated Classes
 
@@ -216,9 +216,13 @@ java.lang.IllegalArgumentException: No implementation of method: :my-method
 of protocol: #'some.lib/MyProtocol found for class: some.lib.SomeRecord
 ```
 
-### How tools.build Handles This
+### What the Deploy JAR Does About It
 
-tools.build handles protocol identity correctly by extracting dependency JARs into the uberjar. By delegating to tools.build, we get this behavior automatically.
+Nothing in tools.build guards against this by itself. What keeps a deploy JAR out of trouble is that it holds one copy of each class, and that the copy is chosen consistently:
+
+- A library that ships compiled classes with no source, or with source older than the classes, is loaded from the classes during the compile, and the compiler does not write those classes out again. The JAR gets the library's copy, the only one there is.
+- A library that ships only source is compiled along with your code. The JAR gets the classes the compile wrote, again the only copy.
+- If the compile does write a class that a library's JAR also has (the library ships both, and its source is not older than its classes, so Clojure loads the source), the compile's copy is the one kept: your sources and compiled classes come before every JAR. That is the copy the rest of your compiled code was compiled against.
 
 ## AOT Modes
 
@@ -260,7 +264,7 @@ All three tools support "provided" dependencies (available at compile time, excl
 |------|-----------|
 | Leiningen | Profile with `^{:pom-scope :provided}` metadata |
 | tools.build | Separate basis with alias that excludes deps |
-| pants-clojure | `provided` field with coordinate-based matching |
+| pants-clojure | `provided` field naming targets: artifacts, Clojure, Java, resources |
 
 Our implementation:
 
@@ -274,24 +278,20 @@ clojure_deploy_jar(
 ```
 
 - Provided deps are available during AOT compilation
-- Provided deps (and their Maven transitives) are excluded from the JAR
-- Matching is based on Maven coordinates (groupId:artifactId), version ignored
+- Provided deps, and what only they depend on, are left out of the JAR (see [provided_dependencies.md](provided_dependencies.md))
+- A provided artifact is found in the lockfile by groupId:artifactId, and exactly that entry's JAR is left out
 
 ## Direct Linking
 
-We enable Clojure's direct linking during AOT compilation:
+None of the three turns direct linking on by default. In Leiningen it is a JVM option
+(`-Dclojure.compiler.direct-linking=true`, which the `lein new app` template puts in its
+`:uberjar` profile), in tools.build a `:compile-opts {:direct-linking true}` on `compile-clj`.
+Here it is a field on the target, `direct_linking=True`, which passes that same option to
+`compile-clj`.
 
-```clojure
-(binding [*compiler-options* {:direct-linking true}]
-  (compile 'my.app.core))
-```
-
-This matches tools.build best practices and provides:
-- Faster startup times
-- Reduced var dereferencing overhead
-- Smaller class files
-
-**Trade-off**: Runtime var redefinition won't affect already-compiled call sites. Use `^:redef` metadata for vars that need runtime redefinition.
+It makes compiled calls static: faster, with smaller classes. **Trade-off**: runtime var
+redefinition no longer affects compiled call sites, except for vars marked `^:redef` or
+`^:dynamic`. See [Direct Linking](./aot_compilation.md#direct-linking).
 
 ## Summary
 

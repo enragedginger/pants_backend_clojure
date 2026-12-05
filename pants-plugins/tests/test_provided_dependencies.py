@@ -14,7 +14,7 @@ from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.provided_dependencies import (
     ProvidedDependencies,
     ResolveProvidedDependenciesRequest,
-    get_maven_transitive_coordinates,
+    lockfile_coordinates_left_out,
 )
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
 from pants_backend_clojure.target_types import (
@@ -74,7 +74,7 @@ def test_empty_provided_dependencies(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/hello", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     assert len(result.addresses) == 0
     assert len(result.coordinates) == 0
@@ -114,7 +114,7 @@ def test_single_provided_dependency_no_transitives(rule_runner: RuleRunner) -> N
     target = rule_runner.get_target(Address("src/lib", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include just the api target
     assert len(result.addresses) == 1
@@ -170,7 +170,7 @@ def test_provided_dependency_with_transitives(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/app", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include both api:interface and its transitive dependency base:util
     assert len(result.addresses) == 2
@@ -224,7 +224,7 @@ def test_multiple_provided_dependencies(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/app", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include both api libraries
     assert len(result.addresses) == 2
@@ -233,7 +233,11 @@ def test_multiple_provided_dependencies(rule_runner: RuleRunner) -> None:
 
 
 def test_provided_dependency_with_shared_transitive(rule_runner: RuleRunner) -> None:
-    """Test provided dependencies that share a common transitive dependency."""
+    """What the provided targets and the application both use stays in the jar.
+
+    `common.util` is used by both provided libraries and by the application itself. It used to
+    be left out with them, which left the application without it.
+    """
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": "{}",
@@ -289,13 +293,10 @@ def test_provided_dependency_with_shared_transitive(rule_runner: RuleRunner) -> 
     target = rule_runner.get_target(Address("src/app", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
-    # Should include api1, api2, and their shared common.util dependency
-    assert len(result.addresses) == 3
-    assert Address("src/api1", target_name="lib") in result.addresses
-    assert Address("src/api2", target_name="lib") in result.addresses
-    assert Address("src/common", target_name="util") in result.addresses
+    assert set(result.addresses) == {Address("src/api1", target_name="lib"), Address("src/api2", target_name="lib")}
+    assert set(result.roots) == set(result.addresses)
 
 
 def test_deep_transitive_chain(rule_runner: RuleRunner) -> None:
@@ -348,7 +349,7 @@ def test_deep_transitive_chain(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/app", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include the entire transitive chain: c -> b -> a
     assert len(result.addresses) == 3
@@ -384,7 +385,7 @@ def test_provided_dependencies_field_not_set(rule_runner: RuleRunner) -> None:
     # Get the field even though it wasn't set (should have empty value)
     field = target.get(ClojureProvidedDependenciesField)
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     assert len(result.addresses) == 0
     assert len(result.coordinates) == 0
@@ -455,7 +456,7 @@ def test_jvm_artifact_provided_dependency(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/hello", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include the jvm_artifact address
     assert len(result.addresses) == 1
@@ -581,7 +582,7 @@ def test_maven_transitive_simple(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/hello", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include the jvm_artifact address
     assert len(result.addresses) == 1
@@ -731,7 +732,7 @@ def test_maven_transitive_diamond(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/app", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include guava and its transitives, but NOT j2objc
     assert ("com.google.guava", "guava") in result.coordinates
@@ -789,7 +790,7 @@ def test_maven_transitive_with_first_party(rule_runner: RuleRunner) -> None:
     target = rule_runner.get_target(Address("src/app", target_name="app"))
     field = target[ClojureProvidedDependenciesField]
 
-    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(field, "java17")])
+    result = rule_runner.request(ProvidedDependencies, [ResolveProvidedDependenciesRequest(target.address, field, "java17")])
 
     # Should include both first-party address and jvm_artifact
     assert Address("src/api", target_name="interface") in result.addresses
@@ -803,49 +804,24 @@ def test_maven_transitive_with_first_party(rule_runner: RuleRunner) -> None:
     assert len(result.coordinates) == 3
 
 
-def test_get_maven_transitive_coordinates_unit() -> None:
-    """Unit test for get_maven_transitive_coordinates helper function."""
+def _clojure_lockfile_entries():
     from pants.jvm.resolve.coursier_fetch import CoursierResolvedLockfile
 
-    # Create a mock lockfile with known dependencies
-    lockfile_content = LOCKFILE_WITH_CLOJURE_TRANSITIVES.encode("utf-8")
-    lockfile = CoursierResolvedLockfile.from_serialized(lockfile_content)
-
-    # Test with a single coordinate that has transitives
-    coordinates = {("org.clojure", "clojure")}
-    result = get_maven_transitive_coordinates(lockfile, coordinates)
-
-    assert ("org.clojure", "clojure") in result
-    assert ("org.clojure", "spec.alpha") in result
-    assert ("org.clojure", "core.specs.alpha") in result
-    assert len(result) == 3
+    return CoursierResolvedLockfile.from_serialized(LOCKFILE_WITH_CLOJURE_TRANSITIVES.encode("utf-8")).entries
 
 
-def test_get_maven_transitive_coordinates_empty() -> None:
-    """Unit test for get_maven_transitive_coordinates with empty input."""
-    from pants.jvm.resolve.coursier_fetch import CoursierResolvedLockfile
+def test_lockfile_walk_leaves_out_a_provided_artifact_and_what_only_it_brings() -> None:
+    left_out = lockfile_coordinates_left_out(_clojure_lockfile_entries(), kept=[], roots=[("org.clojure", "clojure")])
 
-    lockfile_content = LOCKFILE_WITH_CLOJURE_TRANSITIVES.encode("utf-8")
-    lockfile = CoursierResolvedLockfile.from_serialized(lockfile_content)
-
-    # Test with empty coordinates
-    coordinates: set[tuple[str, str]] = set()
-    result = get_maven_transitive_coordinates(lockfile, coordinates)
-
-    assert len(result) == 0
+    assert left_out == {("org.clojure", "clojure"), ("org.clojure", "spec.alpha"), ("org.clojure", "core.specs.alpha")}
 
 
-def test_get_maven_transitive_coordinates_missing_entry() -> None:
-    """Unit test for get_maven_transitive_coordinates with missing lockfile entry."""
-    from pants.jvm.resolve.coursier_fetch import CoursierResolvedLockfile
+def test_lockfile_walk_with_nothing_provided_leaves_nothing_out() -> None:
+    assert lockfile_coordinates_left_out(_clojure_lockfile_entries(), kept=[("org.clojure", "clojure")], roots=[]) == set()
 
-    lockfile_content = LOCKFILE_WITH_CLOJURE_TRANSITIVES.encode("utf-8")
-    lockfile = CoursierResolvedLockfile.from_serialized(lockfile_content)
 
-    # Test with a coordinate not in the lockfile - should still return the input
-    coordinates = {("com.unknown", "missing")}
-    result = get_maven_transitive_coordinates(lockfile, coordinates)
+def test_lockfile_walk_leaves_out_a_provided_artifact_the_lockfile_does_not_have() -> None:
+    """A provided artifact is left out by name even if the lockfile says nothing about it."""
+    left_out = lockfile_coordinates_left_out(_clojure_lockfile_entries(), kept=[], roots=[("com.unknown", "missing")])
 
-    # Should still include the input coordinate even if not found
-    assert ("com.unknown", "missing") in result
-    assert len(result) == 1
+    assert left_out == {("com.unknown", "missing")}

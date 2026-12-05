@@ -26,6 +26,7 @@ from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarRequest,
     ToolsBuildUberjarResult,
     generate_build_script,
+    jars_in_precedence_order,
 )
 from pants_backend_clojure.tools_build_uberjar import (
     rules as tools_build_uberjar_rules,
@@ -74,7 +75,6 @@ def test_generate_build_script() -> None:
     """Test that the build script generator produces valid Clojure code."""
     script = generate_build_script(
         main_ns="my.app.core",
-        main_class="my.app.core",
         java_cmd="/path/to/java",
         class_dir="classes",
         uber_file="app.jar",
@@ -83,8 +83,7 @@ def test_generate_build_script() -> None:
     # Check that key elements are present
     assert "(ns build" in script
     assert "clojure.tools.build.api" in script
-    assert "main-ns 'my.app.core" in script
-    assert "main-class 'my.app.core" in script
+    assert '(def main-ns (symbol "my.app.core"))' in script
     assert 'class-dir "classes"' in script
     assert 'uber-file "app.jar"' in script
     assert 'java-cmd "/path/to/java"' in script
@@ -93,18 +92,83 @@ def test_generate_build_script() -> None:
     assert "(b/uber" in script
 
 
+def test_build_script_takes_what_it_is_given_as_data_not_code() -> None:
+    """A namespace or a file name with a quote or a parenthesis in it stays a string in the script."""
+    script = generate_build_script(
+        main_ns='my.app") (System/exit 1) ("',
+        java_cmd='/path/with "quotes"/java',
+        uber_file='out/my "app".jar',
+        compile_jvm_options=('-Dgreeting="hello there"',),
+    )
+
+    assert r"""(def main-ns (symbol "my.app\") (System/exit 1) (\""))""" in script
+    assert r"""(def java-cmd "/path/with \"quotes\"/java")""" in script
+    assert r"""(def uber-file "out/my \"app\".jar")""" in script
+    assert r"""(def compile-java-opts ["-Dgreeting=\"hello there\""])""" in script
+
+
+def test_build_script_names_the_jars_in_the_order_given() -> None:
+    """The script is told the JARs and their order. It does not list a directory to find them."""
+    script = generate_build_script(
+        main_ns="my.app.core",
+        java_cmd="/path/to/java",
+        compile_jars=("compile-libs/b.jar", "compile-libs/a.jar"),
+        uber_jars=("uber-libs/z.jar", "uber-libs/a.jar", "uber-libs/m.jar"),
+    )
+
+    assert '(def compile-jars ["compile-libs/b.jar" "compile-libs/a.jar"])' in script
+    assert '(def uber-jars ["uber-libs/z.jar" "uber-libs/a.jar" "uber-libs/m.jar"])' in script
+    assert "listFiles" not in script
+
+
+def test_jars_in_precedence_order_puts_first_party_jars_before_third_party_ones() -> None:
+    classpath = ["lib_b_1.0.jar", "myapp/core.clj", "src.myapp.res.resources.jar", "lib_a_1.0.jar", "src.java.javac.jar", "lib_b_1.0.jar"]
+
+    ordered = jars_in_precedence_order(classpath, third_party_jars={"lib_a_1.0.jar", "lib_b_1.0.jar"})
+
+    # First-party before third-party; within each, the order they came in; loose files and
+    # repeats dropped.
+    assert ordered == ("src.myapp.res.resources.jar", "src.java.javac.jar", "lib_b_1.0.jar", "lib_a_1.0.jar")
+
+
+def test_jars_in_precedence_order_follows_the_order_it_is_given() -> None:
+    """The classpath says which JARs there are; `jar_order` says in what order, where it knows."""
+    classpath = ["lib_c_1.0.jar", "lib_b_1.0.jar", "unranked_1.0.jar", "second.resources.jar", "lib_a_1.0.jar", "first.resources.jar"]
+    third_party = {"lib_a_1.0.jar", "lib_b_1.0.jar", "lib_c_1.0.jar", "unranked_1.0.jar"}
+
+    ordered = jars_in_precedence_order(
+        classpath,
+        third_party,
+        jar_order=[
+            "lib_a_1.0.jar",
+            "first.resources.jar",
+            "lib_b_1.0.jar",
+            "not_on_this_classpath.jar",
+            "second.resources.jar",
+            "lib_c_1.0.jar",
+        ],
+    )
+
+    assert ordered == (
+        "first.resources.jar",
+        "second.resources.jar",
+        "lib_a_1.0.jar",
+        "lib_b_1.0.jar",
+        "lib_c_1.0.jar",
+        "unranked_1.0.jar",
+    )
+
+
 def test_generate_build_script_custom_values() -> None:
     """Test build script with custom values."""
     script = generate_build_script(
         main_ns="com.example.server",
-        main_class="com.example.CustomMain",
         java_cmd="/custom/java",
         class_dir="target/classes",
         uber_file="server.jar",
     )
 
-    assert "main-ns 'com.example.server" in script
-    assert "main-class 'com.example.CustomMain" in script
+    assert '(def main-ns (symbol "com.example.server"))' in script
     assert 'class-dir "target/classes"' in script
     assert 'uber-file "server.jar"' in script
     assert 'java-cmd "/custom/java"' in script
@@ -156,13 +220,11 @@ def test_build_simple_uberjar(rule_runner: RuleRunner) -> None:
     # Build the uberjar (no provided deps in this test)
     request = ToolsBuildUberjarRequest(
         main_namespace="hello.core",
-        main_class="hello.core",
         compile_classpath=classpath_result,
         runtime_classpath=classpath_result,
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
         provided_namespaces=(),
-        provided_jar_prefixes=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
@@ -270,13 +332,11 @@ def test_build_uberjar_with_transitive_deps(rule_runner: RuleRunner) -> None:
     # Build the uberjar
     request = ToolsBuildUberjarRequest(
         main_namespace="app.core",
-        main_class="app.core",
         compile_classpath=classpath_result,
         runtime_classpath=classpath_result,
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
         provided_namespaces=(),
-        provided_jar_prefixes=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
@@ -337,13 +397,11 @@ def test_build_uberjar_with_hyphenated_namespace(rule_runner: RuleRunner) -> Non
 
     request = ToolsBuildUberjarRequest(
         main_namespace="my-app.core",
-        main_class="my_app.core",  # Munged: hyphens -> underscores
         compile_classpath=classpath_result,
         runtime_classpath=classpath_result,
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
         provided_namespaces=(),
-        provided_jar_prefixes=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
