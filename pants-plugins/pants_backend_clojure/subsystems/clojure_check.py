@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pants.option.option_types import ArgsListOption, BoolOption, IntOption, SkipOption
+from pants.option.option_types import BoolOption, IntOption, SkipOption, StrListOption
 from pants.option.subsystem import Subsystem
 from pants.util.strutil import softwrap
 
@@ -63,4 +63,15 @@ class ClojureCheckSubsystem(Subsystem):
         ),
     )
 
-    args = ArgsListOption(example="-Dclojure.compiler.direct-linking=true")
+    jvm_options = StrListOption(
+        help=softwrap(
+            """
+            List of JVM options to pass to the JVM that loads the code of a target, such as
+            `-Dclojure.compiler.direct-linking=true`.
+
+            Options set here will be added to those set in `[jvm].global_options`. Please
+            check the documentation for the `jvm` subsystem to see what values are accepted here.
+            """
+        ),
+        advanced=True,
+    )

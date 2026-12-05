@@ -246,9 +246,6 @@ async def check_clojure_field_set(
         )
     )
 
-    # Build JVM command with additional args if provided
-    extra_jvm_args = list(clojure_check.args) if clojure_check.args else []
-
     # Build classpath: current directory (for sources) + dependencies
     # Note: Clojure must be present in the user's classpath for check to work
     classpath_entries = [
@@ -267,7 +264,7 @@ async def check_clojure_field_set(
         input_digest=input_digest,
         description=f"Check Clojure compilation: {field_set.address}",
         level=LogLevel.DEBUG,
-        extra_jvm_options=extra_jvm_args,
+        extra_jvm_options=clojure_check.jvm_options,
         use_nailgun=False,
         timeout_seconds=clojure_check.timeout,
     )

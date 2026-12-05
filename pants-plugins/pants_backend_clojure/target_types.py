@@ -190,6 +190,17 @@ class ClojureTestExtraEnvVarsField(TestExtraEnvVarsField):
     """Extra environment variables for Clojure tests."""
 
 
+class ClojureTestAllowNoTestsField(BoolField):
+    alias = "allow_no_tests"
+    default = False
+    help = (
+        "If true, the file passes when it runs no tests.\n\n"
+        "By default a test file that runs no test and asserts nothing fails: a file whose tests are all "
+        "commented out, or that turns out to hold none, would otherwise pass for the wrong reason. "
+        "A file of helpers is better left out of the test target than allowed here."
+    )
+
+
 class ClojureTestTarget(Target):
     alias = "clojure_test"
     core_fields = (
@@ -198,6 +209,7 @@ class ClojureTestTarget(Target):
         ClojureTestSourceField,
         ClojureTestTimeoutField,
         ClojureTestExtraEnvVarsField,
+        ClojureTestAllowNoTestsField,
         JvmDependenciesField,
         JvmResolveField,
         JvmJdkField,
@@ -225,6 +237,7 @@ class ClojureTestFieldSet(TestFieldSet):
     jdk_version: JvmJdkField
     dependencies: JvmDependenciesField
     extra_env_vars: ClojureTestExtraEnvVarsField
+    allow_no_tests: ClojureTestAllowNoTestsField
     # Pants's `_compute_env_field` (pants.core.environments.rules)
     # iterates the FieldSet's *attributes* looking for an
     # EnvironmentField — adding it to the Target's core_fields only
@@ -267,6 +280,7 @@ class ClojureTestsGeneratorTarget(TargetFilesGenerator):
         EnvironmentField,
         ClojureTestTimeoutField,
         ClojureTestExtraEnvVarsField,
+        ClojureTestAllowNoTestsField,
         JvmDependenciesField,
         JvmJdkField,
         JvmResolveField,

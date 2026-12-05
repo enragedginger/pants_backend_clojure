@@ -6,16 +6,17 @@ import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
 from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
-from pants.core.goals.test import rules as test_goal_rules
+from pants.core.goals.test import rules as core_test_rules
 from pants.core.target_types import FilesGeneratorTarget, FileTarget
+from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
-from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
-from pants_backend_clojure.goals.test import rules as test_runner_rules
+from pants_backend_clojure.goals.test import rules as clojure_test_rules
+from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
     ClojureSourceTarget,
@@ -32,8 +33,10 @@ def rule_runner() -> RuleRunner:
         rules=[
             *JVM_BASE_RULES,
             *artifact_mapper.rules(),
-            *test_runner_rules(),
-            *test_goal_rules(),
+            *clojure_test_rules(),
+            *external_tool.rules(),
+            *namespace_analysis_rules(),
+            *core_test_rules(),
             *package_rules(),
             QueryRule(TestResult, [ClojureTestRequest.Batch]),
         ],
@@ -347,10 +350,11 @@ def test_test_with_global_extra_env_vars(rule_runner: RuleRunner) -> None:
 
 
 def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
-    """Test that missing namespace declaration produces clear error message.
+    """A test file with no namespace is a failed test, with a message that says so.
 
-    The file's comment must not spell out an ns form: the runner finds the namespace with a
-    regex over the whole file, comments included, and would take one from there.
+    It is not an error: an error would stop the whole run for the sake of one file (see
+    test_test_runner_namespace.py for a run over two files). The comment in the file spells out
+    an `ns` form, which is no declaration of one.
     """
     write_clojure_project(
         rule_runner,
@@ -367,7 +371,7 @@ def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
             ),
             "no_namespace_test.clj": dedent(
                 """\
-                ; This file declares no namespace.
+                ; This file has no (ns no-namespace-test) form.
                 (require '[clojure.test :refer [deftest is]])
 
                 (deftest test-something
@@ -377,14 +381,13 @@ def test_missing_namespace_declaration_fails(rule_runner: RuleRunner) -> None:
         },
     )
 
-    # The rule raises a ValueError, which the engine reports as an ExecutionError.
-    with pytest.raises(ExecutionError) as exc_info:
-        run_clojure_test(rule_runner, "tests", "no_namespace_test.clj")
+    result = run_clojure_test(rule_runner, "tests", "no_namespace_test.clj")
 
-    assert len(exc_info.value.wrapped_exceptions) == 1
-    error = exc_info.value.wrapped_exceptions[0]
-    assert isinstance(error, ValueError)
-    assert "Could not find namespace declaration in no_namespace_test.clj" in str(error)
+    assert result.exit_code == 1
+    assert result.stdout_bytes == b""
+    message = result.stderr_bytes.decode()
+    assert message.startswith("no_namespace_test.clj declares no Clojure namespace")
+    assert "ClojureScript" not in message
 
 
 def test_syntax_error_in_test_fails_with_message(rule_runner: RuleRunner) -> None:
@@ -538,7 +541,10 @@ def test_files_generator_available_in_sandbox(rule_runner: RuleRunner) -> None:
 
 
 def test_test_with_extra_jvm_options(rule_runner: RuleRunner) -> None:
-    """Test that JVM options set via --clojure-test-runner-args are passed to the test process."""
+    """`[clojure-test-runner].jvm_options` reach the JVM that runs the tests, each as it is written.
+
+    An option is one element of the list, spaces and all: it is not split into words.
+    """
     write_clojure_project(
         rule_runner,
         {
@@ -556,7 +562,7 @@ def test_test_with_extra_jvm_options(rule_runner: RuleRunner) -> None:
                   (:require [clojure.test :refer [deftest is]]))
 
                 (deftest jvm-option-test
-                  (is (= "hello" (System/getProperty "test.property"))))
+                  (is (= "hello world" (System/getProperty "test.property"))))
                 """
             ),
         },
@@ -566,7 +572,7 @@ def test_test_with_extra_jvm_options(rule_runner: RuleRunner) -> None:
         rule_runner,
         "tests",
         "jvm_opts_test.clj",
-        extra_args=["--clojure-test-runner-args=['-Dtest.property=hello']"],
+        extra_args=["--clojure-test-runner-jvm-options=['-Dtest.property=hello world']"],
     )
 
     assert result.exit_code == 0
@@ -644,3 +650,29 @@ def test_test_execution_slot_var_unset_by_default(rule_runner: RuleRunner) -> No
     result = run_clojure_test(rule_runner, "tests", "no_slot_test.clj")
 
     assert result.exit_code == 0
+
+
+def test_jvm_options_of_the_user_come_after_the_runners_own(rule_runner: RuleRunner) -> None:
+    """The runner has `clojure.main` print what it knows of an exception that it ends on.
+
+    A JVM takes the last of two settings of one property, so an option of the user's that says
+    otherwise is the one that holds: here, the file that `clojure.main` writes by default.
+    """
+    write_clojure_project(
+        rule_runner,
+        {
+            "BUILD": "clojure_tests(name='tests', dependencies=['3rdparty/jvm:org.clojure_clojure'])\n",
+            "broken_test.clj": (
+                "(ns broken-test\n  (:require [clojure.test :refer [deftest is]]))\n\n(deftest one\n  (is (no-such-function)))\n"
+            ),
+        },
+    )
+
+    result = run_clojure_test(
+        rule_runner, "tests", "broken_test.clj", extra_args=["--clojure-test-runner-jvm-options=['-Dclojure.main.report=file']"]
+    )
+
+    assert result.exit_code == 1
+    stderr = result.stderr_bytes.decode()
+    assert "Full report at:" in stderr
+    assert ":clojure.main/trace" not in stderr
