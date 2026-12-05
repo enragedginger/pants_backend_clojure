@@ -588,3 +588,48 @@ def test_reports_of_one_run_are_written_side_by_side(rule_runner: RuleRunner) ->
     assert sorted({path.split("/")[1].rpartition("@resolve=")[2] for path in written}) == ["jvm-default", "other"]
     failures = {path: ET.parse(Path(rule_runner.build_root, path)).getroot().get("failures") for path in written}
     assert sorted(failures.values()) == ["0", "0", "1", "1"]
+
+
+def test_test_that_outlasts_its_timeout_is_stopped_and_fails_without_a_report(rule_runner: RuleRunner) -> None:
+    """Pants stops the JVM when the `timeout` of the target is up. The test has failed, and says why.
+
+    The runner was stopped before it could write a report, so there is none, and that is not an
+    error of its own.
+    """
+    source = f"(ns app.slow-test\n  {_REQUIRES})\n\n(deftest sleeps\n  (Thread/sleep 120000)\n  (is true))\n"
+    write_clojure_project(
+        rule_runner,
+        {"app/BUILD": f"clojure_tests(name='tests', timeout=3, dependencies=['{_CLOJURE}'])\n", "app/slow_test.clj": source},
+    )
+
+    result = rule_runner.request(TestResult, [_batch(rule_runner, "app/slow_test.clj")])
+
+    assert result.exit_code not in (0, None)
+    output = result.stdout_bytes.decode() + result.stderr_bytes.decode()
+    assert "Exceeded timeout of 3.0 seconds" in output
+    assert _reports(rule_runner, result) == {}
+
+
+def test_debug_request_has_the_debug_args_of_the_jvm_and_no_execution_slot(rule_runner: RuleRunner) -> None:
+    """`pants test --debug` runs the one file in the foreground, with `[jvm].debug_args` before the main class.
+
+    `[clojure-test-runner].execution_slot_var` is set as well, as a repository that uses it has
+    it set for every run: the debug request is made all the same. (Pants gives a process that
+    it runs in the foreground no slot, so there is nothing of it to look for in the request.)
+    """
+    write_clojure_project(rule_runner, {"app/BUILD": _TESTS, "app/passes_test.clj": _PASSES})
+    rule_runner.set_options(
+        [*_OPTIONS, "--jvm-debug-args=['-Dfrom.debug.args=1']", "--clojure-test-runner-execution-slot-var=PANTS_EXECUTION_SLOT"],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    target = rule_runner.get_target(Address("app", target_name="tests", relative_file_path="passes_test.clj"))
+
+    debug = rule_runner.request(TestDebugRequest, [ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(target),), None)])
+
+    assert debug.process is not None
+    process = debug.process.process
+    assert "-Dfrom.debug.args=1" in process.argv
+    assert process.argv.index("-Dfrom.debug.args=1") < process.argv.index("clojure.main")
+    runner = process.argv.index("__clojure_test_runner.clj")
+    assert process.argv[runner - 1] == "clojure.main"
+    assert process.argv[runner + 1] == "app.passes-test"

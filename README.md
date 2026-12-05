@@ -71,6 +71,10 @@ backend_packages = [
     "pants_backend_clojure",
 ]
 
+[source]
+# Where namespaces are looked up from: see "Source roots" below.
+root_patterns = ["src", "test"]
+
 [coursier]
 repos = [
     "https://repo.clojars.org/",
@@ -82,6 +86,17 @@ jvm-default = "locks/jvm-default.lock"
 ```
 
 ## Quick Start
+
+The steps below are for a repository laid out so:
+
+```
+pants.toml
+BUILD                      # the dependencies (step 1)
+src/myapp/BUILD            # clojure_sources (step 2)
+src/myapp/core.clj         # (ns myapp.core)
+test/myapp/BUILD           # clojure_tests (step 2)
+test/myapp/core_test.clj   # (ns myapp.core-test ...)
+```
 
 ### 1. Define your dependencies
 
@@ -105,17 +120,26 @@ jvm_artifact(
 
 ### 2. Add source targets
 
+In `src/myapp/BUILD`:
+
 ```python
 clojure_sources(
     name="lib",
     dependencies=["//:clojure"],
 )
+```
 
+In `test/myapp/BUILD`:
+
+```python
 clojure_tests(
     name="tests",
     dependencies=["//:clojure"],
 )
 ```
+
+What a file requires is found for it: the tests need not say that they depend on
+`src/myapp:lib`.
 
 ### 3. Generate the lockfile
 
@@ -126,8 +150,8 @@ pants generate-lockfiles
 ### 4. Run common commands
 
 ```bash
-# Start a REPL
-pants repl src/myapp:lib
+# Start a REPL in the terminal (--shell=nrepl starts an nREPL server for your editor)
+pants repl --shell=clojure src/myapp:lib
 
 # Run tests
 pants test ::
@@ -141,7 +165,7 @@ pants fmt ::
 # Check for errors
 pants check ::
 
-# Build an uberjar
+# Build an uberjar: needs a clojure_deploy_jar target, described below
 pants package src/myapp:deploy
 ```
 
@@ -168,8 +192,9 @@ Requires and imports inside a `(comment ...)` block are not dependencies either,
 not your clj-kondo config sets `:skip-comments`. A dev tool that a comment block loads is
 therefore not on the classpath unless something depends on it. To have it in `pants repl`,
 depend on it from a target that no `clojure_deploy_jar` depends on, such as a `clojure_source`
-for a `dev/user.clj`: by default the REPL loads every source in the resolve. Listing the tool in
-the `dependencies` of application code would put it in your deploy jars.
+for a `dev/user.clj`: by default the REPL loads every source in the resolve. (The directory
+needs a source root like any other: with `root_patterns` set, `"dev"` has to be among them.)
+Listing the tool in the `dependencies` of application code would put it in your deploy jars.
 
 ### `clojure_test` / `clojure_tests`
 
@@ -183,6 +208,23 @@ clojure_tests(
     timeout=120,
 )
 ```
+
+Each test file is run in a JVM of its own: its namespace is loaded and `clojure.test` runs
+the tests in it. What it prints is what `clojure.test` prints. When the namespace does not
+load, or a fixture throws, the whole of the error is printed, stack trace and `ex-data` and
+all, with the short message last.
+
+- **Timeouts.** `timeout` on a target is in seconds, as for every Pants test target;
+  `[test].timeout_default` and `[test].timeout_maximum` apply too.
+- **JVM options.** `[clojure-test-runner].jvm_options` (listed by
+  `pants help-advanced clojure-test-runner`) are added to `[jvm].global_options`. Each element
+  of the list is one option. `-Xmx` is not accepted in either: the heap is set by
+  `[GLOBAL].process_per_child_memory_usage`.
+- **Environment.** `extra_env_vars` on a target, and `[test].extra_env_vars`.
+- **Arguments after `--`.** `pants test path:: -- args` does nothing with `args` for Clojure
+  tests: there is nowhere for them to go.
+- **Debugging.** `pants test --debug path/to/file_test.clj` runs the one file in the
+  foreground with `[jvm].debug_args`, for a debugger to attach to.
 
 A test file that runs no tests fails. A file whose tests are all commented out, or a file of
 helpers that a `clojure_tests` target took for tests, would otherwise pass without testing
@@ -294,7 +336,7 @@ with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what t
 
 | Goal | Command | Description |
 |------|---------|-------------|
-| REPL | `pants repl path/to:target` | Start an interactive nREPL session |
+| REPL | `pants repl --shell=nrepl path/to:target` | Start an nREPL server (`--shell=clojure` or `rebel` for a REPL in the terminal). See [REPL usage](docs/repl-usage.md) |
 | Test | `pants test ::` | Run clojure.test tests |
 | Lint | `pants lint ::` | Static analysis with clj-kondo |
 | Format | `pants fmt ::` | Format code with cljfmt |
@@ -334,6 +376,34 @@ This also works well as an integration point for Clojure tools that aren't direc
 You'll probably want to add `deps.edn` to your `.gitignore` since it's a generated file.
 
 ## Configuration
+
+### Source roots
+
+Clojure finds the file of a namespace by its path from a source root: `my.app.core` is
+`my/app/core.clj` under one. Pants has to be told where the source roots are, in `pants.toml`,
+and every goal of this backend goes by them: `test`, `check`, `package`, `repl` and
+`generate-deps-edn`.
+
+```toml
+[source]
+# Every directory named `src` or `test` is a source root.
+root_patterns = ["src", "test"]
+```
+
+Unless it is told, Pants takes a directory named `src` for a source root, and not one named
+`test`; code anywhere else is looked up from the root of the repository. What is set here
+replaces that: with the patterns above, a Clojure file that is under no `src` or `test` has no
+source root, and Pants stops with "No source root found". Add `"/"` to the patterns to have
+such files looked up from the root of the repository.
+
+Pants can also take a source root from a marker: with `marker_filenames = ["BUILD"]`, every
+directory that holds a `BUILD` file is one. That fits a repository that keeps its `BUILD`
+files at the top of each source tree (`src/BUILD`, `test/BUILD`) and nowhere below, as this
+one does. A file that sits beside `src`, as `deps.edn` does, is no use as a marker: it marks
+the project directory, and `src` would be taken for part of every namespace.
+
+`pants roots` lists the source roots that Pants has found. When a test or a REPL "could not
+locate" a namespace whose file is there, look here first.
 
 ### Tool versions
 
@@ -460,6 +530,19 @@ timeout = 1800  # seconds; the default is 600
 
 ## Known Issues
 
+### Pants sits in a Coursier download and never finishes
+
+Pants downloads JARs with [Coursier](https://get-coursier.io/). Where something on the machine
+or the network stops Coursier from reaching a repository, it has been seen to wait without
+end and without an error: Pants shows `Long running tasks` with ``Running `coursier fetch`
+against ...`` (resolving, as `generate-lockfiles` does) or `Fetching with coursier: ...`
+(downloading the JARs of a lockfile) for as long as you let it. This was met with a firewall
+that has rules for each application (Little Snitch) and none yet for Coursier. `curl` to the
+same URL working proves nothing: it is another program. Allow the Coursier binary, which Pants
+runs under the name it downloads it by (`cs-aarch64-apple-darwin`, `cs-x86_64-pc-linux` and
+so on), to reach the repositories in `[coursier].repos`. Once a JAR has been downloaded it is
+not fetched again.
+
 ### Coursier drops transitive dependencies
 
 Pants uses [Coursier](https://get-coursier.io/) to resolve JVM dependencies. There is a [known bug](https://github.com/pantsbuild/pants/issues/22909) where Coursier's locking fails to include transitive dependencies when you request a non-default version of an intermediate dependency. This can cause missing dependency errors during compilation or at runtime.
@@ -537,7 +620,6 @@ backend_packages = [
     "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
-plugins_force_resolve = true  # re-resolves on every run; remove when done
 
 [python-repos]
 find_links = [
@@ -545,7 +627,11 @@ find_links = [
 ]
 ```
 
-Rebuild the wheel after each change and Pants will pick it up automatically.
+After rebuilding the wheel, run Pants once with `--no-pantsd --no-local-cache` in the consuming
+project. Pants remembers the plugins it has resolved by their requirement
+(`pants-backend-clojure==0.3.0`), not by what is in the wheel, so a wheel rebuilt under the
+same version is otherwise not installed again (`[GLOBAL].plugins_force_resolve` does not
+change that).
 
 ## Example Projects
 

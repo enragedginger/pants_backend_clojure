@@ -21,10 +21,9 @@ from pants_backend_clojure.goals.repl import (
     ClojureNRepl,
     ClojureRebelRepl,
     ClojureRepl,
-    _build_nrepl_start_code,
     _jdk_requests_for,
     _newest_jdk,
-    _prepare_repl_for_workspace,
+    _repl_env,
 )
 from pants_backend_clojure.goals.repl import rules as repl_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
@@ -413,7 +412,9 @@ def test_repl_argv_includes_jdk_paths(rule_runner: RuleRunner) -> None:
     argv_str = " ".join(request.args)
 
     # Should contain {chroot} prefix for JDK paths when run_in_workspace=True
-    assert "{chroot}" in argv_str, "JDK paths must use {chroot} prefix for run_in_workspace=True"
+    assert "{chroot}/__jdk/jdk.sh" in request.args, "JDK paths must use {chroot} prefix for run_in_workspace=True"
+    assert "{chroot}/__java_home/bin/java" in request.args
+    assert "{chroot}" in argv_str
 
     # Should still reference bash and clojure.main
     assert any("bash" in arg for arg in request.args)
@@ -455,8 +456,9 @@ def test_repl_environment_includes_chroot_prefix(rule_runner: RuleRunner) -> Non
 
     # Verify environment setup
     assert request.extra_env is not None
-    assert "PANTS_INTERNAL_ABSOLUTE_PREFIX" in request.extra_env
     assert request.extra_env["PANTS_INTERNAL_ABSOLUTE_PREFIX"] == "{chroot}/"
+    # And Coursier's cache, which the JDK preparation script reads the JDK from, is Pants' too.
+    assert request.extra_env["COURSIER_CACHE"].startswith("{chroot}/.cache/")
 
 
 def test_repl_classpath_includes_source_roots(rule_runner: RuleRunner) -> None:
@@ -511,21 +513,14 @@ def test_repl_classpath_includes_source_roots(rule_runner: RuleRunner) -> None:
         pytest.fail("-cp argument not found in argv")
 
 
-def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None:
+def test_repl_env_only_prefixes_coursier_cache_paths() -> None:
     """Non-path `COURSIER_*` values must pass through the workspace rewrite untouched.
 
     The rewrite visits every env var whose name starts with `COURSIER`. Pants sets cache
-    locations there (which need the `{chroot}/` prefix), and the proposed Coursier v2.1.27
-    upgrade in Pants (pantsbuild/pants#23792) adds the plain flag
-    `COURSIER_MAVEN_SETTINGS=false`. Prefixing that flag would corrupt it.
+    locations there (which need the `{chroot}/` prefix), and since Pants 2.34 also the plain
+    flag `COURSIER_MAVEN_SETTINGS=false` (pantsbuild/pants#23792). Prefixing that flag would
+    corrupt it.
     """
-    # Only these attributes of JdkEnvironment are read; the values mirror Pants's ClassVars.
-    jdk = SimpleNamespace(
-        bin_dir="__jdk",
-        jdk_preparation_script="__jdk/jdk.sh",
-        java_home="__java_home",
-        coursier=SimpleNamespace(cache_dir=".cache"),
-    )
     env = {
         "COURSIER_CACHE": ".cache/0f3a9c/jdk",
         "COURSIER_ARCHIVE_CACHE": ".cache/arc",
@@ -533,12 +528,10 @@ def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None
         "COURSIER_MAVEN_SETTINGS": "false",
         "LANG": "en_US.UTF-8",
     }
+    # Only these attributes of JdkEnvironment are read; the values mirror Pants's ClassVars.
+    jdk = SimpleNamespace(env=env, coursier=SimpleNamespace(cache_dir=".cache"))
 
-    argv, prefixed_env = _prepare_repl_for_workspace(
-        ["__jdk/jdk.sh", "__java_home/bin/java", "-cp", ".:lib/a.jar", "clojure.main"],
-        env,
-        jdk,  # type: ignore[arg-type]
-    )
+    prefixed_env = _repl_env(jdk)  # type: ignore[arg-type]
 
     assert prefixed_env["COURSIER_CACHE"] == "{chroot}/.cache/0f3a9c/jdk"
     assert prefixed_env["COURSIER_ARCHIVE_CACHE"] == "{chroot}/.cache/arc"
@@ -546,31 +539,97 @@ def test_prepare_repl_for_workspace_only_prefixes_coursier_cache_paths() -> None
     assert prefixed_env["COURSIER_MAVEN_SETTINGS"] == "false"
     assert prefixed_env["LANG"] == "en_US.UTF-8"
     assert prefixed_env["PANTS_INTERNAL_ABSOLUTE_PREFIX"] == "{chroot}/"
-    assert argv == ("{chroot}/__jdk/jdk.sh", "{chroot}/__java_home/bin/java", "-cp", ".:{chroot}/lib/a.jar", "clojure.main")
     # The caller's dict is not mutated.
     assert env["COURSIER_CACHE"] == ".cache/0f3a9c/jdk"
 
 
-def test_nrepl_start_code_binds_configured_host_and_port() -> None:
-    """Test that the nREPL startup form passes the configured host and port through."""
-    code = _build_nrepl_start_code("127.0.0.1", 7888)
+# -----------------------------------------------------------------------------------------------
+# The command line of a REPL
+#
+# A REPL runs in the workspace, so that it sees the source files as they are edited. What Pants
+# provides for it (the JDK, the JARs) is elsewhere, under a directory that Pants names when it
+# starts the process and that is written `{chroot}` until then.
+# -----------------------------------------------------------------------------------------------
 
-    assert '(nrepl.server/start-server :bind "127.0.0.1" :port 7888)' in code
+_CLOJARS = "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']"
+_MAIN = {
+    ClojureRepl: ("clojure.main", "--repl"),
+    ClojureNRepl: ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "7888"),
+}
 
 
-def test_nrepl_start_code_reports_actual_bound_port() -> None:
-    """Test that the startup message reports the port the server actually bound.
+def _repl_request(rule_runner: RuleRunner, repl_type: type[ReplImplementation], options: Iterable[str] = ()) -> ReplRequest:
+    write_clojure_project(
+        rule_runner,
+        {
+            "src/app/BUILD": "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])",
+            "src/app/core.clj": "(ns app.core)\n",
+        },
+    )
+    rule_runner.set_options(
+        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']", _CLOJARS, *options],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    tgt = rule_runner.get_target(Address(spec_path="src/app", target_name="lib", relative_file_path="core.clj"))
+    return rule_runner.request(ReplRequest, [repl_type(targets=(tgt,))])
 
-    With port 0 the OS auto-selects an ephemeral port, so the message must read
-    the bound port from the server's :port slot at runtime instead of echoing
-    the configured value (which would print "started on port 0").
+
+@pytest.mark.parametrize("repl_type", [ClojureRepl, ClojureNRepl])
+def test_repl_command_line(rule_runner: RuleRunner, repl_type: type[ReplImplementation]) -> None:
+    request = _repl_request(rule_runner, repl_type)
+
+    bash, prepare_jdk, java, cp_flag, classpath, *rest = request.args
+    assert bash.endswith("/bash")
+    assert (prepare_jdk, java, cp_flag) == ("{chroot}/__jdk/jdk.sh", "{chroot}/__java_home/bin/java", "-cp")
+    # The source root is in the workspace, as it is written; every JAR is Pants' to provide.
+    entries = classpath.split(":")
+    assert entries[0] == "src"
+    assert len(entries) > 1
+    assert all(entry.startswith("{chroot}/") and entry.endswith(".jar") for entry in entries[1:])
+    assert any("org.clojure_clojure" in entry for entry in entries)
+    # Then the options of the JVM, and what it is to run.
+    assert tuple(rest) == ("-Dclojure.main.report=stderr", *_MAIN[repl_type])
+
+
+@pytest.mark.parametrize("repl_type", [ClojureRepl, ClojureNRepl])
+def test_repl_jvm_options_are_the_global_ones_and_then_the_repls_own(rule_runner: RuleRunner, repl_type: type[ReplImplementation]) -> None:
+    """`[jvm].global_options` are for every JVM that Pants starts, and a REPL is one.
+
+    They come first, and `[clojure-repl].jvm_options` last: a JVM takes the last of two settings
+    of one thing. An option is passed on as it is written, whatever is in it: one that names a
+    JAR by its path is not a classpath, and is not Pants' to rewrite.
     """
-    code = _build_nrepl_start_code("127.0.0.1", 0)
+    request = _repl_request(
+        rule_runner,
+        repl_type,
+        [
+            "--jvm-global-options=['-Dfor.every.jvm=1', '-Dclojure.main.report=file']",
+            "--clojure-repl-jvm-options=['-Xmx3g', '-javaagent:/opt/agents/profiler.jar=port=1:2', '-Dwith.space=a b']",
+        ],
+    )
 
-    # The message must be built from the server map's :port slot...
-    assert '(str "nREPL server started on port " (:port server))' in code
-    # ...not interpolated from the configured port value.
-    assert "started on port 0" not in code
+    options = request.args[5 : -len(_MAIN[repl_type])]
+    assert options == (
+        "-Dfor.every.jvm=1",
+        "-Dclojure.main.report=file",
+        "-Dclojure.main.report=stderr",
+        "-Xmx3g",
+        "-javaagent:/opt/agents/profiler.jar=port=1:2",
+        "-Dwith.space=a b",
+    )
+    assert request.args[-len(_MAIN[repl_type]) :] == _MAIN[repl_type]
+
+
+def test_which_repls_take_arguments_after_the_targets() -> None:
+    """`pants repl ... -- args` puts `args` at the end of the command line.
+
+    `clojure.main --repl` hands them to the session as `*command-line-args*`, and so does
+    `clojure.main -m rebel-readline.main` (measured with a main of that shape: it is `clojure.main`
+    that sets them, before the main runs). `nrepl.cmdline` reads them as more of its own options.
+    """
+    assert ClojureRepl.supports_args is True
+    assert ClojureNRepl.supports_args is True
+    assert ClojureRebelRepl.supports_args is True
 
 
 # NOTE: No test requests the Rebel Readline REPL. Coursier hangs fetching
@@ -631,6 +690,8 @@ def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -
     args = [
         f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
+        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+        "--source-marker-filenames=['BUILD']",
         # Note: NOT setting --no-clojure-repl-load-resolve-sources
         # Default should be True
     ]
@@ -716,6 +777,8 @@ def test_repl_load_resolve_sources_disabled_hermetic_mode(rule_runner: RuleRunne
     args = [
         f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
+        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+        "--source-marker-filenames=['BUILD']",
         "--no-clojure-repl-load-resolve-sources",  # Disable resolve-wide loading
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -820,6 +883,8 @@ def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunne
     args = [
         "--jvm-resolves={'resolve-a': '3rdparty/jvm/resolve-a.lock', 'resolve-b': '3rdparty/jvm/resolve-b.lock'}",
         "--jvm-default-resolve=resolve-a",
+        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+        "--source-marker-filenames=['BUILD']",
         # load_resolve_sources is enabled by default
     ]
     rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -830,9 +895,10 @@ def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunne
     repl = ClojureRepl(targets=(tgt,))
     request = rule_runner.request(ReplRequest, [repl])
 
-    # Verify REPL was created successfully
-    # The implementation should only load project_a (from resolve-a),
-    # not project_b (from resolve-b)
+    # Only project_a, of resolve-a, is loaded: project_b is of the other resolve.
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    assert [entry for entry in classpath if not entry.startswith("{chroot}/")] == ["project_a"]
+    assert any("org.clojure_clojure" in entry for entry in classpath)
     assert "clojure.main" in request.args
     assert request.run_in_workspace is True
 
@@ -858,6 +924,8 @@ def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
         [
             f"--jvm-resolves={repr(JVM_RESOLVES)}",
             "--jvm-default-resolve=jvm-default",
+            # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+            "--source-marker-filenames=['BUILD']",
             f"--coursier-repos={repr(coursier_repos)}",
         ],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
@@ -866,14 +934,46 @@ def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
 
     request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
 
-    # Starts an nREPL server through clojure.main, with the nREPL jar on the classpath.
-    assert request.args[-3:-1] == ("clojure.main", "-e")
-    assert "nrepl.server/start-server" in request.args[-1]
+    # Starts an nREPL server by nREPL's own command line, with the nREPL jar on the classpath.
+    assert request.args[-7:] == ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "7888")
     classpath = request.args[request.args.index("-cp") + 1].split(":")
     assert any("nrepl" in entry and entry.endswith(".jar") for entry in classpath)
     assert request.run_in_workspace is True
     # load_resolve_sources is on by default: project_b comes along with the requested project_a.
     assert {"project_a", "project_b"} <= set(classpath)
+
+
+def test_nrepl_host_and_port_are_arguments_of_nrepls_own_command_line(rule_runner: RuleRunner) -> None:
+    """The server is started by `nrepl.cmdline`, which is what writes `.nrepl-port` for editors to find.
+
+    Host and port are arguments to it, each as it was given: with port 0 it is nREPL that takes
+    a free port and says which, in what it prints and in that file. Nothing of either is
+    written into Clojure code, so a host is whatever the user typed and nothing more.
+    """
+    write_clojure_project(
+        rule_runner,
+        {
+            "app/BUILD": "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])",
+            "app/app.clj": "(ns app)\n",
+        },
+    )
+    host = 'odd") (System/exit 1) ("'
+    rule_runner.set_options(
+        [
+            f"--jvm-resolves={repr(JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+            "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']",
+            f"--nrepl-host={host}",
+            "--nrepl-port=0",
+        ],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    tgt = rule_runner.get_target(Address(spec_path="app", target_name="lib", relative_file_path="app.clj"))
+
+    request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
+
+    assert request.args[-7:] == ("clojure.main", "-m", "nrepl.cmdline", "--bind", host, "--port", "0")
+    assert request.run_in_workspace is True
 
 
 # -----------------------------------------------------------------------------------------------
@@ -929,6 +1029,8 @@ def _two_project_repl(
         [
             f"--jvm-resolves={repr(JVM_RESOLVES)}",
             "--jvm-default-resolve=jvm-default",
+            # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+            "--source-marker-filenames=['BUILD']",
             # Where preparing the missing JDK does not fail, the nREPL and Rebel jars are fetched too.
             "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']",
             *extra_args,
@@ -1025,3 +1127,106 @@ def test_newest_jdk_wins_when_requested_targets_disagree() -> None:
     other_17 = SimpleNamespace(jre_major_version=17)
     assert _newest_jdk([jdk_11, jdk_17, other_17]) is jdk_17  # type: ignore[list-item]
     assert _newest_jdk([other_17, jdk_17]) is other_17  # type: ignore[list-item]
+
+
+# -----------------------------------------------------------------------------------------------
+# Source roots
+#
+# The first-party code of a REPL is read from the workspace, by the directories on its classpath
+# that namespaces are looked up from. Those are Pants' source roots (`[source]` in pants.toml),
+# as they are for `test`, `check` and `package`: a namespace that a REPL can load is then one
+# that a test can load, and the other way about.
+# -----------------------------------------------------------------------------------------------
+
+_LIB = "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])"
+
+
+def _source_roots_of_repl(rule_runner: RuleRunner, files: dict[str, str], address: Address, options: Iterable[str] = ()) -> list[str]:
+    write_clojure_project(rule_runner, files)
+    rule_runner.set_options(
+        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", *options],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    )
+    request = rule_runner.request(ReplRequest, [ClojureRepl(targets=(rule_runner.get_target(address),))])
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    return [entry for entry in classpath if not entry.startswith("{chroot}/")]
+
+
+@pytest.mark.parametrize(
+    "options, files, address, source_roots",
+    [
+        pytest.param(
+            ["--source-root-patterns=['src']"],
+            {"src/app/BUILD": _LIB, "src/app/core.clj": "(ns app.core)\n"},
+            Address("src/app", target_name="lib", relative_file_path="core.clj"),
+            ["src"],
+            id="a root pattern, and namespaces that follow it",
+        ),
+        pytest.param(
+            ["--source-marker-filenames=['SRC_ROOT']"],
+            {"lib/SRC_ROOT": "", "lib/app/BUILD": _LIB, "lib/app/core.clj": "(ns app.core)\n"},
+            Address("lib/app", target_name="lib", relative_file_path="core.clj"),
+            ["lib"],
+            id="a marker file, and namespaces that follow it",
+        ),
+        pytest.param(
+            [],
+            {"lib/app/BUILD": _LIB, "lib/app/core.clj": "(ns app.core)\n"},
+            Address("lib/app", target_name="lib", relative_file_path="core.clj"),
+            ["."],
+            id="no root that Pants knows of but the build root, whatever the namespace says",
+        ),
+        pytest.param(
+            ["--source-marker-filenames=['BUILD']"],
+            {"lib/app/BUILD": _LIB, "lib/app/core.clj": "(ns app.core)\n"},
+            Address("lib/app", target_name="lib", relative_file_path="core.clj"),
+            ["lib/app"],
+            id="a marker file inside the package directory",
+        ),
+        pytest.param(
+            ["--source-root-patterns=['src']"],
+            {"src/scripts/BUILD": _LIB, "src/scripts/run.clj": "(println 1)\n"},
+            Address("src/scripts", target_name="lib", relative_file_path="run.clj"),
+            ["src"],
+            id="a file with no namespace has the root Pants gives it",
+        ),
+        pytest.param(
+            ["--source-root-patterns=['src', 'test']"],
+            {
+                "src/app/BUILD": _LIB,
+                "src/app/core.clj": "(ns app.core)\n",
+                "test/app/BUILD": "clojure_tests(name='tests', dependencies=['src/app:lib', '3rdparty/jvm:org.clojure_clojure'])",
+                "test/app/core_test.clj": "(ns app.core-test\n  (:require [app.core]))\n",
+            },
+            Address("test/app", target_name="tests", relative_file_path="core_test.clj"),
+            ["src", "test"],
+            id="a test, and the source it depends on",
+        ),
+    ],
+)
+def test_repl_source_roots_are_those_of_pants(
+    rule_runner: RuleRunner, options: list[str], files: dict[str, str], address: Address, source_roots: list[str]
+) -> None:
+    assert _source_roots_of_repl(rule_runner, files, address, options) == source_roots
+
+
+def test_repl_does_not_analyse_the_code_to_start() -> None:
+    """A REPL is put together without an analysis of anybody's namespaces.
+
+    Here the rules that analyse namespaces, and those that fetch clj-kondo for them, are not
+    there to be asked. Finding the source roots used to run clj-kondo on every file that the REPL
+    could reach, which is every Clojure file of the resolve.
+    """
+    rule_runner = RuleRunner(
+        rules=[*JVM_BASE_RULES, *repl_rules(), QueryRule(ReplRequest, [ClojureRepl])],
+        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, JvmArtifactTarget],
+    )
+
+    roots = _source_roots_of_repl(
+        rule_runner,
+        {"src/app/BUILD": _LIB, "src/app/core.clj": "(ns app.core)\n"},
+        Address("src/app", target_name="lib", relative_file_path="core.clj"),
+        ["--source-root-patterns=['src']"],
+    )
+
+    assert roots == ["src"]

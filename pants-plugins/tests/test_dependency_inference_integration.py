@@ -14,7 +14,7 @@ from textwrap import dedent
 import pytest
 from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
-from pants.core.goals.test import rules as test_goal_rules
+from pants.core.goals.test import rules as core_test_rules
 from pants.core.target_types import FilesGeneratorTarget, FileTarget, GenericTarget, ResourcesGeneratorTarget, ResourceTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
@@ -44,7 +44,7 @@ from pants_backend_clojure.dependency_inference import (
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.first_party_namespaces import FirstPartyClojureNamespaces, FirstPartyClojureNamespacesRequest
 from pants_backend_clojure.goals.test import ClojureTestRequest
-from pants_backend_clojure.goals.test import rules as test_runner_rules
+from pants_backend_clojure.goals.test import rules as clojure_test_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
@@ -73,8 +73,8 @@ def rule_runner() -> RuleRunner:
             *dependency_inference_rules(),
             *clojure_symbol_mapping_rules(),
             *namespace_analysis_rules(),
-            *test_runner_rules(),
-            *test_goal_rules(),
+            *clojure_test_rules(),
+            *core_test_rules(),
             *package_rules(),
             *jdk_rules.rules(),
             *artifact_mapper.rules(),
