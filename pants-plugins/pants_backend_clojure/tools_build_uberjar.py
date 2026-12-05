@@ -857,12 +857,21 @@ async def build_uberjar_with_tools_build(
     # the sandbox goes, and so that the directory tools.build leaves behind and names when a
     # compile fails is one the user can find: under the sandbox, with `--keep-sandboxes`.
     #
-    # JVM options have two places to go, for there are two JVMs: `tools_jvm_options` for the
-    # one that runs tools.build and puts the jar together, `compile_jvm_options` for the one
-    # tools.build starts to compile in.
+    # JVM options have two places to go, for there are two JVMs.
+    #
+    # `tools_jvm_options` are for the one that runs tools.build and puts the jar together. Pants
+    # starts it, and gives it `[jvm].global_options` and a heap of its own choosing, as it does
+    # every JVM it starts; `[clojure-tools-build].jvm_options` are added to those.
+    #
+    # `compile_jvm_options` are for the one tools.build starts to compile in. It inherits nothing,
+    # so `[jvm].global_options` are given to it here, and then
+    # `[clojure-tools-build].compile_jvm_options`, where `-Xmx` is the user's to set: Pants
+    # refuses it for a JVM whose heap it sets, and sets none for this one.
+    #
+    # The temporary directory comes last in both, where no other setting of it can undo it.
     temporary_directory_option = f"-Djava.io.tmpdir={_TEMPORARY_DIRECTORY}"
-    tools_jvm_options = (temporary_directory_option,)
-    compile_jvm_options = (temporary_directory_option,)
+    tools_jvm_options = (*tools_build.jvm_options, temporary_directory_option)
+    compile_jvm_options = (*jdk.global_jvm_options, *tools_build.compile_jvm_options, temporary_directory_option)
     timeout = tools_build.timeout
 
     # 2. Generate build script

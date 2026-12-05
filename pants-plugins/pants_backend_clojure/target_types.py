@@ -130,11 +130,10 @@ class ClojureSourcesGeneratorSourcesField(ClojureGeneratorSourcesField):
     default = (
         "*.clj",
         "*.cljc",
-        # Exclude test files by default
+        # Test files, which `clojure_tests` takes by default, are left out. A Clojure test
+        # namespace ends in `-test`; a file named `test_*` is usually a helper, and is a source.
         "!*_test.clj",
         "!*_test.cljc",
-        "!test_*.clj",
-        "!test_*.cljc",
     )
     help = generate_multiple_sources_field_help_message("Example: `sources=['Example.clj', 'New*.clj', '!OldExample.clj']`")
 
@@ -221,7 +220,7 @@ class ClojureTestTarget(Target):
 
 
 class ClojureTestsGeneratorSourcesField(ClojureGeneratorSourcesField):
-    default = ("*_test.clj", "*_test.cljc", "test_*.clj", "test_*.cljc")
+    default = ("*_test.clj", "*_test.cljc")
     help = generate_multiple_sources_field_help_message("Example: `sources=['*_test.clj', '!skip_test.clj']`")
 
 

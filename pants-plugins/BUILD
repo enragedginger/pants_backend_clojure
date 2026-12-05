@@ -1,8 +1,17 @@
 PLUGIN_VERSION = "0.3.0"
 
+# The lockfiles of the JVM tools that the plugin runs. They are read as resources of the package
+# (`importlib.resources`), so the sources depend on them: that is what puts them beside the code
+# in a test's sandbox and in the wheel.
+resources(
+    name="tool-lockfiles",
+    sources=["pants_backend_clojure/subsystems/*.lock"],
+)
+
 python_sources(
     name="pants-plugin-sources",
     sources=["pants_backend_clojure/**/*.py"],
+    dependencies=[":tool-lockfiles"],
     **parametrize("pants-2.33", resolve="pants-2.33"),
     **parametrize("pants-2.34", resolve="pants-2.34"),
 )
