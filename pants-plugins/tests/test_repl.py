@@ -1028,7 +1028,7 @@ def _two_project_repl(
             # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
             "--source-marker-filenames=['BUILD']",
             # Where preparing the missing JDK does not fail, the nREPL and Rebel jars are fetched too.
-            "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']",
+            _CLOJARS,
             *extra_args,
         ],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
