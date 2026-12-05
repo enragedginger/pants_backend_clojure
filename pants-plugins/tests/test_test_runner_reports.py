@@ -102,7 +102,6 @@ _DOES_NOT_LOAD = f"""\
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     return RuleRunner(
-        preserve_tmpdirs=True,
         rules=[
             *JVM_BASE_RULES,
             *artifact_mapper.rules(),
@@ -425,7 +424,8 @@ def test_run_that_clojure_test_does_not_finish_still_has_a_report_and_it_says_wh
     assert all(list(case) == [] for name, case in cases.items() if name != case_name)
     [error] = cases[case_name].findall("error")
     assert message in (error.get("message") or "")
-    assert error.text is not None and message in error.text
+    assert error.text is not None
+    assert message in error.text
 
 
 def test_character_that_xml_cannot_hold_does_not_spoil_the_report(rule_runner: RuleRunner) -> None:
@@ -434,7 +434,8 @@ def test_character_that_xml_cannot_hold_does_not_spoil_the_report(rule_runner: R
     result = _run(rule_runner, "app/escape_test.clj", source)
 
     [failure] = _cases(_report(rule_runner, result))["escape"].findall("failure")
-    assert failure.text is not None and "\x1b" not in failure.text
+    assert failure.text is not None
+    assert "\x1b" not in failure.text
     assert 'expected: (= "a�b" "plain")' in failure.text
     # The console has it as it was.
     assert 'expected: (= "a\x1bb" "plain")' in result.stdout_bytes.decode()
@@ -532,7 +533,8 @@ def test_file_with_no_namespace_has_a_report_that_says_so(rule_runner: RuleRunne
     [case] = suite.findall("testcase")
     assert case.get("classname") == "app.nothing_test"
     [error] = case.findall("error")
-    assert error.text is not None and error.text.startswith("app/nothing_test.clj declares no Clojure namespace")
+    assert error.text is not None
+    assert error.text.startswith("app/nothing_test.clj declares no Clojure namespace")
     assert result.stderr_bytes.decode() == error.text
 
 
@@ -586,7 +588,7 @@ def test_reports_of_one_run_are_written_side_by_side(rule_runner: RuleRunner) ->
         "TEST-app.passes-test.xml",
     ]
     assert sorted({path.split("/")[1].rpartition("@resolve=")[2] for path in written}) == ["jvm-default", "other"]
-    failures = {path: ET.parse(Path(rule_runner.build_root, path)).getroot().get("failures") for path in written}
+    failures = {path: ET.parse(Path(rule_runner.build_root, path)).getroot().get("failures", "") for path in written}
     assert sorted(failures.values()) == ["0", "0", "1", "1"]
 
 

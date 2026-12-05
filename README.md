@@ -67,7 +67,6 @@ Add the plugin to your `pants.toml`:
 pants_version = "2.33.2"
 plugins = ["pants-backend-clojure==0.3.0"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
 
@@ -84,6 +83,10 @@ repos = [
 [jvm.resolves]
 jvm-default = "locks/jvm-default.lock"
 ```
+
+The plugin brings `jvm_artifact` and the rest of Pants' JVM support with it. For Java sources
+beside the Clojure ones (`java_sources`, `junit_tests`), add `"pants.backend.experimental.java"`
+to `backend_packages` as well.
 
 ## Quick Start
 
@@ -346,7 +349,7 @@ with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what t
 
 ## IDE and Tooling Integration
 
-Pants manages your dependencies, source roots, and resolves — but your IDE doesn't know about any of that. The `generate-deps-edn` goal bridges this gap by producing a `deps.edn` file from your Pants project, for Cursive, Calva, CIDER, or any tool that understands `deps.edn`. (It is tested with the Clojure CLI, which those tools start; it has not been tried in the editors themselves.)
+Pants manages your dependencies, source roots, and resolves — but your IDE doesn't know about any of that. The `generate-deps-edn` goal bridges this gap by producing a `deps.edn` file from your Pants project, for Cursive, Calva, CIDER, or any tool that understands `deps.edn`. (The file was tried by hand with the Clojure CLI, which those tools start; it has not been tried in the editors themselves.)
 
 ```bash
 pants generate-deps-edn
@@ -357,7 +360,7 @@ The generated `deps.edn` has:
 - The resolve's `jvm_artifact` targets, at the versions of its lockfile
 - A `:test` alias with the source roots of the tests
 - `:nrepl` and `:rebel` aliases that start those REPLs (`clj -M:nrepl`, `clj -M:rebel`)
-- The repositories of `[coursier].repos`, without any credentials in their URLs
+- The repositories of `[coursier].repos`, without the user and password of a URL that has them (a token in a URL's query string is kept as it is)
 
 It is not a lockfile: what the declared artifacts depend on is worked out by the Clojure CLI,
 which nearly always agrees with Pants. [docs/generate-deps-edn.md](docs/generate-deps-edn.md)
@@ -641,7 +644,6 @@ Load the plugin directly from source with no build step. In the consuming projec
 [GLOBAL]
 pythonpath = ["/path/to/pants-backend-clojure/pants-plugins"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
 ```
@@ -663,7 +665,6 @@ Then in the consuming project's `pants.toml`:
 [GLOBAL]
 plugins = ["pants-backend-clojure==0.3.0"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
 

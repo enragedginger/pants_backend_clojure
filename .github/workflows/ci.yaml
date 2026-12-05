@@ -6,9 +6,18 @@ on:
     branches:
       - main
 
+permissions:
+  contents: read
+
+# A newer push to a pull request stops the run of the older one. Runs on main are left to finish.
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: true
+
 jobs:
   lint_test:
     runs-on: ubuntu-24.04
+    timeout-minutes: 60
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -35,11 +44,23 @@ jobs:
       - name: Lint and typecheck
         run: "pants lint check ::"
 
+      # pants.toml turns nailgun off; a user's Pants has it on unless they say otherwise.
+      - name: Check the example projects with nailgun on
+        run: "pants --process-execution-local-enable-nailgun check projects::"
+
+      # The plugin's own tests, and the example projects' tests run by the plugin.
       - name: Run tests
-        run: "pants test pants-plugins::"
+        run: "pants test ::"
 
       - name: Package wheel
         run: pants package pants-plugins:wheel
+
+      - name: Build the example deploy jar and run it
+        run: |
+          pants package projects/example/hello-app/src:hello-jar
+          output="$(java -jar dist/projects.example.hello-app.src/hello-jar.jar)"
+          echo "$output"
+          echo "$output" | grep -q "Hello from Clojure AOT compilation!"
 
       - name: Upload pants.log
         if: always()

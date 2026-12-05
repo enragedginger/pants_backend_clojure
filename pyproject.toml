@@ -3,4 +3,11 @@ line-length = 140
 target-version = "py314"
 
 [tool.ruff.lint]
-select = ["E", "F", "I"]
+select = ["E", "F", "I", "B", "PT"]
+# PT006: the names of a parametrize are written both as one string and as a tuple here.
+ignore = ["PT006"]
+
+[tool.mypy]
+# The tests are imported as `tests.<module>` and `tests` has no `__init__.py`.
+namespace_packages = true
+explicit_package_bases = true

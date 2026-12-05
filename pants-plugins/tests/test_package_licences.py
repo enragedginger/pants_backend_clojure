@@ -126,7 +126,8 @@ def test_licence_files_whose_names_differ_only_in_case_become_one_file(rule_runn
         "clojure.main",
     )
 
-    assert "META-INF/LICENSE" not in found and "META-INF/license" not in found
+    assert "META-INF/LICENSE" not in found
+    assert "META-INF/license" not in found
     assert found["META-INF/LICENSE.txt"].split("\n\n") == ["Licence text of lower", "Licence text of upper\n"]
     assert found["copying/GPL.txt"] == "The GPL\n"
     assert "Copying text of upper" in found["COPYING.txt"]

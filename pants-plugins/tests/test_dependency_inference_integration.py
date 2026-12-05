@@ -6,9 +6,7 @@ following the same pattern as Pants' own JVM dependency inference tests.
 
 from __future__ import annotations
 
-import ast
 import logging
-import os
 from textwrap import dedent
 
 import pytest
@@ -55,12 +53,6 @@ from pants_backend_clojure.target_types import (
 from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, EMPTY_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES
 
 
-def maybe_skip_jdk_test(func):
-    """Skip JDK tests based on environment variable."""
-    run_jdk_tests = bool(ast.literal_eval(os.environ.get("PANTS_RUN_JDK_TESTS", "True")))
-    return pytest.mark.skipif(not run_jdk_tests, reason="Skip JDK tests")(func)
-
-
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     """Set up a RuleRunner for Clojure dependency inference tests."""
@@ -103,7 +95,6 @@ def rule_runner() -> RuleRunner:
     return rule_runner
 
 
-@maybe_skip_jdk_test
 def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
     """A `jvm_artifact` with a missing local `jar=` file fails dependency inference
     with a clear error naming the missing path, rather than a cryptic IndexError
@@ -157,7 +148,7 @@ def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
 
     app_target = rule_runner.get_target(Address("", target_name="app", relative_file_path="app.clj"))
 
-    with pytest.raises(Exception) as exc_info:
+    with pytest.raises(ExecutionError) as exc_info:
         rule_runner.request(
             InferredDependencies,
             [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(app_target))],
@@ -170,7 +161,6 @@ def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
     assert "the `jar=` field of `jvm_artifact` targets" in error_text
 
 
-@maybe_skip_jdk_test
 def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
     """Test that Clojure sources can infer dependencies on other Clojure sources."""
     rule_runner.write_files(
@@ -224,7 +214,6 @@ def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
     assert inferred == InferredDependencies([utils_target.address]), f"Expected {utils_target.address} to be inferred, but got {inferred}"
 
 
-@maybe_skip_jdk_test
 def test_infer_clojure_test_dependency(rule_runner: RuleRunner) -> None:
     """Test that Clojure tests can infer dependencies on Clojure sources."""
     rule_runner.write_files(
@@ -285,7 +274,6 @@ def test_infer_clojure_test_dependency(rule_runner: RuleRunner) -> None:
 # ===== Sibling resources inference tests =====
 
 
-@maybe_skip_jdk_test
 def test_infer_sibling_resources_from_src(rule_runner: RuleRunner) -> None:
     """Test that clojure_sources in src/ auto-depends on sibling resources/."""
     rule_runner.write_files(
@@ -324,7 +312,6 @@ def test_infer_sibling_resources_from_src(rule_runner: RuleRunner) -> None:
     assert Address("mylib/resources", target_name="resources") in inferred.include
 
 
-@maybe_skip_jdk_test
 def test_infer_sibling_resources_from_test(rule_runner: RuleRunner) -> None:
     """Test that clojure_test in test/ auto-depends on sibling resources/."""
     rule_runner.write_files(
@@ -368,7 +355,6 @@ def test_infer_sibling_resources_from_test(rule_runner: RuleRunner) -> None:
     assert Address("mylib/resources", target_name="resources") in inferred.include
 
 
-@maybe_skip_jdk_test
 def test_no_sibling_resources_no_error(rule_runner: RuleRunner) -> None:
     """Test that missing sibling resources/ directory doesn't cause errors."""
     rule_runner.write_files(
@@ -399,7 +385,6 @@ def test_no_sibling_resources_no_error(rule_runner: RuleRunner) -> None:
     assert inferred == InferredDependencies([])
 
 
-@maybe_skip_jdk_test
 def test_no_resources_inference_for_non_brick_paths(rule_runner: RuleRunner) -> None:
     """Test that resources inference only triggers for src/ and test/ directories."""
     rule_runner.write_files(
@@ -575,7 +560,6 @@ def test_broken_sibling_build_file_is_an_error(rule_runner: RuleRunner) -> None:
 # ===== .cljc dependency inference tests =====
 
 
-@maybe_skip_jdk_test
 def test_infer_cljc_source_dependency(rule_runner: RuleRunner) -> None:
     """Test that dependency inference works for .cljc files."""
     rule_runner.write_files(
@@ -627,7 +611,6 @@ def test_infer_cljc_source_dependency(rule_runner: RuleRunner) -> None:
     assert inferred == InferredDependencies([utils_target.address])
 
 
-@maybe_skip_jdk_test
 def test_infer_clj_test_depending_on_cljc_source(rule_runner: RuleRunner) -> None:
     """Test that a .clj test can infer dependency on a .cljc source."""
     rule_runner.write_files(
@@ -801,7 +784,7 @@ def test_plugin_inference_requests_that_apply_to_a_target(rule_runner: RuleRunne
     applicable = sorted(
         request_type.__name__
         for request_type in union_membership[InferDependenciesRequest]
-        if request_type.__module__.startswith("pants_backend_clojure.") and request_type.infer_from.is_applicable(target)
+        if request_type.__module__.startswith("pants_backend_clojure.") and request_type.infer_from.is_applicable(target)  # type: ignore[misc]
     )
 
     assert applicable == [

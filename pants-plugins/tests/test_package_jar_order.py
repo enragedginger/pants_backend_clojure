@@ -266,6 +266,7 @@ def _build(rule_runner: RuleRunner, build: int, reproducible: bool) -> tuple[byt
     )
     built = package_deploy_jar(rule_runner, _JAR)
     with open_built_jar(rule_runner, built) as jar:
+        assert jar.fp is not None
         jar.fp.seek(0)
         return jar.fp.read(), built
 

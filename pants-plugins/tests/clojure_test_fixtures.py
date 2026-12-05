@@ -702,6 +702,13 @@ def built_jar_entries(rule_runner: RuleRunner, built: BuiltPackage) -> set[str]:
         return set(jar.namelist())
 
 
+def jar_path(built: BuiltPackage) -> str:
+    """Where the one jar of a built `clojure_deploy_jar` is, from the directory it was written to."""
+    [artifact] = built.artifacts
+    assert artifact.relpath is not None
+    return artifact.relpath
+
+
 def run_built_jar(
     rule_runner: RuleRunner, built: BuiltPackage, argv: str | list[str], supplied_at_runtime: Mapping[str, str] | None = None
 ) -> FallibleProcessResult:
@@ -719,7 +726,7 @@ def run_built_jar(
         [
             JvmProcess(
                 jdk=jdk,
-                classpath_entries=[built.artifacts[0].relpath, "provided"],
+                classpath_entries=[jar_path(built), "provided"],
                 argv=[argv] if isinstance(argv, str) else argv,
                 input_digest=digest,
                 description="Run the built jar",

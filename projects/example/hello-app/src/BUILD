@@ -2,6 +2,7 @@
 clojure_sources(
     name="java17",
     resolve="java17",
+    jdk="temurin:17",
     sources=["**/*.clj"],
 )
 

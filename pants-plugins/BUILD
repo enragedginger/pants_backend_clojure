@@ -26,6 +26,9 @@ python_sources(
 python_tests(
     name="test-plugin-sources",
     sources=["tests/**/test_*.py"],
+    # The slowest file takes about three minutes on a cold cache. A test that hangs (a JVM
+    # that never exits, a download that never ends) is stopped instead of holding CI.
+    timeout=900,
     **parametrize("pants-2.33", resolve="pants-2.33"),
     **parametrize("pants-2.34", resolve="pants-2.34"),
 )
@@ -38,6 +41,8 @@ python_distribution(
     name="wheel",
     dependencies=[
         ":pants-plugin-sources@parametrize=pants-2.33",
+        # At the root of what setuptools builds from, where it looks for a licence file.
+        "//:license",
         "!!3rdparty/python:pants-2.33#pantsbuild.pants",
         "!!3rdparty/python:pants-2.33#pantsbuild.pants.testutil",
     ],

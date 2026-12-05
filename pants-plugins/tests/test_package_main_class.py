@@ -28,6 +28,7 @@ from tests.clojure_test_fixtures import (
     CLOJURE_LOCKFILE,
     built_jar_entries,
     deploy_jar_rule_runner,
+    jar_path,
     open_built_jar,
     package_deploy_jar,
     run_built_jar,
@@ -73,7 +74,7 @@ def _main_class(rule_runner: RuleRunner, built: BuiltPackage) -> str:
 
 def _java_jar(rule_runner: RuleRunner, built: BuiltPackage) -> str:
     """What `java -jar <the jar>` prints."""
-    result = run_built_jar(rule_runner, built, ["-jar", built.artifacts[0].relpath])
+    result = run_built_jar(rule_runner, built, ["-jar", jar_path(built)])
     assert result.exit_code == 0, result.stderr.decode()
     return result.stdout.decode().strip()
 
