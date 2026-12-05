@@ -48,7 +48,6 @@ from pants_backend_clojure.namespace_analysis import ClojureNamespaceAnalysisReq
 from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureTestFieldSet,
-    ClojureTestSourceField,
 )
 
 # The script that runs the tests of one namespace, writes a JUnit XML report of them, and exits 0
@@ -428,7 +427,7 @@ async def setup_clojure_test_for_target(
         determine_source_files(
             SourceFilesRequest(
                 (tgt.get(SourcesField) for tgt in trans_targets.closure),
-                for_sources_types=(ClojureSourceField, ClojureTestSourceField),
+                for_sources_types=(ClojureSourceField,),
                 enable_codegen=False,
             ),
         ),

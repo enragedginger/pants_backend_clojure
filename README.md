@@ -181,11 +181,15 @@ Source files containing application or library code.
 ```python
 clojure_sources(
     name="lib",
-    sources=["*.clj", "*.cljc"],
     dependencies=["//:clojure"],
     resolve="jvm-default",
 )
 ```
+
+By default `sources` is every `.clj` and `.cljc` file of the directory except those named
+`*_test.clj` and `*_test.cljc`, which are what `clojure_tests` takes by default. So the two
+target types can share a directory without claiming the same file. If you set `sources`
+yourself where tests sit beside the code, leave the tests out (`"!*_test.clj"`).
 
 The dependencies of a `.cljc` file are those Clojure on the JVM would load. Anything inside
 a `#?(:cljs ...)` branch (requires, imports, `:require-macros`) is not a dependency. The same
@@ -206,11 +210,13 @@ Test files using `clojure.test`.
 ```python
 clojure_tests(
     name="tests",
-    sources=["*_test.clj"],
     dependencies=[":lib", "//:clojure"],
     timeout=120,
 )
 ```
+
+By default `sources` is the files named `*_test.clj` and `*_test.cljc`: a Clojure test
+namespace ends in `-test`. A file named `test_helpers.clj` is a source, not a test.
 
 Each test file is run in a JVM of its own: its namespace is loaded and `clojure.test` runs
 the tests in it. What it prints is what `clojure.test` prints. When the namespace does not
@@ -431,6 +437,11 @@ version = "0.16.2"
 version = "1.4.0"
 ```
 
+clj-kondo and cljfmt are downloaded as binaries, and Pants checks each download against a
+checksum it knows. A version other than the plugin's default therefore also needs
+`known_versions` under the same heading, with one line for each platform you build on
+(`pants help-advanced clj-kondo` shows the form of a line and the ones the plugin knows).
+
 tools.build, which builds deploy jars, is made of some sixty JARs, and the plugin comes with a
 lockfile that names each of them with its checksum. Another version of it needs a lockfile of
 its own, which you generate once and commit:
@@ -648,7 +659,9 @@ backend_packages = [
 ]
 ```
 
-Changes are picked up immediately — no rebuild needed. Note that this does not test packaging or dependency metadata.
+No rebuild is needed, but a running Pants daemon keeps the plugin code it started with: after
+changing the plugin, restart the consuming project's daemon or run its commands with
+`--no-pantsd`, or the old code answers. This way of loading does not test packaging or dependency metadata.
 
 ### Full validation: local wheel
 
@@ -679,6 +692,16 @@ project. Pants remembers the plugins it has resolved by their requirement
 (`pants-backend-clojure==0.3.0`), not by what is in the wheel, so a wheel rebuilt under the
 same version is otherwise not installed again (`[GLOBAL].plugins_force_resolve` does not
 change that).
+
+## Guides
+
+- [REPL usage](docs/repl-usage.md): the three shells, what a REPL can load, nREPL and editors
+- [Generating a deps.edn](docs/generate-deps-edn.md): for editors and the Clojure CLI
+- [Third-party dependencies](docs/THIRD_PARTY_DEPENDENCIES.md): how a `require` finds its `jvm_artifact`, and `packages=`
+- [AOT compilation](docs/aot_compilation.md): what a deploy jar compiles, `:gen-class`, direct linking
+- [Provided dependencies](docs/provided_dependencies.md): what `provided` leaves out of a jar
+- [JDKs and resolves](docs/jdk_and_resolves.md): why a resolve does not choose a JDK, and nailgun on JDKs after 17
+- [Uberjars compared](docs/uberjar_comparison.md): how these jars differ from Leiningen's and from tools.build used by hand
 
 ## Example Projects
 

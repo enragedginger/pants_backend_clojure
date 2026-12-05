@@ -25,7 +25,6 @@ from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureTestFieldSet,
     ClojureTestGeneratorFieldSet,
-    ClojureTestSourceField,
 )
 
 
@@ -65,7 +64,7 @@ async def compile_clojure_source(
         )
 
     # For generator targets with no sources, just pass through dependencies
-    members_with_sources = [t for t in request.component.members if t.has_field(ClojureSourceField) or t.has_field(ClojureTestSourceField)]
+    members_with_sources = [t for t in request.component.members if t.has_field(ClojureSourceField)]
 
     if not members_with_sources:
         # Generator target - merge all dependency digests
@@ -83,8 +82,8 @@ async def compile_clojure_source(
     # Get source files for targets with sources
     source_files = await determine_source_files(
         SourceFilesRequest(
-            (t.get(ClojureSourceField) if t.has_field(ClojureSourceField) else t.get(ClojureTestSourceField) for t in members_with_sources),
-            for_sources_types=(ClojureSourceField, ClojureTestSourceField),
+            (t.get(ClojureSourceField) for t in members_with_sources),
+            for_sources_types=(ClojureSourceField,),
             enable_codegen=True,
         ),
     )
