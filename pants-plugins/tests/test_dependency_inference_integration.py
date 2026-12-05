@@ -15,7 +15,7 @@ from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as test_goal_rules
 from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
 from pants.engine.rules import QueryRule
 from pants.engine.target import (
@@ -23,17 +23,12 @@ from pants.engine.target import (
     ExplicitlyProvidedDependencies,
     InferredDependencies,
 )
-from pants.jvm import classpath, jdk_rules, jvm_common, non_jvm_dependencies
+from pants.jvm import jdk_rules
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.goals import lockfile
 from pants.jvm.resolve import jvm_tool
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jvm_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
 from pants_backend_clojure.dependency_inference import (
     InferClojureResourceDependencyRequest,
@@ -50,8 +45,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES
 
 
 def maybe_skip_jdk_test(func):
@@ -65,30 +59,18 @@ def rule_runner() -> RuleRunner:
     """Set up a RuleRunner for Clojure dependency inference tests."""
     rule_runner = RuleRunner(
         rules=[
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
+            *JVM_BASE_RULES,
             *external_tool.rules(),
             *jvm_tool.rules(),
-            *jvm_common.rules(),
-            *non_jvm_dependencies.rules(),
             *dependency_inference_rules(),
             *clojure_symbol_mapping_rules(),
             *namespace_analysis_rules(),
-            *target_types_rules(),
             *test_runner_rules(),
             *test_goal_rules(),
             *package_rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *jvm_util_rules(),
             *jdk_rules.rules(),
             *artifact_mapper.rules(),
             *jvm_symbol_mapper.rules(),
-            *lockfile.rules(),
             QueryRule(Addresses, [DependenciesRequest]),
             QueryRule(ExplicitlyProvidedDependencies, [DependenciesRequest]),
             QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
@@ -108,11 +90,6 @@ def rule_runner() -> RuleRunner:
     )
     rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
     return rule_runner
-
-
-_JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-}
 
 
 @maybe_skip_jdk_test
@@ -161,7 +138,7 @@ def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
     # build runs (the fixture default sets no resolves).
     rule_runner.set_options(
         [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+            f"--jvm-resolves={repr(JVM_RESOLVES)}",
             "--jvm-default-resolve=jvm-default",
         ],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
@@ -189,16 +166,7 @@ def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
     """Test that Clojure sources can infer dependencies on other Clojure sources."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -256,16 +224,7 @@ def test_infer_clojure_test_dependency(rule_runner: RuleRunner) -> None:
     """Test that Clojure tests can infer dependencies on Clojure sources."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -328,16 +287,7 @@ def test_infer_sibling_resources_from_src(rule_runner: RuleRunner) -> None:
     """Test that clojure_sources in src/ auto-depends on sibling resources/."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "mylib/src/BUILD": dedent(
                 """\
@@ -378,16 +328,7 @@ def test_infer_sibling_resources_from_test(rule_runner: RuleRunner) -> None:
     """Test that clojure_test in test/ auto-depends on sibling resources/."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "mylib/test/BUILD": dedent(
                 """\
@@ -433,16 +374,7 @@ def test_no_sibling_resources_no_error(rule_runner: RuleRunner) -> None:
     """Test that missing sibling resources/ directory doesn't cause errors."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "mylib/src/BUILD": dedent(
                 """\
@@ -475,16 +407,7 @@ def test_no_resources_inference_for_non_brick_paths(rule_runner: RuleRunner) -> 
     """Test that resources inference only triggers for src/ and test/ directories."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -519,16 +442,7 @@ def test_infer_cljc_source_dependency(rule_runner: RuleRunner) -> None:
     """Test that dependency inference works for .cljc files."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\
@@ -582,16 +496,7 @@ def test_infer_clj_test_depending_on_cljc_source(rule_runner: RuleRunner) -> Non
     """Test that a .clj test can infer dependency on a .cljc source."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                )
-                """
-            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
             "BUILD": dedent(
                 """\

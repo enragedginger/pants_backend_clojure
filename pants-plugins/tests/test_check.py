@@ -4,16 +4,10 @@ from textwrap import dedent
 
 import pytest
 from pants.core.goals.check import CheckResults
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.goals import check as check_goal
 from pants_backend_clojure.goals.check import ClojureCheckFieldSet, ClojureCheckRequest
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
@@ -21,8 +15,7 @@ from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
     ClojureSourceTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE
+from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
 
 
 @pytest.fixture
@@ -30,22 +23,10 @@ def rule_runner() -> RuleRunner:
     rule_runner = RuleRunner(
         preserve_tmpdirs=True,
         rules=[
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
+            *JVM_BASE_RULES,
             *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
             *namespace_analysis_rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             *check_goal.rules(),
-            *lockfile.rules(),
             QueryRule(CheckResults, [ClojureCheckRequest]),
         ],
         target_types=[
@@ -57,11 +38,6 @@ def rule_runner() -> RuleRunner:
     return rule_runner
 
 
-_JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-}
-
-
 def run_clojure_check(
     rule_runner: RuleRunner,
     target_name: str,
@@ -70,7 +46,7 @@ def run_clojure_check(
     extra_args: list[str] | None = None,
 ) -> CheckResults:
     args = [
-        f"--jvm-resolves={repr(_JVM_RESOLVES)}",
+        f"--jvm-resolves={repr(JVM_RESOLVES)}",
         "--jvm-default-resolve=jvm-default",
         *(extra_args or []),
     ]
@@ -85,10 +61,9 @@ def run_clojure_check(
 
 def test_check_valid_clojure_code(rule_runner: RuleRunner) -> None:
     """Test that valid Clojure code passes check."""
-    rule_runner.write_files(
+    write_clojure_project(
+        rule_runner,
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
             "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
             "example.clj": dedent(
                 """\
@@ -97,7 +72,7 @@ def test_check_valid_clojure_code(rule_runner: RuleRunner) -> None:
                   (str "Hello, " name))
                 """
             ),
-        }
+        },
     )
 
     results = run_clojure_check(rule_runner, "", "example.clj")
@@ -107,10 +82,9 @@ def test_check_valid_clojure_code(rule_runner: RuleRunner) -> None:
 
 def test_check_syntax_error(rule_runner: RuleRunner) -> None:
     """Test that syntax errors cause check to fail."""
-    rule_runner.write_files(
+    write_clojure_project(
+        rule_runner,
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
             "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
             "bad.clj": dedent(
                 """\
@@ -118,7 +92,7 @@ def test_check_syntax_error(rule_runner: RuleRunner) -> None:
                 (defn broken [x y
                 """
             ),
-        }
+        },
     )
 
     results = run_clojure_check(rule_runner, "", "bad.clj")
@@ -130,10 +104,9 @@ def test_check_syntax_error(rule_runner: RuleRunner) -> None:
 
 def test_check_undefined_symbol(rule_runner: RuleRunner) -> None:
     """Test that undefined symbols cause check to fail."""
-    rule_runner.write_files(
+    write_clojure_project(
+        rule_runner,
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
             "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
             "undef.clj": dedent(
                 """\
@@ -141,7 +114,7 @@ def test_check_undefined_symbol(rule_runner: RuleRunner) -> None:
                 (defn foo [] (unknown-function 42))
                 """
             ),
-        }
+        },
     )
 
     results = run_clojure_check(rule_runner, "", "undef.clj")
@@ -151,10 +124,9 @@ def test_check_undefined_symbol(rule_runner: RuleRunner) -> None:
 
 def test_check_java_interop(rule_runner: RuleRunner) -> None:
     """Test that Java interop works in check."""
-    rule_runner.write_files(
+    write_clojure_project(
+        rule_runner,
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
             "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
             "java_interop.clj": dedent(
                 """\
@@ -165,7 +137,7 @@ def test_check_java_interop(rule_runner: RuleRunner) -> None:
                 (defn make-map [] (HashMap.))
                 """
             ),
-        }
+        },
     )
 
     results = run_clojure_check(rule_runner, "", "java_interop.clj")
@@ -175,13 +147,12 @@ def test_check_java_interop(rule_runner: RuleRunner) -> None:
 
 def test_check_skip_option(rule_runner: RuleRunner) -> None:
     """Test that --clojure-check-skip skips checking."""
-    rule_runner.write_files(
+    write_clojure_project(
+        rule_runner,
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
             "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
             "bad.clj": "(ns bad) (defn broken",
-        }
+        },
     )
 
     # With skip, even broken code should pass (no results)
@@ -197,10 +168,9 @@ def test_check_skip_option(rule_runner: RuleRunner) -> None:
 
 def test_check_detects_arity_mismatch(rule_runner: RuleRunner) -> None:
     """Test that check detects function calls with wrong arity."""
-    rule_runner.write_files(
+    write_clojure_project(
+        rule_runner,
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
             "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
             "arity_error.clj": dedent(
                 """\
@@ -213,7 +183,7 @@ def test_check_detects_arity_mismatch(rule_runner: RuleRunner) -> None:
                 (takes-two-args 1 2 3)
                 """
             ),
-        }
+        },
     )
 
     results = run_clojure_check(rule_runner, "", "arity_error.clj")
@@ -224,10 +194,9 @@ def test_check_detects_arity_mismatch(rule_runner: RuleRunner) -> None:
 
 def test_check_with_macro_usage(rule_runner: RuleRunner) -> None:
     """Test checking code that uses macros."""
-    rule_runner.write_files(
+    write_clojure_project(
+        rule_runner,
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": CLOJURE_LOCKFILE,
             "BUILD": 'clojure_sources(dependencies=["3rdparty/jvm:org.clojure_clojure"])',
             "macros.clj": dedent(
                 """\
@@ -239,7 +208,7 @@ def test_check_with_macro_usage(rule_runner: RuleRunner) -> None:
                     (map inc items)))
                 """
             ),
-        }
+        },
     )
 
     results = run_clojure_check(rule_runner, "", "macros.clj")
