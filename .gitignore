@@ -6,6 +6,8 @@ dist/
 /.cache
 .claude/settings.local.json
 /deps.edn
+.nrepl-port
+.rebel_readline_history
 .DS_Store
 /docs/plans
 .pants.rc

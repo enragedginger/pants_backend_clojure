@@ -5,7 +5,7 @@ on:
       ref:
         required: true
         type: string
-        description: "Git reference (commit SHA or tag) to release from"
+        description: "The release tag to build from: releases/v<version>, e.g., releases/v0.2.0"
       version:
         required: true
         type: string
@@ -19,11 +19,25 @@ jobs:
       contents: write
       id-token: write
 
+    timeout-minutes: 60
+
     steps:
+      # The release is created on this tag, and publish.yaml finds it by this tag, so anything
+      # else (a commit, a branch, a tag for another version) is refused before any work.
+      - name: Check that ref is the release tag of the version
+        env:
+          REF: ${{ github.event.inputs.ref }}
+          PLUGIN_VERSION: ${{ github.event.inputs.version }}
+        run: |
+          if [ "$REF" != "releases/v$PLUGIN_VERSION" ]; then
+            echo "ERROR: ref must be releases/v$PLUGIN_VERSION for version $PLUGIN_VERSION, not $REF." 1>&2
+            exit 1
+          fi
+
       - name: Checkout code
         uses: actions/checkout@v4
         with:
-          ref: ${{ github.event.inputs.ref || github.ref }}
+          ref: refs/tags/${{ github.event.inputs.ref }}
 
       - name: Setup Python 3.14
         uses: actions/setup-python@v5
@@ -42,22 +56,24 @@ jobs:
         uses: pantsbuild/actions/init-pants@v10
         with:
           gha-cache-key: cache1-py3.14
-          named-caches-hash: ${{ hashFiles('3rdparty/python/*.lock', 'locks/**') }}
+          named-caches-hash: ${{ hashFiles('3rdparty/python/*.lock', 'locks/**', 'pants-plugins/pants_backend_clojure/subsystems/*.lock') }}
 
       - name: Run tests
         run: "pants test pants-plugins::"
 
       - name: Package the plugin
         id: package
+        env:
+          PLUGIN_VERSION: ${{ github.event.inputs.version }}
         run: |
           pants package pants-plugins:wheel
-          wheel_file="dist/pants_backend_clojure-${{ github.event.inputs.version }}-py3-none-any.whl"
+          wheel_file="dist/pants_backend_clojure-$PLUGIN_VERSION-py3-none-any.whl"
           if [ ! -r "$wheel_file" ]; then
             ls dist/* || true
             echo "ERROR: No wheel file found at $wheel_file." 1>&2
             exit 1
           fi
-          source_archive_file="dist/pants_backend_clojure-${{ github.event.inputs.version }}.tar.gz"
+          source_archive_file="dist/pants_backend_clojure-$PLUGIN_VERSION.tar.gz"
           if [ ! -r "$source_archive_file" ]; then
             ls dist/* || true
             echo "ERROR: No source archive found at $source_archive_file." 1>&2
@@ -99,10 +115,13 @@ jobs:
 
       - name: Upload artifacts to draft release
         run: |
-          gh release upload ${{ github.event.inputs.ref }} ${{ steps.package.outputs.wheel-local-path }}
-          gh release upload ${{ github.event.inputs.ref }} ${{ steps.package.outputs.source-archive-file }}
+          gh release upload "$REF" "$WHEEL"
+          gh release upload "$REF" "$SOURCE_ARCHIVE"
         env:
           GH_TOKEN: ${{ github.token }}
+          REF: ${{ github.event.inputs.ref }}
+          WHEEL: ${{ steps.package.outputs.wheel-local-path }}
+          SOURCE_ARCHIVE: ${{ steps.package.outputs.source-archive-file }}
 
       - name: Upload pants.log
         if: always()

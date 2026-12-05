@@ -42,18 +42,18 @@ Every source target belongs to one or more resolves. Suppose you have some commo
 This is all wonderful and I've felt for awhile now that it was the missing piece for large Clojure projects. So I went out and built it.
 I'm using it now. I'm incredibly happy with the results.
 
-Both first party and third party dependency inference work. After you run `pants generate-lockfiles`, Pants automatically analyzes the JARs in your lockfiles and infers third-party Clojure dependencies — no extra steps needed.
+Both first party and third party dependency inference work. After you run `pants generate-lockfiles`, Pants automatically analyzes the JARs of your `jvm_artifact` targets and infers third-party Clojure dependencies — no extra steps needed.
 
 Anyhow, back to your regularly scheduled AI generated readme doc:
 
 ## Features
 
-- **Dependency Inference**: Automatically discovers dependencies from `require` and `import` forms
+- **Dependency Inference**: Automatically discovers dependencies from `require` and `import` forms, and from Java classes used by their full name
 - **REPL**: Interactive development with nREPL support and rebel-readline
 - **Testing**: Run tests with `clojure.test` via `pants test`
 - **Linting**: Static analysis with [clj-kondo](https://github.com/clj-kondo/clj-kondo)
 - **Formatting**: Code formatting with [cljfmt](https://github.com/weavejester/cljfmt)
-- **Packaging**: Build uberjars with AOT compilation and direct linking
+- **Packaging**: Build uberjars with AOT compilation, and with direct linking if you ask for it
 - **JVM Integration**: Works with Pants' JVM support for mixed Clojure/Java projects
 - **Provided Dependencies**: Maven-style provided scope for excluding runtime dependencies
 - **IDE Integration**: Generate `deps.edn` from your Pants project for use with Cursive, Calva, or any Clojure-aware IDE
@@ -67,9 +67,12 @@ Add the plugin to your `pants.toml`:
 pants_version = "2.33.2"
 plugins = ["pants-backend-clojure==0.3.0"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
+
+[source]
+# Where namespaces are looked up from: see "Source roots" below.
+root_patterns = ["src", "test"]
 
 [coursier]
 repos = [
@@ -81,7 +84,22 @@ repos = [
 jvm-default = "locks/jvm-default.lock"
 ```
 
+The plugin brings `jvm_artifact` and the rest of Pants' JVM support with it. For Java sources
+beside the Clojure ones (`java_sources`, `junit_tests`), add `"pants.backend.experimental.java"`
+to `backend_packages` as well.
+
 ## Quick Start
+
+The steps below are for a repository laid out so:
+
+```
+pants.toml
+BUILD                      # the dependencies (step 1)
+src/myapp/BUILD            # clojure_sources (step 2)
+src/myapp/core.clj         # (ns myapp.core)
+test/myapp/BUILD           # clojure_tests (step 2)
+test/myapp/core_test.clj   # (ns myapp.core-test ...)
+```
 
 ### 1. Define your dependencies
 
@@ -105,17 +123,26 @@ jvm_artifact(
 
 ### 2. Add source targets
 
+In `src/myapp/BUILD`:
+
 ```python
 clojure_sources(
     name="lib",
     dependencies=["//:clojure"],
 )
+```
 
+In `test/myapp/BUILD`:
+
+```python
 clojure_tests(
     name="tests",
     dependencies=["//:clojure"],
 )
 ```
+
+What a file requires is found for it: the tests need not say that they depend on
+`src/myapp:lib`.
 
 ### 3. Generate the lockfile
 
@@ -126,8 +153,8 @@ pants generate-lockfiles
 ### 4. Run common commands
 
 ```bash
-# Start a REPL
-pants repl src/myapp:lib
+# Start a REPL in the terminal (--shell=nrepl starts an nREPL server for your editor)
+pants repl --shell=clojure src/myapp:lib
 
 # Run tests
 pants test ::
@@ -141,7 +168,7 @@ pants fmt ::
 # Check for errors
 pants check ::
 
-# Build an uberjar
+# Build an uberjar: needs a clojure_deploy_jar target, described below
 pants package src/myapp:deploy
 ```
 
@@ -154,11 +181,27 @@ Source files containing application or library code.
 ```python
 clojure_sources(
     name="lib",
-    sources=["*.clj", "*.cljc"],
     dependencies=["//:clojure"],
     resolve="jvm-default",
 )
 ```
+
+By default `sources` is every `.clj` and `.cljc` file of the directory except those named
+`*_test.clj` and `*_test.cljc`, which are what `clojure_tests` takes by default. So the two
+target types can share a directory without claiming the same file. If you set `sources`
+yourself where tests sit beside the code, leave the tests out (`"!*_test.clj"`).
+
+The dependencies of a `.cljc` file are those Clojure on the JVM would load. Anything inside
+a `#?(:cljs ...)` branch (requires, imports, `:require-macros`) is not a dependency. The same
+holds for `.cljc` files in `clojure_test` targets. `.cljs` files are not accepted in `sources`.
+
+Requires and imports inside a `(comment ...)` block are not dependencies either, whether or
+not your clj-kondo config sets `:skip-comments`. A dev tool that a comment block loads is
+therefore not on the classpath unless something depends on it. To have it in `pants repl`,
+depend on it from a target that no `clojure_deploy_jar` depends on, such as a `clojure_source`
+for a `dev/user.clj`: by default the REPL loads every source in the resolve. (The directory
+needs a source root like any other: with `root_patterns` set, `"dev"` has to be among them.)
+Listing the tool in the `dependencies` of application code would put it in your deploy jars.
 
 ### `clojure_test` / `clojure_tests`
 
@@ -167,9 +210,42 @@ Test files using `clojure.test`.
 ```python
 clojure_tests(
     name="tests",
-    sources=["*_test.clj"],
     dependencies=[":lib", "//:clojure"],
     timeout=120,
+)
+```
+
+By default `sources` is the files named `*_test.clj` and `*_test.cljc`: a Clojure test
+namespace ends in `-test`. A file named `test_helpers.clj` is a source, not a test.
+
+Each test file is run in a JVM of its own: its namespace is loaded and `clojure.test` runs
+the tests in it. What it prints is what `clojure.test` prints. When the namespace does not
+load, or a fixture throws, the whole of the error is printed, stack trace and `ex-data` and
+all, with the short message last.
+
+- **Timeouts.** `timeout` on a target is in seconds, as for every Pants test target;
+  `[test].timeout_default` and `[test].timeout_maximum` apply too.
+- **JVM options.** `[clojure-test-runner].jvm_options` (listed by
+  `pants help-advanced clojure-test-runner`) are added to `[jvm].global_options`. Each element
+  of the list is one option. `-Xmx` is not accepted in either: the heap is set by
+  `[GLOBAL].process_per_child_memory_usage`.
+- **Environment.** `extra_env_vars` on a target, and `[test].extra_env_vars`.
+- **Arguments after `--`.** `pants test path:: -- args` does nothing with `args` for Clojure
+  tests: there is nowhere for them to go.
+- **Debugging.** `pants test --debug path/to/file_test.clj` runs the one file in the
+  foreground with `[jvm].debug_args`, for a debugger to attach to.
+
+A test file that runs no tests fails. A file whose tests are all commented out, or a file of
+helpers that a `clojure_tests` target took for tests, would otherwise pass without testing
+anything. Leave a helper file out of the test target, and give it to a `clojure_sources` target
+for the tests to depend on. Where a test file is right to run nothing (its tests are for
+ClojureScript, or a fixture leaves them out when there is no database to run them against),
+say so:
+
+```python
+clojure_tests(
+    name="tests",
+    overrides={"browser_only_test.cljc": {"allow_no_tests": True}},
 )
 ```
 
@@ -208,6 +284,37 @@ window, defeating the point of the feature.
 
 Slot count is governed by `[GLOBAL].process_execution_local_parallelism`.
 
+#### Test reports (JUnit XML)
+
+`pants test --test-report ::` (or `[test].report = true` in `pants.toml`) writes one JUnit XML
+report for each test file, under `dist/test/reports` unless `[test].report_dir` says otherwise.
+For `src/app/core_test.clj`, of a `clojure_tests(name="tests")` in `src/app`:
+
+```
+dist/test/reports/
+  src.app.core_test.clj.tests/TEST-app.core-test.xml
+```
+
+Each test target has a directory of its own, named after its address, so a file that is run
+under two resolves has two reports. Point your CI system's test report collector at
+`dist/test/reports/**/*.xml`.
+
+In a report:
+
+- The `<testsuite>` is the namespace, with `tests`, `failures`, `errors` and `time` (seconds, to
+  the millisecond, loading the namespace included).
+- Each `deftest` is a `<testcase>`. Every assertion of it that failed is a `<failure>`, and an
+  exception that it threw is an `<error>`, each with the text that the console shows for it.
+- `tests`, `failures` and `errors` count test cases, as JUnit reports do. The console counts
+  assertions, so a `deftest` with two failed assertions is "2 failures" there and one failed
+  test case here. A test case with both a failure and an error is counted as an error.
+- A run that `clojure.test` could not finish still has a report: a fixture that threw, or a
+  namespace that did not load, is a test case of its own with the exception as its `<error>`.
+  So is a test file with no namespace, and so is anything reported outside a `deftest`, such as
+  a failed assertion in a fixture. A JVM that died or timed out leaves no report.
+
+What `pants test` prints, and how it exits, is the same with reports on or off.
+
 ### `clojure_deploy_jar`
 
 An executable uberjar with AOT compilation.
@@ -231,11 +338,14 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
   (println "Hello, World!"))
 ```
 
+The JAR is compiled without direct linking. Set `direct_linking=True` on the target to compile
+with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what that changes.
+
 ## Goals
 
 | Goal | Command | Description |
 |------|---------|-------------|
-| REPL | `pants repl path/to:target` | Start an interactive nREPL session |
+| REPL | `pants repl --shell=nrepl path/to:target` | Start an nREPL server (`--shell=clojure` or `rebel` for a REPL in the terminal). See [REPL usage](docs/repl-usage.md) |
 | Test | `pants test ::` | Run clojure.test tests |
 | Lint | `pants lint ::` | Static analysis with clj-kondo |
 | Format | `pants fmt ::` | Format code with cljfmt |
@@ -245,36 +355,72 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
 
 ## IDE and Tooling Integration
 
-Pants manages your dependencies, source roots, and resolves — but your IDE doesn't know about any of that. The `generate-deps-edn` goal bridges this gap by producing a `deps.edn` file from your Pants project, so you can open it in Cursive, Calva, CIDER, or any tool that understands `deps.edn`.
+Pants manages your dependencies, source roots, and resolves — but your IDE doesn't know about any of that. The `generate-deps-edn` goal bridges this gap by producing a `deps.edn` file from your Pants project, for Cursive, Calva, CIDER, or any tool that understands `deps.edn`. (The file was tried by hand with the Clojure CLI, which those tools start; it has not been tried in the editors themselves.)
 
 ```bash
 pants generate-deps-edn
 ```
 
-The generated `deps.edn` includes:
-- All source paths discovered from your `clojure_sources` targets
-- All Maven dependencies from your Pants lockfile
-- A `:test` alias with your test source paths
-- `:nrepl` and `:rebel` aliases for REPL convenience
-- Maven repository configuration from your `pants.toml`
+The generated `deps.edn` has:
+- The source roots of the resolve's Clojure code, and of the `resources` it depends on
+- The resolve's `jvm_artifact` targets, at the versions of its lockfile
+- A `:test` alias with the source roots of the tests
+- `:nrepl` and `:rebel` aliases that start those REPLs (`clj -M:nrepl`, `clj -M:rebel`)
+- The repositories of `[coursier].repos`, without the user and password of a URL that has them (a token in a URL's query string is kept as it is)
 
-If you have multiple JVM resolves, specify which one to generate for:
+It is not a lockfile: what the declared artifacts depend on is worked out by the Clojure CLI,
+which nearly always agrees with Pants. [docs/generate-deps-edn.md](docs/generate-deps-edn.md)
+has what was measured, and how to check your own.
+
+If you have multiple JVM resolves, say which one to generate for:
 
 ```bash
 pants generate-deps-edn --resolve=java21
 ```
 
-You can also control where the file is written:
+The Clojure CLI only reads a file named `deps.edn`, in the directory it is run in. To keep one
+for each resolve, give each a directory of its own:
 
 ```bash
-pants generate-deps-edn --output-path=deps-java21.edn
+pants generate-deps-edn --resolve=java21 --output-path=ide/java21/deps.edn
 ```
 
-This also works well as an integration point for Clojure tools that aren't directly supported by this plugin but do support `deps.edn` — test runners, documentation generators, static analysis tools, and so on.
+A `deps.edn` that is there already and was not generated by Pants is left alone; pass
+`--overwrite` to replace it.
+
+This is also an integration point for Clojure tools that aren't directly supported by this plugin but do support `deps.edn` — test runners, documentation generators, static analysis tools, and so on.
 
 You'll probably want to add `deps.edn` to your `.gitignore` since it's a generated file.
 
 ## Configuration
+
+### Source roots
+
+Clojure finds the file of a namespace by its path from a source root: `my.app.core` is
+`my/app/core.clj` under one. Pants has to be told where the source roots are, in `pants.toml`,
+and every goal of this backend goes by them: `test`, `check`, `package`, `repl` and
+`generate-deps-edn`.
+
+```toml
+[source]
+# Every directory named `src` or `test` is a source root.
+root_patterns = ["src", "test"]
+```
+
+Unless it is told, Pants takes a directory named `src` for a source root, and not one named
+`test`; code anywhere else is looked up from the root of the repository. What is set here
+replaces that: with the patterns above, a Clojure file that is under no `src` or `test` has no
+source root, and Pants stops with "No source root found". Add `"/"` to the patterns to have
+such files looked up from the root of the repository.
+
+Pants can also take a source root from a marker: with `marker_filenames = ["BUILD"]`, every
+directory that holds a `BUILD` file is one. That fits a repository that keeps its `BUILD`
+files at the top of each source tree (`src/BUILD`, `test/BUILD`) and nowhere below, as this
+one does. A file that sits beside `src`, as `deps.edn` does, is no use as a marker: it marks
+the project directory, and `src` would be taken for part of every namespace.
+
+`pants roots` lists the source roots that Pants has found. When a test or a REPL "could not
+locate" a namespace whose file is there, look here first.
 
 ### Tool versions
 
@@ -291,7 +437,73 @@ version = "0.16.2"
 version = "1.4.0"
 ```
 
-### Skip linting/formatting per target
+clj-kondo and cljfmt are downloaded as binaries, and Pants checks each download against a
+checksum it knows. A version other than the plugin's default therefore also needs
+`known_versions` under the same heading, with one line for each platform you build on
+(`pants help-advanced clj-kondo` shows the form of a line and the ones the plugin knows).
+
+tools.build, which builds deploy jars, is made of some sixty JARs, and the plugin comes with a
+lockfile that names each of them with its checksum. Another version of it needs a lockfile of
+its own, which you generate once and commit:
+
+```toml
+[clojure-tools-build]
+version = "0.10.9"
+lockfile = "locks/clojure-tools-build.lock"
+```
+
+```bash
+pants generate-lockfiles --resolve=clojure-tools-build
+```
+
+With `version` set to anything but the default and no `lockfile`, building a deploy jar stops
+and says this.
+
+Rebel Readline, the REPL of `pants repl --shell=rebel`, is the same: seventeen JARs, a lockfile
+that comes with the plugin, and for another version a lockfile of your own
+(`[rebel-repl].version`, `[rebel-repl].lockfile`, and
+`pants generate-lockfiles --resolve=rebel-repl`).
+
+### Linting with clj-kondo
+
+`pants lint` runs clj-kondo on your Clojure files. Before it lints, it has clj-kondo analyse
+the JARs of the resolve and then all of the resolve's first-party Clojure code, so that a call
+into another namespace is checked against that namespace: the number of arguments, whether the
+var exists, whether it is private. Libraries that ship clj-kondo configuration for their macros
+(under `clj-kondo.exports/` in the JAR) have it applied without your copying it anywhere.
+
+What a file is told about other namespaces comes from their source as it is now, and from
+nothing kept between runs, so `pants lint path/to/file.clj` and `pants lint ::` say the same
+about a file.
+
+Your own configuration is the repository's `.clj-kondo/` directory: `config.edn`, hooks, and
+any library configuration that is there (`.clj-kondo/imports/<org>/<lib>/`), which is used in
+place of what the library ships. Editors and clojure-lsp write library configuration into that
+directory by themselves, so either commit it or put it in `.gitignore`: what is there on one
+machine and not on another makes the two lint differently. A configuration in your home
+directory (`~/.config/clj-kondo`) is not read. **Pants does not see `.clj-kondo/` unless you
+un-ignore it**, because it ignores every directory whose name starts with a dot:
+
+```toml
+[GLOBAL]
+pants_ignore.add = ["!/.clj-kondo/"]
+```
+
+To lint without any knowledge of third-party dependencies:
+
+```toml
+[clj-kondo]
+use_classpath = false
+```
+
+### Formatting with cljfmt
+
+`pants fmt` and `pants lint` run cljfmt with the configuration file at the root of the
+repository, if there is one: `.cljfmt.edn`, or else `cljfmt.edn`. It applies to every file. A
+config file in a subdirectory is not used, nor is one outside the repository; and a config
+written as code (`.cljfmt.clj`, `cljfmt.clj`) is not read by the cljfmt binary that Pants runs.
+
+### Skip linting/formatting/checking per target
 
 ```python
 clojure_source(
@@ -301,6 +513,68 @@ clojure_source(
     skip_clj_kondo=True,
 )
 ```
+
+`pants check` loads each Clojure file, which runs its top-level forms. Set `skip_clojure_check=True`
+on a file that must not be run that way, such as a script that starts a server or exits when loaded:
+
+```python
+clojure_source(
+    name="serve",
+    source="serve.clj",
+    skip_clojure_check=True,
+)
+```
+
+All three fields can also be set on `clojure_sources` and `clojure_tests`, where they apply to
+every file the target generates. To set one for a single file of such a target, use `overrides`,
+which takes any field of the generated targets (`dependencies`, `jdk`, and for tests `timeout`
+and `extra_env_vars` as well):
+
+```python
+clojure_sources(
+    overrides={
+        "generated.clj": {"skip_cljfmt": True, "skip_clj_kondo": True},
+        "serve.clj": {"skip_clojure_check": True},
+    },
+)
+
+clojure_tests(
+    name="tests",
+    overrides={"slow_test.clj": {"timeout": 600}},
+)
+```
+
+To keep a file that hangs when loaded from stopping `pants check`, set a time limit. A target
+that has not finished loading by then is stopped and reported as a failed check. The time
+includes starting the JVM:
+
+```toml
+[clojure-check]
+timeout = 120  # seconds; there is no limit by default
+```
+
+Building a `clojure_deploy_jar` has a limit of its own, ten minutes unless changed:
+
+```toml
+[clojure-tools-build]
+timeout = 1800  # seconds; the default is 600
+```
+
+Two JVMs build a deploy jar, and each has its own options:
+
+```toml
+[clojure-tools-build]
+# The JVM that compiles your application ahead of time. tools.build starts it, and Pants sets
+# no heap for it: -Xmx here is what does. Without it the JVM takes a quarter of the machine's
+# memory. (Clojure's compiler options are not set here: a -Dclojure.compiler... property is not
+# looked at. For direct linking, see the direct_linking field.)
+compile_jvm_options = ["-Xmx4g"]
+# The JVM that runs tools.build itself and puts the jar together. Pants starts it and sets its
+# heap ([GLOBAL].process_per_child_memory_usage), so -Xmx is not accepted here.
+jvm_options = ["-Dsome.property=value"]
+```
+
+Both get `[jvm].global_options` as well. `pants help-advanced clojure-tools-build` lists them.
 
 ## System Requirements
 
@@ -315,6 +589,19 @@ clojure_source(
   - Alpine: `apk add zip unzip`
 
 ## Known Issues
+
+### Pants sits in a Coursier download and never finishes
+
+Pants downloads JARs with [Coursier](https://get-coursier.io/). Where something on the machine
+or the network stops Coursier from reaching a repository, it has been seen to wait without
+end and without an error: Pants shows `Long running tasks` with ``Running `coursier fetch`
+against ...`` (resolving, as `generate-lockfiles` does) or `Fetching with coursier: ...`
+(downloading the JARs of a lockfile) for as long as you let it. This was met with a firewall
+that has rules for each application (Little Snitch) and none yet for Coursier. `curl` to the
+same URL working proves nothing: it is another program. Allow the Coursier binary, which Pants
+runs under the name it downloads it by (`cs-aarch64-apple-darwin`, `cs-x86_64-pc-linux` and
+so on), to reach the repositories in `[coursier].repos`. Once a JAR has been downloaded it is
+not fetched again.
 
 ### Coursier drops transitive dependencies
 
@@ -368,12 +655,13 @@ Load the plugin directly from source with no build step. In the consuming projec
 [GLOBAL]
 pythonpath = ["/path/to/pants-backend-clojure/pants-plugins"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
 ```
 
-Changes are picked up immediately — no rebuild needed. Note that this does not test packaging or dependency metadata.
+No rebuild is needed, but a running Pants daemon keeps the plugin code it started with: after
+changing the plugin, restart the consuming project's daemon or run its commands with
+`--no-pantsd`, or the old code answers. This way of loading does not test packaging or dependency metadata.
 
 ### Full validation: local wheel
 
@@ -390,10 +678,8 @@ Then in the consuming project's `pants.toml`:
 [GLOBAL]
 plugins = ["pants-backend-clojure==0.3.0"]
 backend_packages = [
-    "pants.backend.experimental.java",
     "pants_backend_clojure",
 ]
-plugins_force_resolve = true  # re-resolves on every run; remove when done
 
 [python-repos]
 find_links = [
@@ -401,7 +687,21 @@ find_links = [
 ]
 ```
 
-Rebuild the wheel after each change and Pants will pick it up automatically.
+After rebuilding the wheel, run Pants once with `--no-pantsd --no-local-cache` in the consuming
+project. Pants remembers the plugins it has resolved by their requirement
+(`pants-backend-clojure==0.3.0`), not by what is in the wheel, so a wheel rebuilt under the
+same version is otherwise not installed again (`[GLOBAL].plugins_force_resolve` does not
+change that).
+
+## Guides
+
+- [REPL usage](docs/repl-usage.md): the three shells, what a REPL can load, nREPL and editors
+- [Generating a deps.edn](docs/generate-deps-edn.md): for editors and the Clojure CLI
+- [Third-party dependencies](docs/THIRD_PARTY_DEPENDENCIES.md): how a `require` finds its `jvm_artifact`, and `packages=`
+- [AOT compilation](docs/aot_compilation.md): what a deploy jar compiles, `:gen-class`, direct linking
+- [Provided dependencies](docs/provided_dependencies.md): what `provided` leaves out of a jar
+- [JDKs and resolves](docs/jdk_and_resolves.md): why a resolve does not choose a JDK, and nailgun on JDKs after 17
+- [Uberjars compared](docs/uberjar_comparison.md): how these jars differ from Leiningen's and from tools.build used by hand
 
 ## Example Projects
 

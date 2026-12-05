@@ -8,10 +8,8 @@ from the CoarsenedTarget graph used by the classpath resolver.
 
 from __future__ import annotations
 
-import io
 import itertools
 import shlex
-import zipfile
 from dataclasses import dataclass
 from itertools import chain
 from pathlib import Path
@@ -20,15 +18,9 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import (
-    config_files,
-    external_tool,
-    source_files,
-    stripped_source_files,
-    system_binaries,
-)
+from pants.core.util_rules import external_tool
 from pants.core.util_rules.system_binaries import BashBinary, TouchBinary, ZipBinary
-from pants.engine.fs import CreateDigest, DigestContents, FileContent, MergeDigests
+from pants.engine.fs import CreateDigest, FileContent, MergeDigests
 from pants.engine.intrinsics import create_digest, merge_digests
 from pants.engine.process import Process, execute_process_or_raise
 from pants.engine.rules import QueryRule, implicitly, rule
@@ -41,7 +33,7 @@ from pants.engine.target import (
     Target,
 )
 from pants.engine.unions import UnionRule
-from pants.jvm import classpath, compile, jvm_common, non_jvm_dependencies
+from pants.jvm import compile
 from pants.jvm.compile import (
     ClasspathDependenciesRequest,
     ClasspathEntry,
@@ -52,15 +44,11 @@ from pants.jvm.compile import (
     FallibleClasspathEntry,
     compile_classpath_entries,
 )
-from pants.jvm.goals import lockfile
-from pants.jvm.resolve import coursier_fetch, jvm_tool
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
+from pants.jvm.resolve import jvm_tool
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants.util.logging import LogLevel
-from pants_backend_clojure import compile_clj
 from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
 from pants_backend_clojure.goals.package import rules as package_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
@@ -72,11 +60,10 @@ from pants_backend_clojure.target_types import (
     ClojureDeployJarTarget,
     ClojureSourceTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
 from pants_backend_clojure.tools_build_uberjar import (
     rules as tools_build_uberjar_rules,
 )
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, open_built_jar
 
 # ---------------------------------------------------------------------------
 # Mock custom ClasspathEntryRequest target (simulates tailwind_css, etc.)
@@ -141,6 +128,7 @@ async def compile_mock_asset(
 
     target = request.component.representative
     output_path = target[MockAssetOutputPathField].value
+    assert output_path is not None
 
     # Create a simple output file (simulates CSS compilation etc.)
     content_digest = await create_digest(CreateDigest([FileContent(output_path, b"/* compiled asset */\n")]))
@@ -205,7 +193,6 @@ _JVM_RESOLVES = {"java17": "locks/jvm/java17.lock.jsonc"}
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     return RuleRunner(
-        preserve_tmpdirs=True,
         target_types=[
             ClojureSourceTarget,
             ClojureDeployJarTarget,
@@ -213,26 +200,14 @@ def rule_runner() -> RuleRunner:
             MockAssetTarget,
         ],
         rules=[
+            *JVM_BASE_RULES,
             *package_rules(),
             *tools_build_rules(),
             *tools_build_uberjar_rules(),
             *namespace_analysis_rules(),
             *provided_dependencies_rules(),
-            *classpath.rules(),
-            *compile_clj.rules(),
-            *config_files.rules(),
-            *coursier_fetch.rules(),
-            *coursier_setup_rules(),
             *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
             *jvm_tool.rules(),
-            *lockfile.rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *stripped_source_files.rules(),
-            *system_binaries.rules(),
-            *target_types_rules(),
             *mock_asset_rules(),
             QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
         ],
@@ -313,17 +288,7 @@ def test_deploy_jar_includes_custom_classpath_entry_target(
     assert len(result.artifacts) == 1
 
     # Extract JAR and verify the mock asset output is present
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_path = result.artifacts[0].relpath
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR at {jar_path}"
-
-    with zipfile.ZipFile(io.BytesIO(jar_content), "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = set(jar.namelist())
 
     assert "app/style.css" in entries, (
@@ -373,7 +338,7 @@ def test_deploy_jar_without_custom_target_still_works(
     result = rule_runner.request(BuiltPackage, [field_set])
 
     assert len(result.artifacts) == 1
-    assert result.artifacts[0].relpath.endswith(".jar")
+    assert (result.artifacts[0].relpath or "").endswith(".jar")
 
 
 def test_source_only_deploy_jar_includes_custom_classpath_entry_target(
@@ -433,17 +398,7 @@ def test_source_only_deploy_jar_includes_custom_classpath_entry_target(
     assert len(result.artifacts) == 1
 
     # Extract JAR and verify contents
-    jar_digest_contents = rule_runner.request(DigestContents, [result.digest])
-    jar_path = result.artifacts[0].relpath
-    jar_content = None
-    for file_content in jar_digest_contents:
-        if file_content.path == jar_path:
-            jar_content = file_content.content
-            break
-
-    assert jar_content is not None, f"Could not find JAR at {jar_path}"
-
-    with zipfile.ZipFile(io.BytesIO(jar_content), "r") as jar:
+    with open_built_jar(rule_runner, result) as jar:
         entries = set(jar.namelist())
 
     assert "app/style.css" in entries, (

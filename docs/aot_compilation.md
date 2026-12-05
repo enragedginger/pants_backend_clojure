@@ -52,34 +52,87 @@ The manifest will use `com.example.MyApp` as the Main-Class, and this class will
 - Integration with Java tools that expect specific class names
 - Multi-main-class JARs where each entry point needs a distinct class name
 
-**Format requirements:**
-- The `:gen-class :name` declaration should be on a single line for proper detection
-- Multi-line gen-class forms with complex options are supported, but ensure `:name` appears early
+The `:gen-class` is read from the source as Clojure reads it, so it can be laid out in any way,
+with the options in any order and with metadata on the names.
+
+## What Is Checked About the Main Namespace
+
+After the main namespace has compiled, its `:gen-class` is read to find the class for the
+manifest's `Main-Class`, and that class is checked. Each of these stops the build, with a
+message that names the namespace and says what to change:
+
+- **The namespace has no `:gen-class`.** Compiling it makes no class to start. A `:gen-class`
+  in a comment or in a `(comment ...)` form does not count. A top-level `(gen-class :name ...)`
+  form does, in place of the `ns` clause.
+- **The namespace does not define the main function**, and its class could do nothing but be
+  started. The function is `-main`, or `<prefix>main` where the `:gen-class` sets a `:prefix`,
+  and it is looked for in the main namespace, or in the `:impl-ns` where one is given.
+  Started, such a JAR would only stop with `my.app.core/-main not defined`.
+- **The class cannot be found out.** A `gen-class` inside another form (a `when`, a macro
+  call) cannot be read from the source; the build stops unless the class it made is the one a
+  plain `(:gen-class)` would make. And the class that the `:gen-class` names has to be among
+  the compiled classes.
+
+A class that is used some other way than by being started has no `-main` and needs none: a
+handler that a platform calls through an interface, for instance. So where the `:gen-class`
+has `:implements`, `:extends` or `:methods`, a missing main function is a warning and the JAR
+is built. Say so in the source and the warning goes too:
 
 ```clojure
-;; Supported - :name on same line as :gen-class
-(ns my.app.core
-  (:gen-class :name com.example.MyApp :implements [java.io.Serializable]))
-
-;; Also supported - :name on its own line immediately after :gen-class
-(ns my.app.core
+(ns my.lambda.handler
   (:gen-class
-    :name com.example.MyApp))
+    :name my.lambda.Handler
+    :implements [com.amazonaws.services.lambda.runtime.RequestStreamHandler]
+    :main false))
 ```
+
+A top-level `(gen-class ...)` form makes no `main` method unless it says `:main true`; the
+build warns when the class it would start the JAR with has none.
+
+If the source does not compile, the build stops there with the compiler's own message, and
+none of this is reached.
 
 ## Direct Linking
 
-Compilation uses `:direct-linking true` for optimal performance. This:
-- Eliminates var dereferencing overhead at call sites
-- Produces faster startup times
-- Creates smaller class files
+A deploy JAR is compiled **without** direct linking unless you ask for it:
 
-**Trade-off**: With direct linking, runtime var redefinition won't affect already-compiled call sites. If you need dynamic redefinition (e.g., for REPL development patterns in production), mark vars with `^:redef`:
+```python
+clojure_deploy_jar(
+    name="my-app",
+    main="my.app.core",
+    dependencies=[":lib"],
+    direct_linking=True,
+)
+```
+
+With `direct_linking=True` the compile runs with Clojure's `:direct-linking true`. A compiled
+call from one function to another becomes a static call, which is faster and makes smaller
+classes.
+
+**Trade-off**: giving a var a new function at run time (`with-redefs`, `alter-var-root`, an
+instrumentation library) no longer changes what compiled callers call. Vars marked `^:redef`
+or `^:dynamic` are the exception:
 
 ```clojure
 (defn ^:redef my-configurable-fn []
   ...)
 ```
+
+It applies to every namespace compiled into the JAR: your own, and those of libraries that
+ship as source and are compiled along with them. A library that relies on redefining its vars
+can therefore break, which is why the default is off, as it is in Clojure, tools.build and
+Leiningen.
+
+**With `provided`**: a direct-linked call names the class of the function it calls. If that
+function is in a `provided` Clojure namespace, the class is not in the JAR, and the place the
+JAR runs has to supply the namespace compiled, from the same source. Supplied as source, it
+is loaded, but the JAR's compiled code does not find its classes and stops with
+`NoClassDefFoundError`. Pants warns when a JAR is built with `direct_linking=True` and
+`provided` Clojure code that was compiled from source. Without direct linking a provided
+namespace can be supplied either way.
+
+On a source-only JAR (`main="clojure.main"`) nothing is compiled, so the field has no effect,
+and Pants warns if it is set.
 
 ## Source-Only Mode
 
@@ -106,6 +159,82 @@ java -jar my-app-source-only.jar -m my.actual.namespace
 **Trade-offs:**
 - Slower startup (10-30+ seconds for compilation at runtime)
 - Must remember the `-m namespace` invocation
+
+A source-only JAR is put together by the same tools.build step as a compiled one, without the
+compile. So what several dependencies have a file for is merged in the same way: service
+registrations under `META-INF/services`, `data_readers.clj`, notices and licence files. Classes
+for newer JVMs under `META-INF/versions` are kept and the manifest is marked `Multi-Release`.
+`provided` leaves things out by the same rule in both modes, and the order of precedence
+described next is the same in both. The manifest has `Main-Class: clojure.main` and
+`X-Source-Only: true`.
+
+## When Several Things Ship the Same File
+
+A deploy JAR is one classpath root made out of many. When your code and a library, or two
+libraries, have a file at the same path, one copy goes into the JAR. Which one is fixed, for
+compiled and source-only JARs alike:
+
+1. **Your Clojure sources and the classes compiled from them** come first.
+2. **JARs built from your other targets** come next: `resources`, Java sources and the like.
+3. **Third-party JARs** come last, in the order of the classpath.
+
+So a first-party file always wins over a library's: your `logback.xml` or `config.edn` over one
+a library ships, and a namespace of yours that deliberately shadows a library's over the
+library's copy.
+
+"The order of the classpath" is the order Pants gives the classpath when it runs the same code
+under `test` or `check`, or under `repl` for that one target: breadth-first from the JAR's `dependencies`, a target's
+dependencies in order of address, and a third-party artifact followed directly by its own
+dependencies from the lockfile. It does not depend on what the JAR files are called, on how
+many there are, or on the file system. If two libraries ship the same file and the wrong one
+wins, the usual fix is to stop depending on one of them; the order is stable, not a tool for
+choosing.
+
+Under `test`, `check` and `repl` your Clojure sources also come first, but the JARs of step 2
+are not moved ahead of third-party JARs there: they sit wherever the classpath order puts
+them. A resource of yours that a library also ships is therefore certain to win in the deploy
+JAR and not certain to win in a test.
+
+Some files are not chosen between but merged, in the same order:
+
+- Service registrations under `META-INF/services` are appended to one another.
+- `data_readers.clj` and `data_readers.cljc` are merged into one map. If two declare the same
+  tag, the first one's reader is kept, so yours beats a library's. (On a classpath of separate
+  JARs, Clojure refuses to start when two files give a tag different readers; in a deploy JAR
+  there is only the one merged file.)
+- `NOTICE`, `COPYRIGHT` and `LICENSE` files, at the root or under `META-INF`, named with no
+  extension or with `.txt` or `.md`, are appended to one another unless the text is the same
+  apart from case. With any other extension the first copy is kept, like any other file.
+
+The licence and notice files of your dependencies are therefore all in the JAR. One case needs
+a change of name. Some libraries have a file `META-INF/LICENSE` and others a directory
+`META-INF/license/`, and a JAR is assembled by unpacking, which cannot hold both on a file
+system that takes those for the same name (macOS, Windows). The directory's files go in as
+they are; the text of the file goes in as `META-INF/LICENSE.txt`, appended to any file of that
+name. The same is done where two libraries name the file differently only in the case of its
+letters (`META-INF/LICENSE` and `META-INF/license`). It is done on every platform, so these
+files come out the same wherever the JAR is built.
+
+The compile uses the same order, so the copy of a namespace that gets compiled is the copy
+that the JAR would load.
+
+## Reproducible JARs
+
+Building the same inputs twice gives JARs with the same files in them, but not the same bytes:
+the entries for your own files, for directories and for the manifest carry the time of the
+build, and the entries are in the order the file system lists them.
+
+Set `[jvm].reproducible_jars` and the JAR is put through the step Pants' own `deploy_jar` uses:
+
+```toml
+[jvm]
+reproducible_jars = true
+```
+
+Every entry then has the same fixed time (1 January 2000) and the entries are sorted, and two
+builds of the same inputs are the same byte for byte. The step also takes `Created-By` out of
+the manifest; `Main-Class`, `Build-Jdk-Spec` and `X-Source-Only` stay. It costs one more pass
+over the JAR, which is why Pants leaves it off by default.
 
 ## How It Works
 
@@ -142,7 +271,7 @@ The plugin uses Clojure's official **tools.build** library to handle AOT compila
 │  │                                                              │   │
 │  │  (b/uber {:basis uber-basis ...})                            │   │
 │  │        │                                                     │   │
-│  │        ▼  reads JARs from uber-basis classpath               │   │
+│  │        ▼  reads the JARs Pants named, in Pants' order        │   │
 │  │  ┌──────────────────────────────────────────────────────┐   │   │
 │  │  │  Packages: classes/ + uber-libs/*.jar → app.jar       │   │   │
 │  │  │  (excludes provided deps from final JAR)              │   │   │
@@ -211,13 +340,36 @@ To see packaging details, run Pants with debug logging:
 pants --level=debug package //path/to:my_deploy_jar
 ```
 
-You'll see messages from tools.build about compilation and packaging progress.
+The output of the tools.build process is then logged: what was compiled, how many JARs went in,
+which class files of provided namespaces were left out, and the `Main-Class`.
+
+### A Build That Fails to Compile, or Never Finishes
+
+When the compile fails, the message ends with the compiler's error and a line such as
+`working dir preserved: __tmp/compile-clj1234`. That directory is inside the sandbox Pants ran
+the build in, which is removed afterwards. To look at it, keep the sandbox:
+
+```bash
+pants --keep-sandboxes=on_failure package //path/to:my_deploy_jar
+```
+
+Compiling a namespace runs its top-level forms, and those of every namespace it requires. One
+that never returns (it starts a server, or waits for input) would hold the build up for ever,
+so a build is stopped after ten minutes. Move such a form into a function that `-main` calls.
+For an application that is simply large, raise the limit:
+
+```toml
+[clojure-tools-build]
+timeout = 1800  # seconds; the default is 600
+```
 
 ## Provided Dependencies
 
 When using `provided` dependencies (dependencies available at runtime but not bundled in the JAR):
 
-1. AOT-compiled classes for provided namespaces are excluded from the JAR
+1. AOT-compiled classes for provided namespaces are excluded from the JAR. That covers your own
+   provided namespaces and the namespaces of provided libraries that ship source, which are
+   compiled along with your code
 2. Provided library JARs are not extracted into the uberjar
 
 See [Provided Dependencies](./provided_dependencies.md) for more information.

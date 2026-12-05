@@ -14,18 +14,18 @@ from pants.engine.target import (
     BoolField,
     FieldSet,
     MultipleSourcesField,
+    OverridesField,
     SingleSourceField,
     SpecialCasedDependencies,
     StringField,
     Target,
     TargetFilesGenerator,
+    generate_file_based_overrides_field_help_message,
     generate_multiple_sources_field_help_message,
 )
 from pants.jvm.target_types import (
     JvmDependenciesField,
     JvmJdkField,
-    JvmMainClassNameField,
-    JvmProvidesTypesField,
     JvmResolveField,
     OutputPathField,
 )
@@ -51,6 +51,17 @@ class SkipCljKondoField(BoolField):
     help = "If true, don't run clj-kondo on this target's code."
 
 
+class SkipClojureCheckField(BoolField):
+    alias = "skip_clojure_check"
+    default = False
+    help = (
+        "If true, don't load this target's code when running `pants check`.\n\n"
+        "`check` loads each file, which runs its top-level forms. Set this on a file that must not "
+        "be run that way: a script that starts a server, waits for input or exits when it is loaded. "
+        "(A namespace that a checked file requires is still loaded, through that file.)"
+    )
+
+
 @dataclass(frozen=True)
 class ClojureFieldSet(FieldSet):
     required_fields = (ClojureSourceField,)
@@ -67,6 +78,10 @@ class CljfmtFieldSet(FieldSet):
     sources: ClojureSourceField
     skip_cljfmt: SkipCljfmtField
 
+    @classmethod
+    def opt_out(cls, tgt: Target) -> bool:
+        return tgt.get(SkipCljfmtField).value
+
 
 @dataclass(frozen=True)
 class CljKondoFieldSet(FieldSet):
@@ -77,6 +92,10 @@ class CljKondoFieldSet(FieldSet):
     sources: ClojureSourceField
     skip_clj_kondo: SkipCljKondoField
     resolve: JvmResolveField
+
+    @classmethod
+    def opt_out(cls, tgt: Target) -> bool:
+        return tgt.get(SkipCljKondoField).value
 
 
 @dataclass(frozen=True)
@@ -99,11 +118,10 @@ class ClojureSourceTarget(Target):
         JvmDependenciesField,
         ClojureSourceField,
         JvmResolveField,
-        JvmMainClassNameField,
-        JvmProvidesTypesField,
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "A single Clojure source file containing application or library code."
 
@@ -112,13 +130,25 @@ class ClojureSourcesGeneratorSourcesField(ClojureGeneratorSourcesField):
     default = (
         "*.clj",
         "*.cljc",
-        # Exclude test files by default
+        # Test files, which `clojure_tests` takes by default, are left out. A Clojure test
+        # namespace ends in `-test`; a file named `test_*` is usually a helper, and is a source.
         "!*_test.clj",
         "!*_test.cljc",
-        "!test_*.clj",
-        "!test_*.cljc",
     )
     help = generate_multiple_sources_field_help_message("Example: `sources=['Example.clj', 'New*.clj', '!OldExample.clj']`")
+
+
+class ClojureSourcesOverridesField(OverridesField):
+    help = generate_file_based_overrides_field_help_message(
+        "clojure_sources",
+        """
+        overrides={
+            "generated.clj": {"skip_cljfmt": True, "skip_clj_kondo": True},
+            "serve.clj": {"skip_clojure_check": True},
+            ("legacy_a.clj", "legacy_b.clj"): {"tags": ["legacy"]},
+        }
+        """,
+    )
 
 
 class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
@@ -126,6 +156,7 @@ class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
     core_fields = (
         *COMMON_TARGET_FIELDS,
         ClojureSourcesGeneratorSourcesField,
+        ClojureSourcesOverridesField,
     )
     generated_target_cls = ClojureSourceTarget
     copied_fields = COMMON_TARGET_FIELDS
@@ -134,8 +165,9 @@ class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
         JvmDependenciesField,
         JvmResolveField,
         JvmJdkField,
-        JvmMainClassNameField,
-        JvmProvidesTypesField,
+        SkipCljfmtField,
+        SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "Generate a `clojure_source` target for each file in the `sources` field."
 
@@ -157,6 +189,17 @@ class ClojureTestExtraEnvVarsField(TestExtraEnvVarsField):
     """Extra environment variables for Clojure tests."""
 
 
+class ClojureTestAllowNoTestsField(BoolField):
+    alias = "allow_no_tests"
+    default = False
+    help = (
+        "If true, the file passes when it runs no tests.\n\n"
+        "By default a test file that runs no test and asserts nothing fails: a file whose tests are all "
+        "commented out, or that turns out to hold none, would otherwise pass for the wrong reason. "
+        "A file of helpers is better left out of the test target than allowed here."
+    )
+
+
 class ClojureTestTarget(Target):
     alias = "clojure_test"
     core_fields = (
@@ -165,18 +208,19 @@ class ClojureTestTarget(Target):
         ClojureTestSourceField,
         ClojureTestTimeoutField,
         ClojureTestExtraEnvVarsField,
+        ClojureTestAllowNoTestsField,
         JvmDependenciesField,
         JvmResolveField,
-        JvmProvidesTypesField,
         JvmJdkField,
         SkipCljfmtField,
         SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "A single Clojure test file using clojure.test."
 
 
 class ClojureTestsGeneratorSourcesField(ClojureGeneratorSourcesField):
-    default = ("*_test.clj", "*_test.cljc", "test_*.clj", "test_*.cljc")
+    default = ("*_test.clj", "*_test.cljc")
     help = generate_multiple_sources_field_help_message("Example: `sources=['*_test.clj', '!skip_test.clj']`")
 
 
@@ -192,6 +236,7 @@ class ClojureTestFieldSet(TestFieldSet):
     jdk_version: JvmJdkField
     dependencies: JvmDependenciesField
     extra_env_vars: ClojureTestExtraEnvVarsField
+    allow_no_tests: ClojureTestAllowNoTestsField
     # Pants's `_compute_env_field` (pants.core.environments.rules)
     # iterates the FieldSet's *attributes* looking for an
     # EnvironmentField — adding it to the Target's core_fields only
@@ -208,11 +253,25 @@ class ClojureTestGeneratorFieldSet(FieldSet):
     sources: ClojureTestsGeneratorSourcesField
 
 
+class ClojureTestsOverridesField(OverridesField):
+    help = generate_file_based_overrides_field_help_message(
+        "clojure_tests",
+        """
+        overrides={
+            "slow_test.clj": {"timeout": 600},
+            "db_test.clj": {"extra_env_vars": ["DATABASE_URL"], "dependencies": [":fixtures"]},
+            ("a_test.clj", "b_test.clj"): {"tags": ["integration"]},
+        }
+        """,
+    )
+
+
 class ClojureTestsGeneratorTarget(TargetFilesGenerator):
     alias = "clojure_tests"
     core_fields = (
         *COMMON_TARGET_FIELDS,
         ClojureTestsGeneratorSourcesField,
+        ClojureTestsOverridesField,
     )
     generated_target_cls = ClojureTestTarget
     copied_fields = COMMON_TARGET_FIELDS
@@ -220,10 +279,13 @@ class ClojureTestsGeneratorTarget(TargetFilesGenerator):
         EnvironmentField,
         ClojureTestTimeoutField,
         ClojureTestExtraEnvVarsField,
+        ClojureTestAllowNoTestsField,
         JvmDependenciesField,
         JvmJdkField,
-        JvmProvidesTypesField,
         JvmResolveField,
+        SkipCljfmtField,
+        SkipCljKondoField,
+        SkipClojureCheckField,
     )
     help = "Generate a `clojure_test` target for each file in the `sources` field."
 
@@ -239,8 +301,8 @@ class ClojureMainNamespaceField(StringField):
     help = (
         "Main namespace for the executable JAR. This namespace will be AOT compiled "
         "along with all namespaces it transitively requires.\n\n"
-        "The namespace must include (:gen-class) in its ns declaration and define "
-        "a -main function.\n\n"
+        "The namespace must have (:gen-class) in its ns declaration and, to be started "
+        "with `java -jar`, define a -main function.\n\n"
         "Example:\n"
         "  (ns my.app.core\n"
         "    (:gen-class))\n"
@@ -255,23 +317,22 @@ class ClojureMainNamespaceField(StringField):
 class ClojureProvidedDependenciesField(SpecialCasedDependencies):
     alias = "provided"
     help = (
-        "Dependencies that are 'provided' at runtime and should be excluded from the final JAR.\n\n"
-        "Similar to Maven's 'provided' scope - dependencies in this field will be available "
-        "during AOT compilation, but they (and all their transitive dependencies) will be excluded "
-        "from the packaged JAR.\n\n"
-        "For jvm_artifact targets, this includes Maven transitive dependencies that are resolved "
-        "by Coursier and stored in the lockfile. These transitive dependencies are automatically "
-        "looked up and excluded from the JAR, even if they don't have explicit Pants targets.\n\n"
-        "Matching is based on Maven groupId:artifactId coordinates (version is ignored). "
-        "This means if you mark `org.example:lib:1.0` as provided, any version of "
-        "`org.example:lib` will be excluded, along with all its Maven transitive dependencies.\n\n"
-        "Important: Dependencies listed here MUST also appear in the regular 'dependencies' field. "
-        "The 'provided' field marks which dependencies should be excluded from the JAR, "
-        "while the 'dependencies' field makes them available for compilation and dependency resolution.\n\n"
+        "Dependencies that are 'provided' where the JAR runs, and so are left out of it.\n\n"
+        "The code is compiled against them as usual. The JAR then holds everything that can be reached "
+        "from this target without passing through a provided one: the provided targets themselves, and "
+        "whatever is reachable only through them, are left out. A dependency that the rest of the "
+        "application uses too is kept (the Clojure runtime, for one, which every Clojure target depends on).\n\n"
+        "A `jvm_artifact` named here is left out even if a library that is kept depends on it, as with an "
+        "explicit 'provided' scope in Maven. Its own dependencies in the lockfile go with it unless "
+        "something kept reaches them without passing through a provided artifact. Artifacts are "
+        "matched by group and artifact; the version is ignored.\n\n"
+        "A target named here must be something the JAR would otherwise contain: one this target "
+        "depends on, in `dependencies` or through them, or an artifact that another artifact brings "
+        "in. Otherwise it has no effect, and Pants warns.\n\n"
         "Common use cases:\n"
         "- Servlet APIs or application server libraries that will be provided at runtime\n"
         "- Platform-specific dependencies that are available in the deployment environment\n"
-        "- Large runtime libraries (like Apache Spark) where all transitives should be excluded\n\n"
+        "- Large runtime libraries (like Apache Spark) that the cluster supplies\n\n"
         "Example:\n"
         "  clojure_deploy_jar(\n"
         "      name='webapp',\n"
@@ -279,6 +340,23 @@ class ClojureProvidedDependenciesField(SpecialCasedDependencies):
         "      dependencies=[':servlet-api', ':my-lib'],\n"
         "      provided=[':servlet-api'],  # Container provides this at runtime\n"
         "  )"
+    )
+
+
+class ClojureDirectLinkingField(BoolField):
+    alias = "direct_linking"
+    default = False
+    help = (
+        "Compile the JAR with Clojure's direct linking (`:direct-linking true`).\n\n"
+        "A compiled call from one function to another then becomes a static call, which is faster and makes "
+        "for smaller classes. The price is that giving a var a new function at run time (`with-redefs`, "
+        "`alter-var-root`, an instrumentation library) no longer changes what compiled callers call, except "
+        "for vars marked `^:redef` or `^:dynamic`.\n\n"
+        "It applies to every namespace compiled into the JAR: your own, and those of libraries that ship as "
+        "source. Compiled code also comes to depend on the exact classes of what it calls: a `provided` Clojure "
+        "namespace has to be there compiled, not as source, where the JAR runs.\n\n"
+        "Off by default, as it is in Clojure itself. It has no meaning for a source-only JAR "
+        '(`main="clojure.main"`), where nothing is compiled.'
     )
 
 
@@ -290,6 +368,7 @@ class ClojureDeployJarTarget(Target):
         JvmDependenciesField,
         ClojureMainNamespaceField,
         ClojureProvidedDependenciesField,
+        ClojureDirectLinkingField,
         JvmResolveField,
         JvmJdkField,
         OutputPathField,
@@ -297,10 +376,10 @@ class ClojureDeployJarTarget(Target):
     help = (
         "A Clojure application packaged as an executable JAR (uberjar).\n\n"
         "The main namespace will be AOT compiled along with all its transitive "
-        "dependencies, using direct linking for optimal performance. All dependencies "
-        "are packaged into a single JAR file that can be executed with `java -jar`.\n\n"
-        "The main namespace must include (:gen-class) in its ns declaration and "
-        "define a -main function.\n\n"
+        "dependencies. All dependencies are packaged into a single JAR file that can be "
+        "executed with `java -jar`. Set `direct_linking=True` to compile with direct linking.\n\n"
+        "The main namespace must have (:gen-class) in its ns declaration and, to be "
+        "started with `java -jar`, define a -main function.\n\n"
         "To create a source-only JAR (no AOT compilation), use 'clojure.main' as the "
         "main namespace."
     )

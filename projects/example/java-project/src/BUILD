@@ -17,11 +17,13 @@ jvm_artifact(
 java_sources(
     name="java17",
     resolve="java17",
+    jdk="temurin:17",
     sources=["**/*.java"]
 )
 
 java_sources(
     name="java21",
     resolve="java21",
+    jdk="temurin:21",
     sources=["**/*.java"]
 )

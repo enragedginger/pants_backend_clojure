@@ -2,7 +2,7 @@
 
 ## Overview
 
-Provided dependencies (equivalent to Maven's "provided" scope) are dependencies that are needed during compilation but should be excluded from the final JAR file. This is useful when deploying applications to environments that already provide certain libraries.
+Provided dependencies (the counterpart of Maven's "provided" scope) are dependencies that are needed during compilation but should be excluded from the final JAR file. This is useful when deploying applications to environments that already provide certain libraries.
 
 ## When to Use Provided Dependencies
 
@@ -15,7 +15,8 @@ Use provided dependencies when:
 
 ## Maven Comparison
 
-For users familiar with Maven, Pants' `provided` field is equivalent to Maven's "provided" scope:
+For users familiar with Maven, the `provided` field plays the part of Maven's "provided" scope. What is left out
+of the JAR follows the same idea as Maven's, stated under [What is left out](#what-is-left-out) below:
 
 **Maven**:
 ```xml
@@ -46,82 +47,135 @@ clojure_deploy_jar(
 
 ## How It Works
 
-### Dependency Declaration
+### What is left out
 
-Dependencies marked as provided must appear in **both** fields:
+The JAR holds everything that can be reached from the `clojure_deploy_jar` **without passing through
+a provided target**. The provided targets themselves, and whatever can be reached only through
+them, are left out.
 
-1. `dependencies` - So they're available during compilation and dependency inference
-2. `provided` - To mark them for exclusion from the JAR
+This holds for your Clojure sources, your Java sources, `resources` and `jvm_artifact` targets, and
+for the dependencies that exist only in the lockfile.
 
-**Example**:
+Three examples show what it means.
+
+**A provided target does not take with it what the rest of the application uses.** Every Clojure
+target depends on the Clojure runtime, the provided one included. The application depends on
+Clojure too, so Clojure stays in the JAR:
+
 ```python
 clojure_deploy_jar(
     name="app",
-    main="my.app.core",
-    dependencies=[":handler", ":servlet-api"],  # All deps for compilation
-    provided=[":servlet-api"],                   # Subset to exclude from JAR
+    main="myapp.core",
+    dependencies=[":core"],   # core requires platform.api and other namespaces
+    provided=[":api"],        # platform.api is supplied where the JAR runs
 )
+# In the JAR: myapp.core, everything else it requires, Clojure.
+# Left out:   platform.api, and anything that only platform.api uses.
 ```
 
-### Coordinate-Based Matching
+**An artifact named in `provided` is left out even if a library you keep depends on it.** Naming it
+settles the matter, as an explicit `provided` scope does in Maven. Its own dependencies go with it,
+unless something you keep reaches them some other way:
 
-For `jvm_artifact` targets, matching is based on Maven **groupId:artifactId** (version is ignored). This means if you mark `org.example:lib:1.0` as provided, any version of `org.example:lib` will be excluded from the JAR.
-
-This is particularly useful when:
-- Different transitive dependencies pull in different versions of the same artifact
-- You want to exclude an entire artifact family regardless of version
-
-### Transitive Exclusion
-
-When you mark a dependency as provided, **all of its transitive dependencies are also excluded** from the JAR. This includes:
-
-1. **Pants target graph transitives**: First-party sources and `jvm_artifact` targets that are explicit dependencies of the provided target
-2. **Maven lockfile transitives**: Dependencies that are resolved by Coursier and stored in the lockfile, even if they don't have explicit Pants targets
-
-This is particularly important for large libraries like Apache Spark or Rama that bring in dozens or hundreds of transitive Maven dependencies. Without Maven transitive exclusion, only the direct artifact would be excluded, leaving all its dependencies bundled in the JAR.
-
-**Example - Simple transitive**:
 ```python
-# If servlet-api depends on commons-logging
-jvm_artifact(
-    name="servlet-api",
-    group="javax.servlet",
-    artifact="javax.servlet-api",
-    version="4.0.1",
-    # Has transitive dependency on commons-logging
-)
-
 clojure_deploy_jar(
     name="app",
-    dependencies=[":servlet-api"],
+    main="myapp.core",
+    dependencies=[":core", ":http-library"],   # http-library depends on servlet-api
     provided=[":servlet-api"],
 )
-# Result: Both servlet-api AND commons-logging are excluded from the JAR
+# In the JAR: myapp.core, http-library and its other dependencies.
+# Left out:   servlet-api, and what only servlet-api depends on.
 ```
 
-**Example - Large library with many transitives**:
+**Clojure itself can be provided**, for a JAR that is loaded into a JVM that already has Clojure.
+Every target depends on it, and it is still left out, because it was named:
+
 ```python
-# Guava has many transitive dependencies (jsr305, failureaccess, error_prone_annotations, etc.)
-jvm_artifact(
-    name="guava",
-    group="com.google.guava",
-    artifact="guava",
-    version="31.1-jre",
+clojure_deploy_jar(
+    name="plugin",
+    main="myplugin.core",
+    dependencies=[":core"],
+    provided=["3rdparty/jvm:clojure"],
 )
+# Left out: clojure, spec.alpha and core.specs.alpha, unless a library you keep needs one of
+# the last two itself.
+```
+
+A large library such as Apache Spark or Rama can be provided the same way: its many dependencies in
+the lockfile are left out with it, except the ones a library you keep reaches without passing through
+a provided artifact.
+
+### Where a provided target has to appear
+
+`provided` leaves out things the JAR would otherwise contain, so a provided target has to be
+something the deploy JAR depends on: listed in `dependencies`, or reached through the targets
+listed there (a namespace your code requires, an artifact another artifact depends on). It also has
+to be there for the code to compile against it.
+
+If a target named in `provided` is none of those, it has no effect, and Pants warns:
+
+```
+[WARN] The `provided` field of src/myapp:app names src/other:thing, which the jar would not contain anyway ...
+```
+
+A target generator in `provided` (a `clojure_sources`) stands for every file it generates, and a
+generic `target(...)` stands for the targets it groups.
+
+### Provided targets that are not Clojure
+
+A provided Java target or `resources` target is left out in the same way and by the same rule.
+Pants puts such a target on the classpath as a JAR of its own (the compiled classes of a
+`java_sources`, the files of a `resources`), and it is that JAR which is left out:
+
+```python
+java_sources(name="platform-api")          # src/platform/Api.java, supplied where the JAR runs
 
 clojure_deploy_jar(
     name="app",
-    main="my.app",
-    dependencies=[":guava"],
-    provided=[":guava"],
+    main="myapp.core",
+    dependencies=[":core"],                # core imports platform.Api
+    provided=["src/platform:platform-api"],
 )
-# Result: Guava AND all its Maven transitives (jsr305, failureaccess, etc.) are excluded
-# These transitives are looked up automatically from the lockfile
+# In the JAR: myapp.core and what else it uses.
+# Left out:   platform/Api.class.
 ```
 
-**How it works**:
+Your code is still compiled against a provided target, so it has to be supplied where the JAR
+runs, exactly as a provided library has to be.
 
-The provided dependencies system uses the Coursier lockfile to determine the full transitive closure of Maven dependencies. When Pants generates the lockfile (`pants generate-lockfiles`), Coursier pre-computes the complete list of transitive dependencies for each artifact. The `provided` feature uses this pre-computed closure to exclude all transitive dependencies without needing to traverse the dependency graph at package time.
+A `resources` target can hold Clojure source. If it is provided and your code requires a
+namespace from it, the classes compiled from that namespace are left out with the file.
+
+One file of a `java_sources` or `resources` target can be provided by its own address
+(`src/platform/Api.java`), also when your code depends on the target by its name: the other
+files stay.
+
+Java files that depend on each other are compiled together, into one JAR. If some of them are
+provided and others are kept, that JAR cannot be split: it stays in the deploy JAR whole, and
+Pants warns and names the targets. Provide all of them (naming the `java_sources` target
+does, when they are all files of that one target), or break the cycle.
+
+### Which JAR an artifact is
+
+A provided `jvm_artifact` is found in the lockfile by its **groupId:artifactId**, at whatever
+version the lockfile pins, and the JAR left out is exactly that entry's. An artifact whose name
+only begins the same way is another artifact: providing `org.example:lib` leaves
+`org.example:lib_2.13` alone.
+
+### Lockfiles from older Coursier versions
+
+Coursier 2.1.24 and older, which Pants 2.33 uses unless told otherwise, can write a lockfile in which
+some dependency links are missing. Deciding what to leave out from such a lockfile errs towards
+keeping. A JAR is left out only if it is a provided artifact or under one. From each library you
+keep, the direct links are followed, never through a provided artifact; and where the lockfile's
+full list of a kept library's dependencies holds no provided artifact at all, that whole list is
+kept as well. When `provided` is used with such a lockfile, Pants warns and names it; regenerating
+it with a newer Coursier, pinned as the README's Known Issues shows, is the fix.
+
+The same warning appears for a lockfile that is correct, where a library's POM excludes a
+dependency of one of its own dependencies (`<exclusions>`). Regenerating changes nothing then,
+and the warning can be ignored or silenced with `[GLOBAL].ignore_warnings`.
 
 ### AOT Compilation
 
@@ -130,6 +184,28 @@ Provided dependencies are **available during AOT compilation**. The Pants backen
 1. AOT compilation has access to all dependencies (including provided ones)
 2. The final JAR excludes provided dependencies
 3. Both source files and compiled `.class` files from provided dependencies are excluded
+
+Which compiled classes belong to a provided namespace is worked out after compilation, class by
+class, so providing `a.b` does not touch `a.b-client` or `a.b.impl`. A class with a name of its
+own (`:gen-class :name`, `gen-class`, `gen-interface`) is matched to the namespace whose file
+names it. Two limits: such a class is recognised only where it is named in the `ns` form or in a
+top-level form, not inside `do` or `when` or in what a macro expands to; and the named classes of
+provided JARs (a library's, or a provided `resources` target's) are not recognised at all. A class
+that is not recognised is judged by where its file lies.
+
+A provided library that ships Clojure source (most do) is compiled along with your code, so its
+classes are left out in the same way: the namespaces found in the JARs that are left out count as
+provided. The exception is a namespace that something you keep provides too, because another JAR
+bundles a copy or because you have your own file for it. Your application has that namespace
+whether or not the provided library is there, so its classes stay.
+
+One thing to know when the provided library ships source and the place your JAR runs supplies it
+as source too. Compiled code can refer to a library's classes by name: a `defrecord` that
+implements one of its protocols inline, an `instance?` check, a type hint, an `:import` of one
+of its records. Those classes exist only once the library has been loaded, and compiled code that
+names them fails with `NoClassDefFoundError` if they are not on the classpath as class files.
+Before 0.4.0 the library's compiled classes were left in the JAR by mistake, which hid this.
+Either have the library supplied compiled (as Clojure itself is), or do not provide it.
 
 ## Complete Example: Web Application
 
@@ -270,29 +346,24 @@ jar tf dist/src.myapp/app.jar | grep -i servlet
 
 ## Common Pitfalls
 
-### 1. Forgetting to List in Both Fields
+### 1. Naming a Target the JAR Would Not Contain
 
-❌ **Wrong**:
 ```python
 clojure_deploy_jar(
     name="app",
-    dependencies=[":handler"],  # Missing servlet-api!
-    provided=[":servlet-api"],
+    dependencies=[":handler"],    # nothing here leads to servlet-api
+    provided=[":servlet-api"],    # so this has no effect, and Pants warns
 )
 ```
 
-✅ **Correct**:
-```python
-clojure_deploy_jar(
-    name="app",
-    dependencies=[":handler", ":servlet-api"],  # Listed
-    provided=[":servlet-api"],                   # And marked for exclusion
-)
-```
+If `:handler` imports a servlet class, dependency inference already leads to `:servlet-api` and
+this is fine. If nothing does, add it to `dependencies` so that the code compiles against it.
 
-### 2. Not Understanding Transitive Exclusion
+### 2. Expecting a Shared Dependency to Be Left Out
 
-If `lib-a` depends on `lib-b`, marking `lib-a` as provided also excludes `lib-b`. This is intentional and matches Maven behavior.
+If `lib-a` is provided and depends on `lib-b`, `lib-b` is left out only when nothing you keep
+needs it. If your own code, or a library you keep, also depends on `lib-b`, it stays. To leave it
+out regardless, name it in `provided` too.
 
 ### 3. Using with Runtime-Required Dependencies
 
@@ -314,18 +385,19 @@ If dependencies marked as provided still appear in the JAR:
 
 1. Verify the syntax in `provided` field
 2. Run `pants dependencies src/myapp:app` to check the dependency graph
-3. Check if the dependency is also pulled in transitively by a non-provided dependency
+3. Check whether something you keep also depends on it. A dependency of a provided target stays in the JAR
+   when the rest of the application reaches it some other way; name it in `provided` to leave it out regardless
 
 ### AOT Compilation Fails
 
 If AOT compilation fails with `ClassNotFoundException`:
 
-1. Ensure the provided dependency is in the regular `dependencies` field
+1. Ensure the provided dependency is one the deploy JAR depends on, in `dependencies` or through them
 2. Check that the dependency is correctly resolved in your lockfile
 3. Verify the namespace declarations in your Clojure files
 
 ## See Also
 
-- [Clojure Deploy JAR Documentation](./deploy_jar.md) - General deploy JAR documentation
+- [AOT Compilation and Deploy JARs](./aot_compilation.md) - General deploy JAR documentation
 - [Pants JVM Documentation](https://www.pantsbuild.org/docs/jvm-overview) - Pants JVM support
 - [Maven Dependency Scopes](https://maven.apache.org/guides/introduction/introduction-to-dependency-mechanism.html#dependency-scope) - Maven's "provided" scope
