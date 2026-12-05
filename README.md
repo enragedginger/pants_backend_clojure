@@ -305,6 +305,45 @@ version = "0.16.2"
 version = "1.4.0"
 ```
 
+### Linting with clj-kondo
+
+`pants lint` runs clj-kondo on your Clojure files. Before it lints, it has clj-kondo analyse
+the JARs of the resolve and then all of the resolve's first-party Clojure code, so that a call
+into another namespace is checked against that namespace: the number of arguments, whether the
+var exists, whether it is private. Libraries that ship clj-kondo configuration for their macros
+(under `clj-kondo.exports/` in the JAR) have it applied without your copying it anywhere.
+
+What a file is told about other namespaces comes from their source as it is now, and from
+nothing kept between runs, so `pants lint path/to/file.clj` and `pants lint ::` say the same
+about a file.
+
+Your own configuration is the repository's `.clj-kondo/` directory: `config.edn`, hooks, and
+any library configuration that is there (`.clj-kondo/imports/<org>/<lib>/`), which is used in
+place of what the library ships. Editors and clojure-lsp write library configuration into that
+directory by themselves, so either commit it or put it in `.gitignore`: what is there on one
+machine and not on another makes the two lint differently. A configuration in your home
+directory (`~/.config/clj-kondo`) is not read. **Pants does not see `.clj-kondo/` unless you
+un-ignore it**, because it ignores every directory whose name starts with a dot:
+
+```toml
+[GLOBAL]
+pants_ignore.add = ["!/.clj-kondo/"]
+```
+
+To lint without any knowledge of third-party dependencies:
+
+```toml
+[clj-kondo]
+use_classpath = false
+```
+
+### Formatting with cljfmt
+
+`pants fmt` and `pants lint` run cljfmt with the configuration file at the root of the
+repository, if there is one: `.cljfmt.edn`, or else `cljfmt.edn`. It applies to every file. A
+config file in a subdirectory is not used, nor is one outside the repository; and a config
+written as code (`.cljfmt.clj`, `cljfmt.clj`) is not read by the cljfmt binary that Pants runs.
+
 ### Skip linting/formatting/checking per target
 
 ```python
@@ -328,7 +367,23 @@ clojure_source(
 ```
 
 All three fields can also be set on `clojure_sources` and `clojure_tests`, where they apply to
-every file the target generates.
+every file the target generates. To set one for a single file of such a target, use `overrides`,
+which takes any field of the generated targets (`dependencies`, `jdk`, and for tests `timeout`
+and `extra_env_vars` as well):
+
+```python
+clojure_sources(
+    overrides={
+        "generated.clj": {"skip_cljfmt": True, "skip_clj_kondo": True},
+        "serve.clj": {"skip_clojure_check": True},
+    },
+)
+
+clojure_tests(
+    name="tests",
+    overrides={"slow_test.clj": {"timeout": 600}},
+)
+```
 
 To keep a file that hangs when loaded from stopping `pants check`, set a time limit. A target
 that has not finished loading by then is stopped and reported as a failed check. The time

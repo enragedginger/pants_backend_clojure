@@ -14,11 +14,13 @@ from pants.engine.target import (
     BoolField,
     FieldSet,
     MultipleSourcesField,
+    OverridesField,
     SingleSourceField,
     SpecialCasedDependencies,
     StringField,
     Target,
     TargetFilesGenerator,
+    generate_file_based_overrides_field_help_message,
     generate_multiple_sources_field_help_message,
 )
 from pants.jvm.target_types import (
@@ -137,11 +139,25 @@ class ClojureSourcesGeneratorSourcesField(ClojureGeneratorSourcesField):
     help = generate_multiple_sources_field_help_message("Example: `sources=['Example.clj', 'New*.clj', '!OldExample.clj']`")
 
 
+class ClojureSourcesOverridesField(OverridesField):
+    help = generate_file_based_overrides_field_help_message(
+        "clojure_sources",
+        """
+        overrides={
+            "generated.clj": {"skip_cljfmt": True, "skip_clj_kondo": True},
+            "serve.clj": {"skip_clojure_check": True},
+            ("legacy_a.clj", "legacy_b.clj"): {"tags": ["legacy"]},
+        }
+        """,
+    )
+
+
 class ClojureSourcesGeneratorTarget(TargetFilesGenerator):
     alias = "clojure_sources"
     core_fields = (
         *COMMON_TARGET_FIELDS,
         ClojureSourcesGeneratorSourcesField,
+        ClojureSourcesOverridesField,
     )
     generated_target_cls = ClojureSourceTarget
     copied_fields = COMMON_TARGET_FIELDS
@@ -225,11 +241,25 @@ class ClojureTestGeneratorFieldSet(FieldSet):
     sources: ClojureTestsGeneratorSourcesField
 
 
+class ClojureTestsOverridesField(OverridesField):
+    help = generate_file_based_overrides_field_help_message(
+        "clojure_tests",
+        """
+        overrides={
+            "slow_test.clj": {"timeout": 600},
+            "db_test.clj": {"extra_env_vars": ["DATABASE_URL"], "dependencies": [":fixtures"]},
+            ("a_test.clj", "b_test.clj"): {"tags": ["integration"]},
+        }
+        """,
+    )
+
+
 class ClojureTestsGeneratorTarget(TargetFilesGenerator):
     alias = "clojure_tests"
     core_fields = (
         *COMMON_TARGET_FIELDS,
         ClojureTestsGeneratorSourcesField,
+        ClojureTestsOverridesField,
     )
     generated_target_cls = ClojureTestTarget
     copied_fields = COMMON_TARGET_FIELDS

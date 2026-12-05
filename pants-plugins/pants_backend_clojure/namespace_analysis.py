@@ -15,8 +15,8 @@ from pants.core.util_rules.config_files import ConfigFilesRequest, find_config_f
 from pants.core.util_rules.external_tool import (
     download_external_tool,
 )
-from pants.engine.fs import MergeDigests, Snapshot
-from pants.engine.intrinsics import execute_process, merge_digests
+from pants.engine.fs import CreateDigest, Directory, MergeDigests, Snapshot
+from pants.engine.intrinsics import create_digest, execute_process, merge_digests
 from pants.engine.platform import Platform
 from pants.engine.process import Process
 from pants.engine.rules import collect_rules, implicitly, rule
@@ -24,7 +24,7 @@ from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
-from pants_backend_clojure.subsystems.clj_kondo import CljKondo
+from pants_backend_clojure.subsystems.clj_kondo import CLJ_KONDO_ENV, CljKondo
 from pants_backend_clojure.utils.namespace_parser import provides_namespace
 
 
@@ -129,12 +129,19 @@ async def clojure_namespace_analysis_process(
         ),
     )
 
+    # clj-kondo looks for a `.clj-kondo` directory where it runs, and failing that in every
+    # directory above. One that it finds above, it takes its configuration from and keeps its
+    # cache in, and above the directory this process runs in there is only the machine. So the
+    # process always has a `.clj-kondo` directory of its own, empty if the repository has none.
+    own_config_directory = await create_digest(CreateDigest([Directory(".clj-kondo")]))
+
     # Merge source files, clj-kondo binary, and config files
     input_digest = await merge_digests(
         MergeDigests(
             [
                 request.snapshot.digest,
                 downloaded.digest,
+                own_config_directory,
                 config_files.snapshot.digest,
             ]
         ),
@@ -185,6 +192,8 @@ async def clojure_namespace_analysis_process(
                 " :output {:analysis {:java-class-usages true} :format :json}}",
             ],
             input_digest=input_digest,
+            # Without this a config in the user's home directory could change what is inferred.
+            env=CLJ_KONDO_ENV,
             description=f"Analyze {pluralize(len(request.snapshot.files), 'Clojure file')} with clj-kondo",
             level=LogLevel.DEBUG,
         )

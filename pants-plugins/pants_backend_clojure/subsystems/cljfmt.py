@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from pants.core.util_rules.external_tool import ExternalTool
+from pants.core.util_rules.external_tool import ExternalTool, ExternalToolError
 from pants.engine.platform import Platform
 from pants.option.option_types import ArgsListOption, BoolOption, SkipOption
 
@@ -35,19 +35,20 @@ class Cljfmt(ExternalTool):
     config_discovery = BoolOption(
         default=True,
         help=(
-            "If true, Pants will search for cljfmt config files (.cljfmt.edn, .cljfmt.clj, "
-            "cljfmt.edn, cljfmt.clj) in the project and include them in the formatter sandbox. "
+            "If true, cljfmt runs with the configuration file at the root of the repository: "
+            "`.cljfmt.edn`, or else `cljfmt.edn`. A config written as code (`.cljfmt.clj`, "
+            "`cljfmt.clj`) is not read by the cljfmt binary that Pants runs."
             "\n\n"
-            "cljfmt will search for configuration files in the current directory and parent "
-            "directories, allowing you to have project-wide or directory-specific formatting rules."
+            "Only a file at the root is used, and it applies to every file that is formatted. "
+            "A config file in a subdirectory is not given to cljfmt and has no effect, so there "
+            "are no rules for one directory alone."
             "\n\n"
-            "Note: If using dotfile configs (.cljfmt.edn or .cljfmt.clj), you may need to tell "
-            "Pants to include them by adding the appropriate pattern to `[GLOBAL].pants_ignore.add` "
-            "in your `pants.toml`, since Pants ignores dotfiles by default."
+            "A config file whose name starts with a dot needs nothing in `[GLOBAL].pants_ignore`: "
+            "Pants ignores directories whose names start with a dot, not files."
         ),
     )
 
-    args = ArgsListOption(example="--indents indentation.edn")
+    args = ArgsListOption(example="--sort-ns-references")
 
     def generate_url(self, plat: Platform) -> str:
         """Generate download URL for the cljfmt native binary.
@@ -61,17 +62,20 @@ class Cljfmt(ExternalTool):
         Raises:
             ValueError: If the platform is not supported.
         """
-        # Map Pants platform names to cljfmt release artifact names
+        # Map Pants platform names to cljfmt release artifact names. These are the platforms
+        # cljfmt publishes a binary for; there is none for Intel Macs.
         platform_mapping = {
             "linux_x86_64": "linux-amd64-static",
             "linux_arm64": "linux-aarch64",
-            "macos_x86_64": "darwin-amd64",
             "macos_arm64": "darwin-aarch64",
         }
 
         platform_str = platform_mapping.get(plat.value)
         if not platform_str:
-            raise ValueError(f"Unsupported platform for cljfmt: {plat.value}. Supported platforms: {', '.join(platform_mapping.keys())}")
+            raise ExternalToolError(
+                f"There is no cljfmt binary for the platform {plat.value}: cljfmt publishes one for "
+                f"{', '.join(platform_mapping.keys())}. To leave formatting out on this platform, set `[cljfmt].skip = true`."
+            )
 
         version = self.version
         return f"https://github.com/weavejester/cljfmt/releases/download/{version}/cljfmt-{version}-{platform_str}.tar.gz"

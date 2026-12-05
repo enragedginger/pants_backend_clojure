@@ -1,0 +1,446 @@
+"""Tests for what clj-kondo knows about other namespaces when it lints a file.
+
+clj-kondo checks a call against the function called: how many arguments it takes, whether it
+exists, whether it is private. For that it has to have analysed the namespace the function is
+in. These tests go through the plugin's real partition rule, which builds that knowledge for a
+resolve (from its JARs, then from its first-party sources) before any file is linted.
+"""
+
+from __future__ import annotations
+
+from textwrap import dedent
+
+import pytest
+from pants.core.goals.lint import LintResult
+from pants.core.util_rules import config_files, external_tool, source_files
+from pants.core.util_rules.partitions import Partitions
+from pants.engine.addresses import Address
+from pants.engine.fs import EMPTY_DIGEST
+from pants.engine.rules import QueryRule
+from pants.jvm import classpath, jvm_common, non_jvm_dependencies
+from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
+from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
+from pants.jvm.target_types import JvmArtifactTarget
+from pants.jvm.util_rules import rules as jdk_util_rules
+from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure.goals.lint import CljKondoRequest, clj_kondo_process, libraries_configured_in
+from pants_backend_clojure.goals.lint import rules as lint_rules
+from pants_backend_clojure.target_types import (
+    ClojureSourcesGeneratorTarget,
+    ClojureSourceTarget,
+    ClojureTestTarget,
+)
+from pants_backend_clojure.target_types import rules as target_types_rules
+from tests.clojure_test_fixtures import EMPTY_LOCKFILE, local_jar_artifacts
+
+
+def _rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
+    return RuleRunner(
+        bootstrap_args=bootstrap_args,
+        rules=[
+            *classpath.rules(),
+            *config_files.rules(),
+            *coursier_fetch_rules(),
+            *coursier_setup_rules(),
+            *external_tool.rules(),
+            *jdk_util_rules(),
+            *jvm_common.rules(),
+            *lint_rules(),
+            *non_jvm_dependencies.rules(),
+            *source_files.rules(),
+            *target_types_rules(),
+            QueryRule(Partitions, [CljKondoRequest.PartitionRequest]),
+            QueryRule(LintResult, [CljKondoRequest.Batch]),
+        ],
+        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureTestTarget, JvmArtifactTarget],
+    )
+
+
+@pytest.fixture
+def rule_runner() -> RuleRunner:
+    return _rule_runner()
+
+
+@pytest.fixture
+def rule_runner_that_sees_clj_kondo_config() -> RuleRunner:
+    """Pants ignores directories whose names start with a dot. A repository that has a
+    `.clj-kondo/` directory for Pants to use un-ignores it, as this does."""
+    return _rule_runner(bootstrap_args=("--pants-ignore=+['!/.clj-kondo/']",))
+
+
+def lint(
+    rule_runner: RuleRunner,
+    files: list[str],
+    *,
+    options: tuple[str, ...] = (),
+    one_batch_per_file: bool = False,
+    resolves: dict[str, str] | None = None,
+) -> str:
+    """Lint the Clojure `files` (paths of files under `clojure_sources` targets) and return what clj-kondo printed.
+
+    As `pants lint <files>` would: the partition rule is asked first, and each batch is then
+    linted with what the partition rule made for it. `one_batch_per_file` lints every file in
+    a process of its own, as a small `--lint-batch-size` would.
+    """
+    resolves = resolves or {"jvm-default": "3rdparty/jvm/default.lock"}
+    rule_runner.set_options(
+        [
+            "--backend-packages=pants_backend_clojure",
+            f"--jvm-resolves={resolves!r}",
+            f"--jvm-default-resolve={next(iter(resolves))}",
+            *options,
+        ],
+        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
+    )
+    field_sets = []
+    for path in files:
+        directory, _, name = path.rpartition("/")
+        target = rule_runner.get_target(Address(directory, target_name="src", relative_file_path=name))
+        field_sets.append(CljKondoRequest.field_set_type.create(target))
+    partitions = rule_runner.request(Partitions, [CljKondoRequest.PartitionRequest(tuple(field_sets))])
+    output = []
+    for partition in partitions:
+        batches = [(element,) for element in partition.elements] if one_batch_per_file else [tuple(partition.elements)]
+        for batch in batches:
+            result = rule_runner.request(LintResult, [CljKondoRequest.Batch("", batch, partition_metadata=partition.metadata)])
+            output.append(result.stdout + result.stderr)
+    return "\n".join(output)
+
+
+def findings(output: str) -> list[str]:
+    """The findings in clj-kondo's output, without its closing summary line."""
+    return sorted(line for line in output.splitlines() if ": error: " in line or ": warning: " in line)
+
+
+_SOURCES_BUILD = "clojure_sources(name='src')\n"
+
+# A library with a function of one argument, and an application that calls it with two.
+_LIBRARY = {"lib": {"lib/core.clj": "(ns lib.core)\n\n(defn f [x] x)\n"}}
+_CALLS_LIBRARY_WRONGLY = dedent(
+    """\
+    (ns app.core
+      (:require [lib.core :as l]))
+
+    (defn run []
+      (l/f 1 2))
+    """
+)
+
+
+def test_call_into_a_dependency_is_checked_against_the_dependency(rule_runner: RuleRunner) -> None:
+    """The JAR's namespaces are analysed, so a call with the wrong number of arguments is found."""
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts(_LIBRARY),
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/core.clj": _CALLS_LIBRARY_WRONGLY,
+        }
+    )
+
+    output = lint(rule_runner, ["src/app/core.clj"])
+
+    assert findings(output) == ["src/app/core.clj:5:3: error: lib.core/f is called with 2 args but expects 1"]
+
+
+def test_without_use_classpath_nothing_is_known_about_dependencies(rule_runner: RuleRunner) -> None:
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts(_LIBRARY),
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/core.clj": _CALLS_LIBRARY_WRONGLY,
+        }
+    )
+
+    rule_runner.write_files({"src/app/core.clj": _CALLS_LIBRARY_WRONGLY + "\n(defn other [unused] 1)\n"})
+
+    output = lint(rule_runner, ["src/app/core.clj"], options=("--no-clj-kondo-use-classpath",))
+
+    # The file is linted, as the finding of its own shows. The call into the library is not judged.
+    assert findings(output) == ["src/app/core.clj:7:14: warning: unused binding unused"]
+
+
+def test_each_resolve_is_linted_against_its_own_jars(rule_runner: RuleRunner) -> None:
+    """`lib.core/f` takes one argument in one resolve's library and two in the other's."""
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts(_LIBRARY, resolve="one", directory="3rdparty/one", lockfile="3rdparty/one.lock"),
+            **local_jar_artifacts(
+                {"lib": {"lib/core.clj": "(ns lib.core)\n\n(defn f [x y] x)\n"}},
+                resolve="two",
+                directory="3rdparty/two",
+                lockfile="3rdparty/two.lock",
+            ),
+            "src/one/BUILD": "clojure_sources(name='src', resolve='one')\n",
+            "src/one/core.clj": _CALLS_LIBRARY_WRONGLY.replace("app.core", "one.core"),
+            "src/two/BUILD": "clojure_sources(name='src', resolve='two')\n",
+            "src/two/core.clj": _CALLS_LIBRARY_WRONGLY.replace("app.core", "two.core"),
+        }
+    )
+
+    output = lint(rule_runner, ["src/one/core.clj", "src/two/core.clj"], resolves={"one": "3rdparty/one.lock", "two": "3rdparty/two.lock"})
+
+    assert findings(output) == ["src/one/core.clj:5:3: error: lib.core/f is called with 2 args but expects 1"]
+
+
+# A library whose macro defines a var, with the clj-kondo configuration that says so. A JAR
+# ships such configuration under `clj-kondo.exports/<organisation>/<library>/`.
+_LIBRARY_WITH_A_MACRO = {
+    "macros": {
+        "macros/core.clj": "(ns macros.core)\n\n(defmacro defthing [name value] `(def ~name ~value))\n",
+        "clj-kondo.exports/acme/macros/config.edn": "{:lint-as {macros.core/defthing clojure.core/def}}\n",
+    }
+}
+_USES_THE_MACRO = dedent(
+    """\
+    (ns app.things
+      (:require [macros.core :as m]))
+
+    (m/defthing answer 42)
+
+    (defn double-it []
+      (* 2 answer))
+    """
+)
+# (clj-kondo reports an unresolved symbol where it first meets it, and not again.)
+_WITHOUT_THE_CONFIG = ["src/app/things.clj:4:13: error: Unresolved symbol: answer"]
+
+
+def test_configuration_that_a_library_ships_takes_effect(rule_runner: RuleRunner) -> None:
+    """Without the library's configuration clj-kondo cannot know that `defthing` defines `answer`."""
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts(_LIBRARY_WITH_A_MACRO),
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/things.clj": _USES_THE_MACRO,
+        }
+    )
+
+    assert findings(lint(rule_runner, ["src/app/things.clj"])) == []
+    # And it is the configuration that does it: with no knowledge of dependencies, there is none.
+    assert findings(lint(rule_runner, ["src/app/things.clj"], options=("--no-clj-kondo-use-classpath",))) == _WITHOUT_THE_CONFIG
+
+
+@pytest.mark.parametrize("committed_at", [".clj-kondo/imports/acme/macros", ".clj-kondo/acme/macros"], ids=["imports", "older_layout"])
+def test_configuration_committed_for_a_library_wins_over_what_the_library_ships(
+    rule_runner_that_sees_clj_kondo_config: RuleRunner, committed_at: str
+) -> None:
+    """A repository can commit its own copy of a library's configuration, in either place clj-kondo reads.
+
+    That copy is the one in force, and the library's is not added beside it. Here the committed
+    copy says nothing about `defthing`, so the symbol it defines is unresolved again.
+    """
+    rule_runner = rule_runner_that_sees_clj_kondo_config
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts(_LIBRARY_WITH_A_MACRO),
+            f"{committed_at}/config.edn": "{:linters {:unused-binding {:level :warning}}}\n",
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/things.clj": _USES_THE_MACRO,
+        }
+    )
+
+    assert findings(lint(rule_runner, ["src/app/things.clj"])) == _WITHOUT_THE_CONFIG
+
+
+_A = "(ns app.a)\n\n(defn f [x] x)\n"
+_B_CALLS_A_WRONGLY = "(ns app.b\n  (:require [app.a :as a]))\n\n(defn run []\n  (a/f 1 2))\n"
+_B_FINDING = "src/app/b.clj:5:3: error: app.a/f is called with 2 args but expects 1"
+
+
+def _first_party(extra: dict[str, str] | None = None) -> dict[str, str]:
+    return {
+        "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+        "src/app/BUILD": _SOURCES_BUILD,
+        "src/app/a.clj": _A,
+        "src/app/b.clj": _B_CALLS_A_WRONGLY,
+        **(extra or {}),
+    }
+
+
+def test_call_into_another_first_party_file_is_checked_when_they_are_linted_apart(rule_runner: RuleRunner) -> None:
+    """Pants lints files in batches. Two files in different batches are in different processes."""
+    rule_runner.write_files(_first_party())
+
+    output = lint(rule_runner, ["src/app/a.clj", "src/app/b.clj"], one_batch_per_file=True)
+
+    assert findings(output) == [_B_FINDING]
+
+
+def test_finding_follows_the_other_files_source(rule_runner: RuleRunner) -> None:
+    """Nothing about `app.a` is remembered from one run to the next."""
+    rule_runner.write_files(_first_party())
+    assert findings(lint(rule_runner, ["src/app/b.clj"])) == [_B_FINDING]
+
+    rule_runner.write_files({"src/app/a.clj": "(ns app.a)\n\n(defn f [x y] x)\n"})
+
+    assert findings(lint(rule_runner, ["src/app/b.clj"])) == []
+
+
+def test_file_gets_the_same_findings_alone_as_with_every_other_file(rule_runner: RuleRunner) -> None:
+    """`pants lint b.clj` and `pants lint ::` agree about `b.clj`.
+
+    Every first-party file of the resolve is analysed whatever was asked to be linted, so what
+    a file is told about the namespaces it uses does not depend on what else was on the command
+    line. `c.clj` uses a namespace it does not require, which clj-kondo reports in its own way;
+    that too comes out the same.
+    """
+    rule_runner.write_files(_first_party({"src/app/c.clj": "(ns app.c)\n\n(defn run []\n  (app.a/f 1 2 3))\n"}))
+
+    everything = findings(lint(rule_runner, ["src/app/a.clj", "src/app/b.clj", "src/app/c.clj"]))
+    b_alone = findings(lint(rule_runner, ["src/app/b.clj"]))
+    c_alone = findings(lint(rule_runner, ["src/app/c.clj"]))
+
+    assert b_alone == [_B_FINDING]
+    assert c_alone == ["src/app/c.clj:4:4: warning: Unresolved namespace app.a. Are you missing a require?"]
+    assert everything == sorted(b_alone + c_alone)
+
+
+def test_file_that_cannot_be_read_does_not_stop_the_others_from_being_linted(rule_runner: RuleRunner) -> None:
+    """Every first-party file is analysed before any is linted, a broken one included.
+
+    The broken file's own batch says what is wrong with it. The others are linted as usual,
+    and still against what is known of the files that could be read.
+    """
+    rule_runner.write_files(_first_party({"src/app/broken.clj": "(ns app.broken)\n\n(defn g [x] (\n"}))
+
+    output = lint(rule_runner, ["src/app/a.clj", "src/app/b.clj", "src/app/broken.clj"], one_batch_per_file=True)
+
+    found = findings(output)
+    assert _B_FINDING in found
+    assert any(finding.startswith("src/app/broken.clj:") and "no matching )" in finding for finding in found)
+    assert all(finding.startswith(("src/app/b.clj:", "src/app/broken.clj:")) for finding in found)
+
+
+# A macro that says in its own metadata how clj-kondo is to read it, a file that defines a var
+# with it, and a file that uses that var and one that is not there.
+_MACRO_FILES = {
+    "src/app/macros.clj": dedent(
+        """\
+        (ns app.macros)
+
+        (defmacro defthing
+          {:clj-kondo/lint-as 'clojure.core/def}
+          [name value]
+          `(def ~name ~value))
+        """
+    ),
+    "src/app/uses.clj": "(ns app.uses\n  (:require [app.macros :as m]))\n\n(m/defthing answer 42)\n",
+    "src/app/third.clj": dedent(
+        """\
+        (ns app.third
+          (:require [app.uses :as u]))
+
+        (defn twice [] (* 2 u/answer))
+
+        (defn wrong [] (u/nothing))
+        """
+    ),
+}
+
+
+def test_configuration_in_a_macros_metadata_reaches_the_files_that_use_the_macro(rule_runner: RuleRunner) -> None:
+    """clj-kondo notes such configuration down when it analyses the macro, and applies it from its next run on.
+
+    So the first-party files are analysed a second time when a macro has some. Each file here
+    is then linted in a process of its own: `answer` is known to be defined, in the file that
+    defines it and in the one that uses it, and the var that does not exist is found.
+    """
+    rule_runner.write_files({"3rdparty/jvm/default.lock": EMPTY_LOCKFILE, "src/app/BUILD": _SOURCES_BUILD, **_MACRO_FILES})
+
+    output = lint(rule_runner, list(_MACRO_FILES), one_batch_per_file=True)
+
+    assert findings(output) == ["src/app/third.clj:6:17: warning: Unresolved var: u/nothing"]
+
+
+_USES_THE_LIBRARYS_VAR = dedent(
+    """\
+    (ns app.far
+      (:require [macros.things :as t]))
+
+    (defn twice [] (* 2 t/answer))
+
+    (defn wrong [] (t/nothing))
+    """
+)
+_LIBRARY_FILE_THAT_USES_THE_MACRO = "(ns macros.things\n  (:require [macros.core :refer [defthing]]))\n\n(defthing answer 42)\n"
+
+
+@pytest.mark.parametrize("configured_by", ["exported_config", "macro_metadata"])
+def test_a_librarys_own_use_of_its_macro_is_understood(rule_runner: RuleRunner, configured_by: str) -> None:
+    """The library defines `answer` with its own macro, and the application uses `answer`.
+
+    How the macro is to be read, the library says in one of two ways: in a configuration file
+    it ships, or in the macro's metadata. The second is only applied from the run after the
+    one that analyses the macro, so the JARs are then analysed twice. Either way `answer` is
+    known to exist, and a var that does not exist is found.
+    """
+    if configured_by == "exported_config":
+        library = {**_LIBRARY_WITH_A_MACRO["macros"], "macros/things.clj": _LIBRARY_FILE_THAT_USES_THE_MACRO}
+    else:
+        library = {
+            "macros/core.clj": dedent(
+                """\
+                (ns macros.core)
+
+                (defmacro defthing
+                  {:clj-kondo/lint-as 'clojure.core/def}
+                  [name value]
+                  `(def ~name ~value))
+                """
+            ),
+            "macros/things.clj": _LIBRARY_FILE_THAT_USES_THE_MACRO,
+        }
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts({"macros": library}),
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/far.clj": _USES_THE_LIBRARYS_VAR,
+        }
+    )
+
+    assert findings(lint(rule_runner, ["src/app/far.clj"])) == ["src/app/far.clj:6:17: warning: Unresolved var: t/nothing"]
+
+
+def test_what_a_developers_own_clj_kondo_left_in_the_workspace_is_not_used(rule_runner_that_sees_clj_kondo_config: RuleRunner) -> None:
+    """An editor's clj-kondo keeps its cache, and the configuration it collected from macros, in `.clj-kondo/`.
+
+    Both say what was true when that clj-kondo last ran, on that machine. Here they say
+    nonsense, which would stop clj-kondo or change its findings if it were given them.
+    """
+    rule_runner = rule_runner_that_sees_clj_kondo_config
+    rule_runner.write_files(
+        _first_party(
+            {
+                ".clj-kondo/config.edn": "{}\n",
+                ".clj-kondo/.cache/v1/clj/app.a.transit.json": "this is not a cache entry",
+                ".clj-kondo/inline-configs/app.a.clj/config.edn": "{:linters {:invalid-arity {:level :off}}}\n",
+            }
+        )
+    )
+
+    assert findings(lint(rule_runner, ["src/app/b.clj"])) == [_B_FINDING]
+
+
+def test_libraries_configured_in_a_config_tree() -> None:
+    files = [
+        ".clj-kondo/config.edn",
+        ".clj-kondo/hooks/my_hook.clj",
+        ".clj-kondo/imports/metosin/malli/config.edn",
+        ".clj-kondo/imports/metosin/malli/hooks/malli.clj",
+        ".clj-kondo/nubank/matcher-combinators/config.edn",
+        "src/app/core.clj",
+    ]
+
+    assert libraries_configured_in(files) == {("metosin", "malli"), ("nubank", "matcher-combinators")}
+
+
+def test_clj_kondo_is_kept_from_the_configuration_in_a_home_directory() -> None:
+    """clj-kondo also reads a configuration of the user's own, from their home directory.
+
+    What it reports would then differ from one developer to the next, and from what CI reports,
+    for the same files. It looks first where `XDG_CONFIG_HOME` says, so every process this goal
+    runs sets that, to a directory that is not there.
+    """
+    process = clj_kondo_process(["./clj-kondo", "--lint", "a.clj"], EMPTY_DIGEST, "lint")
+
+    assert dict(process.env) == {"XDG_CONFIG_HOME": "__no_clj_kondo_config_home"}
