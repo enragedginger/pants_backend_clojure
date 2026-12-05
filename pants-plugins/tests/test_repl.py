@@ -1022,8 +1022,15 @@ def _two_project_repl(
 
     write_clojure_project(rule_runner, {**project("a", jdk_of_a), **project("z", jdk_of_z)})
     rule_runner.set_options(
-        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
-        [f"--jvm-resolves={repr(JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default", "--source-marker-filenames=['BUILD']", *extra_args],
+        [
+            f"--jvm-resolves={repr(JVM_RESOLVES)}",
+            "--jvm-default-resolve=jvm-default",
+            # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
+            "--source-marker-filenames=['BUILD']",
+            # Where preparing the missing JDK does not fail, the nREPL and Rebel jars are fetched too.
+            _CLOJARS,
+            *extra_args,
+        ],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
     return {name: rule_runner.get_target(Address(name, target_name="lib")) for name in ("a", "z")}
