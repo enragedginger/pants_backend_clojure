@@ -42,13 +42,13 @@ Every source target belongs to one or more resolves. Suppose you have some commo
 This is all wonderful and I've felt for awhile now that it was the missing piece for large Clojure projects. So I went out and built it.
 I'm using it now. I'm incredibly happy with the results.
 
-Both first party and third party dependency inference work. After you run `pants generate-lockfiles`, Pants automatically analyzes the JARs in your lockfiles and infers third-party Clojure dependencies — no extra steps needed.
+Both first party and third party dependency inference work. After you run `pants generate-lockfiles`, Pants automatically analyzes the JARs of your `jvm_artifact` targets and infers third-party Clojure dependencies — no extra steps needed.
 
 Anyhow, back to your regularly scheduled AI generated readme doc:
 
 ## Features
 
-- **Dependency Inference**: Automatically discovers dependencies from `require` and `import` forms
+- **Dependency Inference**: Automatically discovers dependencies from `require` and `import` forms, and from Java classes used by their full name
 - **REPL**: Interactive development with nREPL support and rebel-readline
 - **Testing**: Run tests with `clojure.test` via `pants test`
 - **Linting**: Static analysis with [clj-kondo](https://github.com/clj-kondo/clj-kondo)
@@ -159,6 +159,17 @@ clojure_sources(
     resolve="jvm-default",
 )
 ```
+
+The dependencies of a `.cljc` file are those Clojure on the JVM would load. Anything inside
+a `#?(:cljs ...)` branch (requires, imports, `:require-macros`) is not a dependency. The same
+holds for `.cljc` files in `clojure_test` targets. `.cljs` files are not accepted in `sources`.
+
+Requires and imports inside a `(comment ...)` block are not dependencies either, whether or
+not your clj-kondo config sets `:skip-comments`. A dev tool that a comment block loads is
+therefore not on the classpath unless something depends on it. To have it in `pants repl`,
+depend on it from a target that no `clojure_deploy_jar` depends on, such as a `clojure_source`
+for a `dev/user.clj`: by default the REPL loads every source in the resolve. Listing the tool in
+the `dependencies` of application code would put it in your deploy jars.
 
 ### `clojure_test` / `clojure_tests`
 
@@ -291,7 +302,7 @@ version = "0.16.2"
 version = "1.4.0"
 ```
 
-### Skip linting/formatting per target
+### Skip linting/formatting/checking per target
 
 ```python
 clojure_source(
@@ -300,6 +311,29 @@ clojure_source(
     skip_cljfmt=True,
     skip_clj_kondo=True,
 )
+```
+
+`pants check` loads each Clojure file, which runs its top-level forms. Set `skip_clojure_check=True`
+on a file that must not be run that way, such as a script that starts a server or exits when loaded:
+
+```python
+clojure_source(
+    name="serve",
+    source="serve.clj",
+    skip_clojure_check=True,
+)
+```
+
+All three fields can also be set on `clojure_sources` and `clojure_tests`, where they apply to
+every file the target generates.
+
+To keep a file that hangs when loaded from stopping `pants check`, set a time limit. A target
+that has not finished loading by then is stopped and reported as a failed check. The time
+includes starting the JVM:
+
+```toml
+[clojure-check]
+timeout = 120  # seconds; there is no limit by default
 ```
 
 ## System Requirements

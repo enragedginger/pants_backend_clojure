@@ -1,7 +1,7 @@
 """Clojure namespace analysis using clj-kondo.
 
 This module provides a Pants rule that uses clj-kondo to analyze Clojure source files
-and extract namespace metadata (namespace name, requires, and imports). It properly
+and extract namespace metadata (namespace name, requires, and Java classes). It properly
 uses the Pants-managed clj-kondo ExternalTool rather than relying on a system-installed
 binary.
 """
@@ -25,6 +25,7 @@ from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
 from pants_backend_clojure.subsystems.clj_kondo import CljKondo
+from pants_backend_clojure.utils.namespace_parser import provides_namespace
 
 
 class ClojureNamespaceAnalysisError(Exception):
@@ -52,25 +53,52 @@ class ClojureNamespaceAnalysisRequest:
     """Request to analyze Clojure source files for namespace metadata.
 
     Uses Snapshot instead of just Digest to preserve file paths in the analysis result.
-    clj-kondo is run in batch mode on all files at once for efficiency.
+    clj-kondo is run once on all the files of the snapshot. A caller that wants each file's
+    analysis cached on its own, as dependency inference does, makes one request per file.
     """
 
     snapshot: Snapshot  # Source files to analyze (includes paths and digest)
 
 
+def _read_by_clojure(entry: dict) -> bool:
+    """Whether an entry of clj-kondo's analysis describes the file as Clojure on the JVM reads it.
+
+    clj-kondo can read a `.cljc` file as Clojure and as ClojureScript, and reports each reading
+    with `"lang": "clj"` or `"lang": "cljs"`: what is inside `#?(:cljs ...)`, a `:require-macros`
+    clause included, appears only with `cljs`, and anything outside a reader conditional appears
+    with both. For a `.clj` file, namespace definitions and usages carry no `lang`, while Java
+    class usages carry `clj`.
+
+    The rule asks clj-kondo for the Clojure reading alone (see the process's `--config`), so
+    this is a second guard: nothing marked for another language is taken for JVM code.
+    """
+    return entry.get("lang", "clj") == "clj"
+
+
 @dataclass(frozen=True)
 class ClojureNamespaceAnalysis:
-    """Result of clj-kondo analysis on Clojure source files.
+    """Result of clj-kondo analysis on Clojure source files, as Clojure on the JVM reads them.
+
+    What a `.cljc` file declares, requires or imports for ClojureScript alone is left out.
 
     All file paths are relative paths matching those in the input Snapshot.
     """
 
-    # Maps file path -> namespace name
+    # Maps file path -> namespace name. One name per file: the one `require` loads the file
+    # for, which is the one declared at a path that matches the file's (see
+    # `provides_namespace`). A file that declares none at its own path gets the first it
+    # declares. A file with no `ns` form has no entry.
     namespaces: FrozenDict[str, str]
+    # Maps file path -> every namespace the file declares with an `ns` form, in file order. A
+    # file with no `ns` form has no entry (`in-ns` is not reported by clj-kondo).
+    namespace_definitions: FrozenDict[str, tuple[str, ...]]
     # Maps file path -> tuple of required namespaces
     requires: FrozenDict[str, tuple[str, ...]]
-    # Maps file path -> tuple of imported Java classes
-    imports: FrozenDict[str, tuple[str, ...]]
+    # Maps file path -> every Java class the file names, whether in an `:import` or by its full
+    # name where it is used (`(org.acme.Thing.)`, `org.acme.Thing/CONSTANT`, a type hint, ...).
+    # Names are as clj-kondo resolves them: `String` is `java.lang.String`, and a nested class
+    # keeps its `$` (`java.util.Map$Entry`). Most are JDK or Clojure classes.
+    java_classes: FrozenDict[str, tuple[str, ...]]
 
 
 @dataclass(frozen=True)
@@ -125,6 +153,26 @@ async def clojure_namespace_analysis_process(
     # code does, and Pants only caches a process that exits 0: with the linters on, the analysis
     # of most files would be recomputed after every pantsd restart and on every CI run. The
     # analysis does not depend on the linters.
+    #
+    # `:cljc {:features [:clj]}` has clj-kondo read `.cljc` files as Clojure only. By default it
+    # reads them as ClojureScript too, and the user's config can make it read them as
+    # ClojureScript alone, which would leave nothing for `_read_by_clojure` to keep. `^:replace`
+    # again, so that the user's list is not merged in.
+    #
+    # `:skip-comments true` leaves `(comment ...)` blocks out: the requires, imports and scratch
+    # `ns` forms in them are REPL material, loaded by nobody, and must not become dependencies
+    # (a profiler required from a comment block would otherwise go into deploy jars). The user
+    # may well set `:skip-comments false` to have comment blocks linted, which says nothing
+    # about dependencies, so this does not follow their config.
+    #
+    # It is set under `:config-in-comment`, not at the top level. clj-kondo decides whether to
+    # skip a comment block from the config in force inside it, which is the config so far with
+    # `:config-in-comment` merged over it. So set there, it beats `:skip-comments false` at the
+    # top of the user's file, under their `:config-in-comment`, and scoped to a namespace
+    # (`:config-in-ns`, or metadata on the `ns` form). Set at the top level it would lose to
+    # the last two. What can still bring comment blocks back is config scoped to a namespace
+    # that itself sets `:config-in-comment {:skip-comments false}`: it is merged after this
+    # config, and nothing here can outrank it.
     return ClojureNamespaceAnalysisProcess(
         Process(
             argv=[
@@ -132,7 +180,9 @@ async def clojure_namespace_analysis_process(
                 "--lint",
                 *request.snapshot.files,
                 "--config",
-                "{:linters ^:replace {} :output {:analysis {:java-class-usages true} :format :json}}",
+                "{:linters ^:replace {} :cljc {:features ^:replace [:clj]}"
+                " :config-in-comment {:skip-comments true}"
+                " :output {:analysis {:java-class-usages true} :format :json}}",
             ],
             input_digest=input_digest,
             description=f"Analyze {pluralize(len(request.snapshot.files), 'Clojure file')} with clj-kondo",
@@ -157,8 +207,9 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
     if not request.snapshot.files:
         return ClojureNamespaceAnalysis(
             namespaces=FrozenDict({}),
+            namespace_definitions=FrozenDict({}),
             requires=FrozenDict({}),
-            imports=FrozenDict({}),
+            java_classes=FrozenDict({}),
         )
 
     analysis_process = await clojure_namespace_analysis_process(request, **implicitly())
@@ -201,27 +252,31 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
 
     # Build result mappings using relative file paths
     namespaces: dict[str, str] = {}
+    definitions: dict[str, dict[str, None]] = {}  # per file, an insertion-ordered set of names
     requires_dict: dict[str, list[str]] = {}
-    imports_dict: dict[str, list[str]] = {}
+    java_classes_dict: dict[str, list[str]] = {}
 
-    for ns_def in analysis.get("namespace-definitions", []):
+    for ns_def in filter(_read_by_clojure, analysis.get("namespace-definitions", [])):
         # clj-kondo returns paths relative to working directory
-        path = ns_def["filename"]
-        namespaces[path] = ns_def["name"]
+        definitions.setdefault(ns_def["filename"], {})[ns_def["name"]] = None
+    for path, names in definitions.items():
+        namespaces[path] = next((name for name in names if provides_namespace(path, name)), next(iter(names)))
 
-    for ns_usage in analysis.get("namespace-usages", []):
+    for ns_usage in filter(_read_by_clojure, analysis.get("namespace-usages", [])):
         path = ns_usage["filename"]
         requires_dict.setdefault(path, []).append(ns_usage["to"])
 
-    for java_usage in analysis.get("java-class-usages", []):
-        if java_usage.get("import"):
-            path = java_usage["filename"]
-            imports_dict.setdefault(path, []).append(java_usage["class"])
+    # Every usage counts, not only those clj-kondo marks as an `:import`: a class used by its
+    # full name needs its provider on the classpath just the same.
+    for java_usage in filter(_read_by_clojure, analysis.get("java-class-usages", [])):
+        path = java_usage["filename"]
+        java_classes_dict.setdefault(path, []).append(java_usage["class"])
 
     return ClojureNamespaceAnalysis(
         namespaces=FrozenDict(namespaces),
+        namespace_definitions=FrozenDict({path: tuple(names) for path, names in definitions.items()}),
         requires=FrozenDict({k: tuple(sorted(set(v))) for k, v in requires_dict.items()}),
-        imports=FrozenDict({k: tuple(sorted(set(v))) for k, v in imports_dict.items()}),
+        java_classes=FrozenDict({k: tuple(sorted(set(v))) for k, v in java_classes_dict.items()}),
     )
 
 

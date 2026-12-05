@@ -1,485 +1,159 @@
-"""Tests for JAR analysis utilities.
+"""Tests for finding the Clojure namespaces a JAR provides."""
 
-This test suite verifies that JAR files can be correctly analyzed to extract
-Clojure namespaces, supporting both source JARs and AOT-compiled JARs.
-"""
+from __future__ import annotations
 
-import tempfile
-import zipfile
-from pathlib import Path
+import pytest
+from pants_backend_clojure.utils.jar_analyzer import namespace_for_jar_entry, namespaces_for_jar_entries
 
-from pants_backend_clojure.utils.jar_analyzer import (
-    analyze_jar_for_namespaces,
-    is_clojure_jar,
-    namespace_from_class_path,
+
+def namespaces_in(entries: dict[str, str] | list[str]) -> tuple[str, ...]:
+    """The namespaces of a jar with these entries. Given as path -> content, the content is ignored."""
+    return namespaces_for_jar_entries(list(entries))
+
+
+# ===== Which entries provide a namespace =====
+
+
+@pytest.mark.parametrize(
+    ("entry", "namespace"),
+    [
+        ("clojure/data/json.clj", "clojure.data.json"),
+        ("medley/core.cljc", "medley.core"),
+        ("clojure/data/json__init.class", "clojure.data.json"),
+        # A dash in a namespace is an underscore in its path. The path is not turned back into a
+        # name: `my_app.core` stands for `my-app.core` and `my_app.core` alike, as it does for
+        # `require`.
+        ("my_app/core.clj", "my_app.core"),
+        ("ring/middleware/anti_forgery__init.class", "ring.middleware.anti_forgery"),
+        # Single-segment namespaces exist: potemkin, java-time, primitive-math, ...
+        ("potemkin.clj", "potemkin"),
+        ("java_time__init.class", "java_time"),
+    ],
 )
-
-# ===== Helper functions for creating test JARs =====
-
-
-def create_test_jar(files: dict[str, str]) -> Path:
-    """Create a temporary JAR file with the given contents.
-
-    Args:
-        files: Dictionary mapping file paths to file contents.
-
-    Returns:
-        Path to the created JAR file.
-    """
-    jar_file = tempfile.NamedTemporaryFile(suffix=".jar", delete=False)
-    jar_path = Path(jar_file.name)
-
-    with zipfile.ZipFile(jar_path, "w") as jar:
-        for path, content in files.items():
-            jar.writestr(path, content)
-
-    return jar_path
+def test_entry_that_provides_a_namespace(entry: str, namespace: str) -> None:
+    assert namespace_for_jar_entry(entry) == namespace
 
 
-# ===== Tests for namespace_from_class_path =====
+@pytest.mark.parametrize(
+    "entry",
+    [
+        # Other classes of an AOT-compiled namespace.
+        "clojure/data/json.class",
+        "clojure/data/json$read_str.class",
+        "clojure/data/json$fn__123.class",
+        "com/example/Utils.class",
+        # Not Clojure, or not Clojure on the JVM.
+        "clojure/data/json.cljs",
+        "some/lib.clje",
+        "README.md",
+        "deps.edn",
+        # Files `require` never loads.
+        "META-INF/leiningen/medley/medley/project.clj",
+        "META-INF/MANIFEST.MF",
+        "project.clj",
+        "data_readers.clj",
+        "data_readers.cljc",
+        # Not a path a namespace can have: a dot or a dash in a segment.
+        "clj-kondo.exports/medley/medley/hooks.clj",
+        "sample.project.clj",
+        "my-app/core.clj",
+        # A directory entry.
+        "clojure/data/",
+    ],
+)
+def test_entry_that_provides_no_namespace(entry: str) -> None:
+    assert namespace_for_jar_entry(entry) is None
 
 
-def test_namespace_from_class_path_init_class():
-    """Test extracting namespace from __init.class files."""
-    # __init.class files are the namespace loaders - these are what we want
-    assert namespace_from_class_path("clojure/data/json__init.class") == "clojure.data.json"
-    assert namespace_from_class_path("com/example/utils__init.class") == "com.example.utils"
+def test_nested_project_or_data_readers_file_is_a_namespace() -> None:
+    """Only the root-level files are special: `lein/project.clj` is the namespace `lein.project`."""
+    assert namespace_for_jar_entry("lein/project.clj") == "lein.project"
+    assert namespace_for_jar_entry("my/data_readers.clj") == "my.data_readers"
 
 
-def test_namespace_from_class_path_demunge_heuristic():
-    """Test that underscores are converted to hyphens (demunge)."""
-    # my_app/core__init.class could be from (ns my-app.core) or (ns my_app.core)
-    # We use the demunge heuristic (underscore -> hyphen) by convention
-    assert namespace_from_class_path("my_app/core__init.class") == "my-app.core"
-    assert namespace_from_class_path("ring/middleware/anti_forgery__init.class") == "ring.middleware.anti-forgery"
+# ===== Whole jars =====
 
 
-def test_namespace_from_class_path_ignores_regular_class():
-    """Test that regular .class files (not __init.class) are ignored."""
-    # Regular namespace classes don't have the __init suffix
-    assert namespace_from_class_path("clojure/data/json.class") is None
-    assert namespace_from_class_path("com/example/Utils.class") is None
-
-
-def test_namespace_from_class_path_ignores_fn():
-    """Test that function classes are ignored."""
-    assert namespace_from_class_path("clojure/data/json$read_str.class") is None
-    assert namespace_from_class_path("clojure/data/json$fn__123.class") is None
-
-
-def test_namespace_from_class_path_non_class():
-    """Test that non-.class files return None."""
-    assert namespace_from_class_path("clojure/data/json.clj") is None
-    assert namespace_from_class_path("README.md") is None
-
-
-# ===== Tests for analyze_jar_for_namespaces with source files =====
-
-
-def test_analyze_jar_with_single_clj_source():
-    """Test analyzing a JAR with a single Clojure source file."""
-    jar_path = create_test_jar({"clojure/data/json.clj": "(ns clojure.data.json)\n\n(defn read-str [s] s)"})
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_multiple_clj_sources():
-    """Test analyzing a JAR with multiple Clojure source files."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.clj": "(ns clojure.data.json)",
-            "clojure/data/json/util.clj": "(ns clojure.data.json.util)",
-            "clojure/data/json/parser.clj": "(ns clojure.data.json.parser)",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should be sorted
-        assert result.namespaces == (
-            "clojure.data.json",
-            "clojure.data.json.parser",
-            "clojure.data.json.util",
-        )
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_cljc_source():
-    """Test analyzing a JAR with .cljc (Clojure/ClojureScript) files."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.cljc": "(ns clojure.data.json)",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_clje_source():
-    """Test analyzing a JAR with .clje files."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.clje": "(ns clojure.data.json)",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_ignores_metainf():
-    """Test that files in META-INF/ are ignored."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.clj": "(ns clojure.data.json)",
-            "META-INF/something.clj": "(ns meta.inf.something)",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should only find the non-META-INF namespace
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_complex_namespace():
-    """Test analyzing namespaces with hyphens (converted to underscores in paths)."""
-    jar_path = create_test_jar(
+def test_source_jar() -> None:
+    assert namespaces_in(
         {
             "clojure/tools/logging.clj": "(ns clojure.tools.logging)",
-            "ring/middleware/anti_forgery.clj": "(ns ring.middleware.anti-forgery)",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        assert result.namespaces == (
-            "clojure.tools.logging",
-            "ring.middleware.anti-forgery",
-        )
-    finally:
-        jar_path.unlink()
-
-
-# ===== Tests for AOT-compiled JARs (class files only) =====
-
-
-def test_analyze_jar_with_aot_compiled_classes():
-    """Test analyzing an AOT-compiled JAR with only .class files."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.class": b"fake class content",
-            "clojure/data/json__init.class": b"fake init class",
-            "clojure/data/json$read_str.class": b"fake function class",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should detect namespace from __init.class file only
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_aot_hyphenated_namespaces():
-    """Test analyzing AOT JARs with hyphenated namespaces (demunge heuristic)."""
-    jar_path = create_test_jar(
-        {
-            "my_app/core__init.class": b"fake init class",
-            "my_app/core.class": b"fake class",
-            "my_app/core$main.class": b"fake function class",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should apply demunge heuristic: underscores -> hyphens
-        assert result.namespaces == ("my-app.core",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_combines_source_and_classes():
-    """Test that both source files and __init.class files are analyzed."""
-    jar_path = create_test_jar(
-        {
-            # Source file with namespace
-            "clojure/data/json.clj": "(ns clojure.data.json)",
-            # AOT-compiled namespace not present as source (e.g., Rama pattern)
-            "com/rpl/rama__init.class": b"fake init class",
-            # Regular class file — should be ignored (no __init suffix)
-            "clojure/data/xml.class": b"fake class",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should find both: source-based and __init.class-based namespaces
-        assert result.namespaces == ("clojure.data.json", "com.rpl.rama")
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_deduplicates_source_and_class():
-    """Test that a namespace found in both source and __init.class is deduplicated."""
-    jar_path = create_test_jar(
-        {
-            # Same namespace in both source and AOT form
-            "clojure/data/json.clj": "(ns clojure.data.json)",
-            "clojure/data/json__init.class": b"fake init class",
-            "clojure/data/json$read_str.class": b"fake function class",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should appear only once
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-# ===== Tests for edge cases =====
-
-
-def test_analyze_empty_jar():
-    """Test analyzing an empty JAR file."""
-    jar_path = create_test_jar({})
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        assert result.namespaces == ()
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_no_clojure_content():
-    """Test analyzing a JAR with no Clojure files (pure Java JAR)."""
-    jar_path = create_test_jar(
-        {
-            "com/example/Util.class": b"fake java class",
-            "META-INF/MANIFEST.MF": "Manifest-Version: 1.0",
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Pure Java JAR - no Clojure namespaces
-        # Only __init.class files are detected, so this should be empty
-        assert result.namespaces == ()
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_invalid_namespace():
-    """Test handling of files with malformed namespace declarations."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.clj": "(ns clojure.data.json)",
-            "invalid.clj": "this is not valid clojure code",
-            "another.clj": "(defn foo [])",  # No namespace declaration
-        }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should only find the valid namespace
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_jar_with_non_utf8():
-    """Test handling of non-UTF8 content."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.clj": "(ns clojure.data.json)",
-        }
-    )
-
-    # Add a file with invalid UTF-8
-    with zipfile.ZipFile(jar_path, "a") as jar:
-        jar.writestr("invalid.clj", b"\xff\xfe invalid bytes")
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should still find the valid namespace, ignoring the invalid file
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_invalid_jar():
-    """Test analyzing a corrupted/invalid JAR file."""
-    # Create a file that's not a valid ZIP/JAR
-    jar_path = Path(tempfile.mktemp(suffix=".jar"))
-    jar_path.write_text("this is not a valid JAR file")
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Should return empty result rather than crashing
-        assert result.namespaces == ()
-    finally:
-        jar_path.unlink()
-
-
-# ===== Tests for is_clojure_jar =====
-
-
-def test_is_clojure_jar_with_source():
-    """Test detecting Clojure JAR by presence of .clj files."""
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.clj": "(ns clojure.data.json)",
-        }
-    )
-
-    try:
-        assert is_clojure_jar(jar_path) is True
-    finally:
-        jar_path.unlink()
-
-
-def test_is_clojure_jar_with_common_namespace():
-    """Test detecting Clojure JAR by common namespace prefixes."""
-    jar_path = create_test_jar(
-        {
-            "clojure/core/async.class": b"fake class",
-        }
-    )
-
-    try:
-        assert is_clojure_jar(jar_path) is True
-    finally:
-        jar_path.unlink()
-
-
-def test_is_not_clojure_jar():
-    """Test that pure Java JARs are not detected as Clojure."""
-    jar_path = create_test_jar(
-        {
-            "com/example/Util.class": b"fake java class",
-            "META-INF/MANIFEST.MF": "Manifest-Version: 1.0",
-        }
-    )
-
-    try:
-        # This might return True since our heuristic isn't perfect
-        # The function is meant to be conservative (false positives OK)
-        result = is_clojure_jar(jar_path)
-        # We accept either result - it's just a heuristic
-        assert isinstance(result, bool)
-    finally:
-        jar_path.unlink()
-
-
-def test_is_clojure_jar_invalid_jar():
-    """Test handling invalid JAR files."""
-    jar_path = Path(tempfile.mktemp(suffix=".jar"))
-    jar_path.write_text("not a jar")
-
-    try:
-        assert is_clojure_jar(jar_path) is False
-    finally:
-        jar_path.unlink()
-
-
-# ===== Integration tests with realistic JARs =====
-
-
-def test_analyze_realistic_source_jar():
-    """Test analyzing a realistic Clojure library JAR (simulated)."""
-    # Simulate a JAR like org.clojure/data.json
-    jar_path = create_test_jar(
-        {
-            "clojure/data/json.clj": """(ns clojure.data.json
-          "JSON parser/generator to/from Clojure data structures."
-          (:require [clojure.string :as str]))
-
-        (defn read-str [s] s)
-        (defn write-str [x] x)
-        """,
+            "clojure/tools/logging/impl.clj": "(ns clojure.tools.logging.impl)",
             "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\n",
-            "META-INF/maven/org.clojure/data.json/pom.properties": "version=2.4.0\n",
         }
-    )
-
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        assert result.namespaces == ("clojure.data.json",)
-    finally:
-        jar_path.unlink()
+    ) == ("clojure.tools.logging", "clojure.tools.logging.impl")
 
 
-def test_analyze_realistic_multi_namespace_jar():
-    """Test analyzing a JAR with multiple namespaces (like core.async)."""
-    # Simulate a JAR like org.clojure/core.async
-    jar_path = create_test_jar(
-        {
-            "clojure/core/async.clj": "(ns clojure.core.async)",
-            "clojure/core/async/impl/protocols.clj": "(ns clojure.core.async.impl.protocols)",
-            "clojure/core/async/impl/channels.clj": "(ns clojure.core.async.impl.channels)",
-            "clojure/core/async/impl/buffers.clj": "(ns clojure.core.async.impl.buffers)",
-            "clojure/core/async/impl/dispatch.clj": "(ns clojure.core.async.impl.dispatch)",
-        }
-    )
+def test_ns_form_with_metadata_before_the_name() -> None:
+    """The clojure-contrib style, which a search of the source text for `(ns name` misses.
 
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        assert result.namespaces == (
-            "clojure.core.async",
-            "clojure.core.async.impl.buffers",
-            "clojure.core.async.impl.channels",
-            "clojure.core.async.impl.dispatch",
-            "clojure.core.async.impl.protocols",
-        )
-    finally:
-        jar_path.unlink()
-
-
-def test_analyze_mixed_jar_aot_namespaces_not_in_source():
-    """Test analyzing a JAR where some namespaces exist only as AOT classes.
-
-    This simulates JARs like Rama where the JAR contains some .clj helper
-    files but the primary namespaces (com.rpl.rama, com.rpl.rama.path) are
-    only available as AOT-compiled __init.class files. Before the fix,
-    the presence of any .clj file would cause __init.class analysis to be
-    skipped entirely, making these namespaces invisible to inference.
+    The text of an entry is not looked at any more, so this and the next two tests give the
+    content only to show what a real jar would hold there.
     """
-    jar_path = create_test_jar(
-        {
-            # A helper .clj source file
-            "com/rpl/rama/helpers.clj": "(ns com.rpl.rama-helpers)",
-            # Primary namespaces only as AOT classes
-            "com/rpl/rama__init.class": b"fake init class",
-            "com/rpl/rama$module__init.class": b"fake class",
-            "com/rpl/rama/path__init.class": b"fake init class",
-            # Function classes — should be ignored
-            "com/rpl/rama$defmodule.class": b"fake fn class",
-            "com/rpl/rama$fn__12345.class": b"fake fn class",
-        }
+    source = (
+        '(ns ^{:author "Stuart Sierra"\n      :doc "JavaScript Object Notation (JSON) parser/generator."}\n'
+        "  clojure.data.json\n  (:refer-clojure :exclude (read)))\n"
     )
 
-    try:
-        result = analyze_jar_for_namespaces(jar_path)
-        # Must find ALL namespaces: source-based AND AOT-based
-        assert "com.rpl.rama-helpers" in result.namespaces  # from .clj
-        assert "com.rpl.rama" in result.namespaces  # from __init.class
-        assert "com.rpl.rama.path" in result.namespaces  # from __init.class
-    finally:
-        jar_path.unlink()
+    assert namespaces_in({"clojure/data/json.clj": source}) == ("clojure.data.json",)
+
+
+def test_ns_form_inside_a_docstring_is_not_a_namespace() -> None:
+    """clojure.core's own docstrings hold examples such as `(ns foo.bar ...)`.
+
+    Its real `ns` form has metadata before the name, so a search of the text for `(ns name`
+    skipped it and found the example instead.
+    """
+    source = (
+        '(ns ^{:doc "The core Clojure language."\n       :author "Rich Hickey"}\n  clojure.core)\n\n'
+        '(defmacro ns\n  "Sets *ns* to the namespace named by name. For example:\n\n(ns foo.bar\n  (:require [clojure.string]))\n"\n'
+        "  [name & references])\n"
+    )
+
+    assert namespaces_in({"clojure/core.clj": source}) == ("clojure.core",)
+
+
+def test_namespace_declared_at_another_path_is_not_provided() -> None:
+    """What a file declares does not matter; `require` loads by path."""
+    assert namespaces_in({"clj-kondo.exports/lib/hooks/core.clj": "(ns hooks.core)", "lib/core.clj": "(ns lib.core)"}) == ("lib.core",)
+
+
+def test_aot_only_jar() -> None:
+    assert namespaces_in(
+        [
+            "my_app/core__init.class",
+            "my_app/core$main.class",
+            "my_app/core$fn__42.class",
+            "my_app/util__init.class",
+            "my_app/Record.class",
+        ]
+    ) == ("my_app.core", "my_app.util")
+
+
+def test_source_and_aot_classes_of_one_namespace_count_once() -> None:
+    assert namespaces_in(["lib/core.clj", "lib/core.cljc", "lib/core__init.class", "lib/aot_only__init.class", "lib/src_only.clj"]) == (
+        "lib.aot_only",
+        "lib.core",
+        "lib.src_only",
+    )
+
+
+def test_root_level_files_that_are_not_namespaces() -> None:
+    assert namespaces_in(
+        {
+            "project.clj": '(defproject medley "1.4.0")',
+            "data_readers.clj": "{foo/bar my.ns/reader}",
+            "data_readers.cljc": "{}",
+            "META-INF/leiningen/medley/medley/project.clj": '(defproject medley "1.4.0")',
+            "medley/core.cljc": "(ns medley.core)",
+            "potemkin.clj": "(ns potemkin)",
+        }
+    ) == ("medley.core", "potemkin")
+
+
+def test_jar_without_clojure() -> None:
+    assert namespaces_in(["com/example/Main.class", "META-INF/MANIFEST.MF", "application.properties"]) == ()
+
+
+def test_empty_jar() -> None:
+    assert namespaces_in([]) == ()

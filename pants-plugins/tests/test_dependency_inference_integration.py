@@ -18,6 +18,7 @@ from pants.core.goals.test import rules as test_goal_rules
 from pants.core.target_types import FilesGeneratorTarget, FileTarget, GenericTarget, ResourcesGeneratorTarget, ResourceTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
+from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import (
@@ -41,6 +42,7 @@ from pants_backend_clojure.dependency_inference import (
     InferClojureSourceDependencies,
 )
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
+from pants_backend_clojure.first_party_namespaces import FirstPartyClojureNamespaces, FirstPartyClojureNamespacesRequest
 from pants_backend_clojure.goals.test import ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as test_runner_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
@@ -50,7 +52,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, EMPTY_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES
 
 
 def maybe_skip_jdk_test(func):
@@ -63,6 +65,7 @@ def maybe_skip_jdk_test(func):
 def rule_runner() -> RuleRunner:
     """Set up a RuleRunner for Clojure dependency inference tests."""
     rule_runner = RuleRunner(
+        objects={"parametrize": Parametrize},
         rules=[
             *JVM_BASE_RULES,
             *external_tool.rules(),
@@ -79,6 +82,7 @@ def rule_runner() -> RuleRunner:
             QueryRule(Addresses, [DependenciesRequest]),
             QueryRule(ExplicitlyProvidedDependencies, [DependenciesRequest]),
             QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
+            QueryRule(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest]),
             QueryRule(InferredDependencies, [InferClojureResourceDependencyRequest]),
             QueryRule(TestResult, [ClojureTestRequest.Batch]),
         ],
@@ -172,7 +176,7 @@ def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "BUILD": dedent(
                 """\
                 clojure_source(
@@ -226,7 +230,7 @@ def test_infer_clojure_test_dependency(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "BUILD": dedent(
                 """\
                 clojure_source(
@@ -287,7 +291,7 @@ def test_infer_sibling_resources_from_src(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "mylib/src/BUILD": dedent(
                 """\
                 clojure_source(
@@ -326,7 +330,7 @@ def test_infer_sibling_resources_from_test(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "mylib/test/BUILD": dedent(
                 """\
                 clojure_test(
@@ -370,7 +374,7 @@ def test_no_sibling_resources_no_error(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "mylib/src/BUILD": dedent(
                 """\
                 clojure_source(
@@ -401,7 +405,7 @@ def test_no_resources_inference_for_non_brick_paths(rule_runner: RuleRunner) -> 
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "BUILD": dedent(
                 """\
                 clojure_source(
@@ -432,9 +436,9 @@ def _infer_sibling_resources(rule_runner: RuleRunner, address: Address) -> Infer
     )
 
 
-_STUB_3RDPARTY = {
+_3RDPARTY_WITH_NOTHING_LOCKED = {
     "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-    "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+    "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
 }
 
 
@@ -447,7 +451,7 @@ def test_infer_sibling_resources_at_the_repo_root(rule_runner: RuleRunner, direc
     """
     rule_runner.write_files(
         {
-            **_STUB_3RDPARTY,
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
             f"{directory}/BUILD": "clojure_source(name='lib', source='my/core.clj')",
             f"{directory}/my/core.clj": "(ns my.core)\n",
             "resources/BUILD": "resources(name='resources', sources=['**/*'])",
@@ -464,7 +468,7 @@ def test_no_sibling_resources_at_the_repo_root(rule_runner: RuleRunner) -> None:
     """A top-level `src/` with no `resources/` directory infers nothing and raises nothing."""
     rule_runner.write_files(
         {
-            **_STUB_3RDPARTY,
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
             "src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
             "src/my/core.clj": "(ns my.core)\n",
         }
@@ -490,7 +494,7 @@ def test_sibling_directory_without_a_resources_target(rule_runner: RuleRunner, r
     """A `resources/` directory that defines no `resources` target infers nothing and raises nothing."""
     rule_runner.write_files(
         {
-            **_STUB_3RDPARTY,
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
             "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
             "mylib/src/my/core.clj": "(ns my.core)\n",
             **resources_dir_files,
@@ -518,7 +522,7 @@ def test_infer_sibling_resources_of_other_kinds(rule_runner: RuleRunner, resourc
     """
     rule_runner.write_files(
         {
-            **_STUB_3RDPARTY,
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
             "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
             "mylib/src/my/core.clj": "(ns my.core)\n",
             "mylib/resources/BUILD": resources_target,
@@ -539,7 +543,7 @@ def test_sibling_target_named_resources_must_hold_resources_or_files(rule_runner
     """
     rule_runner.write_files(
         {
-            **_STUB_3RDPARTY,
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
             "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
             "mylib/src/my/core.clj": "(ns my.core)\n",
             "mylib/resources/BUILD": "clojure_source(name='resources', source='other.clj')",
@@ -554,7 +558,7 @@ def test_broken_sibling_build_file_is_an_error(rule_runner: RuleRunner) -> None:
     """A `resources/BUILD` that cannot be parsed must surface, not be read as "no resources"."""
     rule_runner.write_files(
         {
-            **_STUB_3RDPARTY,
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
             "mylib/src/BUILD": "clojure_source(name='lib', source='my/core.clj')",
             "mylib/src/my/core.clj": "(ns my.core)\n",
             "mylib/resources/BUILD": "resources(name='resources', sources=['**/*']",
@@ -577,7 +581,7 @@ def test_infer_cljc_source_dependency(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "BUILD": dedent(
                 """\
                 clojure_source(
@@ -629,7 +633,7 @@ def test_infer_clj_test_depending_on_cljc_source(rule_runner: RuleRunner) -> Non
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "BUILD": dedent(
                 """\
                 clojure_source(
@@ -707,7 +711,7 @@ def test_infer_third_party_javax_import(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD + _SERVLET_API_ARTIFACT,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "BUILD": "clojure_source(name='handler', source='my/handler.clj')",
             "my/handler.clj": dedent(
                 """\
@@ -737,7 +741,7 @@ def test_jdk_imports_infer_nothing_and_stay_quiet(rule_runner: RuleRunner, caplo
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD + _SERVLET_API_ARTIFACT,
-            "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
             "BUILD": "clojure_source(name='jdk_user', source='my/jdk_user.clj')",
             "my/jdk_user.clj": dedent(
                 """\
@@ -757,14 +761,8 @@ def test_jdk_imports_infer_nothing_and_stay_quiet(rule_runner: RuleRunner, caplo
     inferred = _infer_source_dependencies(rule_runner, Address("", target_name="jdk_user"))
 
     assert inferred == InferredDependencies([])
-    # Compare by level number: Pants names the warning level "WARN", not "WARNING". The stub
-    # lockfile draws a warning of its own from the third-party namespace mapping, which has
-    # nothing to do with these imports.
-    warnings = [
-        record.getMessage()
-        for record in caplog.records
-        if record.levelno >= logging.WARNING and "Could not parse lockfile" not in record.getMessage()
-    ]
+    # Compare by level number: Pants names the warning level "WARN", not "WARNING".
+    warnings = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
     assert warnings == []
 
 
@@ -778,7 +776,7 @@ def test_jdk_imports_infer_nothing_and_stay_quiet(rule_runner: RuleRunner, caplo
 
 _AMBIGUOUS_UTILS_PROJECT = {
     "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-    "3rdparty/jvm/default.lock": "# Empty lockfile for testing\n",
+    "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
     "BUILD": dedent(
         """\
         clojure_source(name='utils_a', source='my/utils.clj')
@@ -829,3 +827,294 @@ def test_ambiguous_require_warns_once(rule_runner: RuleRunner, caplog, target_na
         record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING and "`my.utils`" in record.getMessage()
     ]
     assert len(ambiguity_warnings) == 1, ambiguity_warnings
+
+
+# -----------------------------------------------------------------------------------------------
+# First-party namespaces
+#
+# A required namespace is looked up in a map of the namespaces the resolve's files declare. A
+# file provides a namespace only if it declares it and sits at the path `require` would load it
+# from. Files used to be found by path suffix alone, whatever they declared.
+# -----------------------------------------------------------------------------------------------
+
+
+def _source(name: str, source: str, **fields: str) -> str:
+    extra = "".join(f", {key}={value!r}" for key, value in fields.items())
+    return f"clojure_source(name={name!r}, source={source!r}{extra})\n"
+
+
+def _first_party_namespaces(rule_runner: RuleRunner, resolve: str = "jvm-default") -> dict[str, tuple[Address, ...]]:
+    return dict(rule_runner.request(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest(resolve)]).mapping)
+
+
+def _ambiguity_warnings(caplog, namespace: str) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING and f"`{namespace}`" in r.getMessage()]
+
+
+def test_infer_first_party_under_a_source_root(rule_runner: RuleRunner) -> None:
+    """The ordinary layout: sources under `<project>/src`, far from the repo root."""
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "project/src/BUILD": _source("core", "my_app/core.clj") + _source("main", "my_app/main.cljc"),
+            "project/src/my_app/core.clj": "(ns my-app.core)\n",
+            "project/src/my_app/main.cljc": "(ns my-app.main (:require [my-app.core :as core]))\n",
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("project/src", target_name="main"))
+
+    assert inferred == InferredDependencies([Address("project/src", target_name="core")])
+    # Dashes in the namespace are underscores in the path, and .clj and .cljc both count.
+    assert _first_party_namespaces(rule_runner) == {
+        "my-app.core": (Address("project/src", target_name="core"),),
+        "my-app.main": (Address("project/src", target_name="main"),),
+    }
+
+
+def test_path_suffix_alone_does_not_provide_a_namespace(rule_runner: RuleRunner) -> None:
+    """`myapp/config/core.clj` is not `config.core`, so the third-party artifact is found.
+
+    The file's path ends in `config/core.clj`, which used to make it the owner of `config.core`
+    and stop the lookup before the artifact that really provides that namespace.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD
+            + "jvm_artifact(name='config', group='com.example', artifact='config', version='1.0', packages=['config.**'])\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+            "src/BUILD": _source("own_config", "myapp/config/core.clj") + _source("app", "myapp/app.clj"),
+            "src/myapp/config/core.clj": "(ns myapp.config.core)\n",
+            "src/myapp/app.clj": "(ns myapp.app (:require [config.core :as config]))\n",
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
+
+    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name="config")])
+
+
+def test_first_party_namespace_wins_over_third_party(rule_runner: RuleRunner) -> None:
+    """A first-party file that does provide the namespace is preferred to an artifact that also does."""
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD
+            + "jvm_artifact(name='config', group='com.example', artifact='config', version='1.0', packages=['config.**'])\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+            "src/BUILD": _source("own_config", "config/core.clj") + _source("app", "myapp/app.clj"),
+            "src/config/core.clj": "(ns config.core)\n",
+            "src/myapp/app.clj": "(ns myapp.app (:require [config.core :as config]))\n",
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
+
+    assert inferred == InferredDependencies([Address("src", target_name="own_config")])
+
+
+def test_same_path_suffix_in_two_services_is_not_ambiguous(rule_runner: RuleRunner, caplog) -> None:
+    """`db.core` and `billing.db.core` are different namespaces although both files end in `db/core.clj`."""
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "svc_a/src/BUILD": _source("db", "db/core.clj") + _source("app", "app.clj"),
+            "svc_a/src/db/core.clj": "(ns db.core)\n",
+            "svc_a/src/app.clj": "(ns app (:require [db.core :as db]))\n",
+            "svc_b/src/BUILD": _source("db", "billing/db/core.clj") + _source("app", "billing/app.clj"),
+            "svc_b/src/billing/db/core.clj": "(ns billing.db.core)\n",
+            "svc_b/src/billing/app.clj": "(ns billing.app (:require [billing.db.core :as db]))\n",
+        }
+    )
+    caplog.clear()
+
+    assert _infer_source_dependencies(rule_runner, Address("svc_a/src", target_name="app")) == InferredDependencies(
+        [Address("svc_a/src", target_name="db")]
+    )
+    assert _infer_source_dependencies(rule_runner, Address("svc_b/src", target_name="app")) == InferredDependencies(
+        [Address("svc_b/src", target_name="db")]
+    )
+    assert _ambiguity_warnings(caplog, "db.core") == []
+    assert _ambiguity_warnings(caplog, "billing.db.core") == []
+
+
+_TWO_RESOLVES = ["--jvm-resolves={'one': '3rdparty/jvm/one.lock', 'two': '3rdparty/jvm/two.lock'}", "--jvm-default-resolve=one"]
+
+
+def test_no_inference_across_resolves(rule_runner: RuleRunner) -> None:
+    """A first-party file in another resolve does not provide a namespace here.
+
+    It used to: with no owner in the target's own resolve, owners in any resolve were taken.
+    That dependency failed later, when a classpath was built, and it hid the artifact that
+    provides the namespace in the target's own resolve.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": "jvm_artifact(name='my', group='com.example', artifact='my', version='1.0', "
+            "packages=['my.util'], resolve='one')\n",
+            "3rdparty/jvm/one.lock": EMPTY_LOCKFILE,
+            "3rdparty/jvm/two.lock": EMPTY_LOCKFILE,
+            "src/BUILD": _source("util", "my/util.clj", resolve="two") + _source("app", "my/app.clj", resolve="one"),
+            "src/my/util.clj": "(ns my.util)\n",
+            "src/my/app.clj": "(ns my.app (:require [my.util :as util]))\n",
+        }
+    )
+    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+
+    assert _infer_source_dependencies(rule_runner, Address("src", target_name="app")) == InferredDependencies(
+        [Address("3rdparty/jvm", target_name="my")]
+    )
+    assert _first_party_namespaces(rule_runner, "one") == {"my.app": (Address("src", target_name="app"),)}
+    assert _first_party_namespaces(rule_runner, "two") == {"my.util": (Address("src", target_name="util"),)}
+
+
+def test_target_in_each_resolve_is_inferred_within_its_resolve(rule_runner: RuleRunner) -> None:
+    """A file with a target per resolve: each consumer depends on the one in its own resolve."""
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/one.lock": EMPTY_LOCKFILE,
+            "3rdparty/jvm/two.lock": EMPTY_LOCKFILE,
+            "src/BUILD": dedent(
+                """\
+                clojure_source(name='util', source='my/util.clj', resolve=parametrize('one', 'two'))
+                clojure_source(name='app_one', source='my/app.clj', resolve='one')
+                clojure_source(name='app_two', source='my/app.clj', resolve='two')
+                """
+            ),
+            "src/my/util.clj": "(ns my.util)\n",
+            "src/my/app.clj": "(ns my.app (:require [my.util :as util]))\n",
+        }
+    )
+    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+
+    for resolve in ("one", "two"):
+        inferred = _infer_source_dependencies(rule_runner, Address("src", target_name=f"app_{resolve}"))
+        assert inferred == InferredDependencies([Address("src", target_name="util", parameters={"resolve": resolve})])
+
+
+def test_namespace_provided_by_two_files_is_ambiguous(rule_runner: RuleRunner, caplog) -> None:
+    """Two files in one resolve providing the same namespace: one warning and no dependency.
+
+    The target settles it in its own `dependencies`: naming one provider silences the warning
+    (the dependency is then explicit, so nothing is inferred), and ignoring one with `!` leaves
+    the other to be inferred.
+    """
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "a/src/BUILD": _source("util", "shared/util.clj"),
+            "a/src/shared/util.clj": "(ns shared.util)\n",
+            "b/src/BUILD": _source("util", "shared/util.clj"),
+            "b/src/shared/util.clj": "(ns shared.util)\n",
+            "app/src/BUILD": _source("undecided", "app/core.clj")
+            + "clojure_source(name='named', source='app/core.clj', dependencies=['b/src:util'])\n"
+            + "clojure_source(name='ignored', source='app/core.clj', dependencies=['!a/src:util'])\n",
+            "app/src/app/core.clj": "(ns app.core (:require [shared.util :as util]))\n",
+        }
+    )
+    caplog.clear()
+
+    assert _infer_source_dependencies(rule_runner, Address("app/src", target_name="undecided")) == InferredDependencies([])
+    assert len(_ambiguity_warnings(caplog, "shared.util")) == 1
+
+    caplog.clear()
+    assert _infer_source_dependencies(rule_runner, Address("app/src", target_name="named")) == InferredDependencies([])
+    assert _ambiguity_warnings(caplog, "shared.util") == []
+
+    assert _infer_source_dependencies(rule_runner, Address("app/src", target_name="ignored")) == InferredDependencies(
+        [Address("b/src", target_name="util")]
+    )
+    assert _ambiguity_warnings(caplog, "shared.util") == []
+
+
+def test_namespace_declared_at_another_path_is_not_provided(rule_runner: RuleRunner) -> None:
+    """`(ns foo.bar)` in `other/place.clj` does not provide `foo.bar`: `require` would not load it."""
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "src/BUILD": _source("place", "other/place.clj") + _source("two", "my/two.clj") + _source("app", "my/app.clj"),
+            "src/other/place.clj": "(ns foo.bar)\n",
+            # Two ns forms: the file provides the one that matches its path.
+            "src/my/two.clj": "(ns my.two)\n(ns my.second)\n",
+            "src/my/app.clj": "(ns my.app (:require [foo.bar :as bar] [my.second :as second] [my.two :as two]))\n",
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
+
+    assert inferred == InferredDependencies([Address("src", target_name="two")])
+    assert _first_party_namespaces(rule_runner) == {
+        "my.app": (Address("src", target_name="app"),),
+        "my.two": (Address("src", target_name="two"),),
+    }
+
+
+def test_test_file_namespace_is_found_from_another_test(rule_runner: RuleRunner) -> None:
+    """Test targets are in the map too: a helper namespace in a test file is an ordinary thing to require."""
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "test/BUILD": "clojure_test(name='helpers', source='my/helpers_test.clj')\n"
+            "clojure_test(name='core', source='my/core_test.clj')\n",
+            "test/my/helpers_test.clj": "(ns my.helpers-test)\n",
+            "test/my/core_test.clj": "(ns my.core-test (:require [my.helpers-test :as helpers]))\n",
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("test", target_name="core"))
+
+    assert inferred == InferredDependencies([Address("test", target_name="helpers")])
+
+
+def test_requiring_its_own_namespace_is_not_a_dependency(rule_runner: RuleRunner) -> None:
+    """A file that requires its own namespace gets no dependency on itself, and no third-party lookup.
+
+    Its other require is resolved as usual.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD
+            + "jvm_artifact(name='my', group='com.example', artifact='my', version='1.0', packages=['my.**'])\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+            "src/BUILD": _source("selfish", "my/selfish.clj") + _source("other", "our/other.clj"),
+            "src/my/selfish.clj": "(ns my.selfish (:require [my.selfish :as me] [our.other :as other]))\n",
+            "src/our/other.clj": "(ns our.other)\n",
+        }
+    )
+
+    assert _infer_source_dependencies(rule_runner, Address("src", target_name="selfish")) == InferredDependencies(
+        [Address("src", target_name="other")]
+    )
+
+
+def test_require_in_a_comment_block_is_not_a_dependency(rule_runner: RuleRunner) -> None:
+    """A dev tool required from a `(comment ...)` block is not inferred; the `ns` form's requires are.
+
+    It used to be, first-party or third-party, and so went into deploy jars.
+    """
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": "jvm_artifact(name='profiler', group='com.example', artifact='profiler', version='1.0', "
+            "packages=['clj-async-profiler.**'])\n"
+            "jvm_artifact(name='lib', group='com.example', artifact='lib', version='1.0', packages=['some.lib.**'])\n",
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+            "src/BUILD": _source("app", "my/app.clj") + _source("util", "my/util.clj") + _source("dev", "my/dev.clj"),
+            "src/my/util.clj": "(ns my.util)\n",
+            "src/my/dev.clj": "(ns my.dev)\n",
+            "src/my/app.clj": dedent(
+                """\
+                (ns my.app
+                  (:require [my.util :as util]
+                            [some.lib.core :as lib]))
+
+                (comment
+                  (require '[clj-async-profiler.core :as prof]
+                           '[my.dev :as dev])
+                  (prof/profile (dev/run)))
+                """
+            ),
+        }
+    )
+
+    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
+
+    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name="lib"), Address("src", target_name="util")])
