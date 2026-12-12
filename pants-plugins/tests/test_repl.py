@@ -973,6 +973,93 @@ def test_nrepl_host_and_port_are_arguments_of_nrepls_own_command_line(rule_runne
 
 
 # -----------------------------------------------------------------------------------------------
+# What an editor adds to the nREPL server: `[nrepl].extra_artifacts` and `[nrepl].middleware`
+#
+# CIDER, for one, starts a server with its own middleware, cider-nrepl, which depends on nREPL.
+# -----------------------------------------------------------------------------------------------
+
+_CIDER_NREPL = "cider:cider-nrepl:0.64.1"
+
+
+def _nrepl_jars(classpath: list[str]) -> list[str]:
+    """The nREPL JARs of a classpath, by file name: `nrepl_nrepl_<version>.jar`, and nothing else
+    with "nrepl" in it (cider-nrepl's is `cider_cider-nrepl_...`)."""
+    return [entry for entry in classpath if entry.rsplit("/", 1)[-1].startswith("nrepl_nrepl_")]
+
+
+@pytest.mark.parametrize(
+    "nrepl_version, expected_jar",
+    [
+        # cider-nrepl 0.64.1 depends on nREPL 1.7.0: the higher of the two is the one.
+        ("1.4.0", "nrepl_nrepl_1.7.0.jar"),
+        ("1.8.0", "nrepl_nrepl_1.8.0.jar"),
+    ],
+)
+def test_nrepl_extra_artifacts_are_on_the_classpath_with_one_nrepl(rule_runner: RuleRunner, nrepl_version: str, expected_jar: str) -> None:
+    """The extra artifacts are resolved together with nREPL, so the classpath has one nREPL.
+
+    Resolved apart, cider-nrepl would bring its own nREPL beside the one of `[nrepl].version`,
+    and which of the two a namespace was loaded from would depend on the order of the JARs.
+    """
+    request = _repl_request(rule_runner, ClojureNRepl, [f"--nrepl-version={nrepl_version}", f"--nrepl-extra-artifacts={_CIDER_NREPL}"])
+
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    assert [jar.rsplit("/", 1)[-1] for jar in _nrepl_jars(classpath)] == [expected_jar]
+    cider_nrepl = [i for i, entry in enumerate(classpath) if entry.endswith("/cider_cider-nrepl_0.64.1.jar")]
+    assert len(cider_nrepl) == 1
+    # After the code's JARs, as nREPL's are: a library the code's resolve has too is the resolve's.
+    clojure = next(i for i, entry in enumerate(classpath) if "org.clojure_clojure" in entry)
+    assert clojure < cider_nrepl[0]
+
+
+def test_nrepl_extra_artifacts_append_on_the_command_line(rule_runner: RuleRunner) -> None:
+    """A list option given on the command line without `[...]` adds to what was set before it, as
+    it does for every Pants option. Here that is an earlier flag; `pants.toml` and `~/.pants.rc`
+    are added to the same way, so an editor's artifacts join a team's."""
+    request = _repl_request(
+        rule_runner,
+        ClojureNRepl,
+        ["--nrepl-extra-artifacts=['org.clojure:data.json:2.5.1']", f"--nrepl-extra-artifacts={_CIDER_NREPL}"],
+    )
+
+    classpath = request.args[request.args.index("-cp") + 1]
+    assert "/org.clojure_data.json_2.5.1.jar" in classpath
+    assert "/cider_cider-nrepl_0.64.1.jar" in classpath
+
+
+def test_nrepl_extra_artifact_that_is_no_coordinate_says_which(rule_runner: RuleRunner) -> None:
+    with pytest.raises(ExecutionError) as raised:
+        _repl_request(rule_runner, ClojureNRepl, ["--nrepl-extra-artifacts=cider/cider-nrepl"])
+
+    message = str(raised.value.wrapped_exceptions[0])
+    assert "`[nrepl].extra_artifacts` has 'cider/cider-nrepl', which is not a Maven coordinate" in message
+    assert "`group:artifact:version`" in message
+
+
+def test_nrepl_middleware_is_one_option_of_nrepls_command_line(rule_runner: RuleRunner) -> None:
+    """All of the middleware is one vector, after host and port, and before the arguments after
+    `--`, which Pants appends: nREPL takes the last `--middleware`, so the user's would win."""
+    request = _repl_request(
+        rule_runner,
+        ClojureNRepl,
+        ["--nrepl-middleware=cider.nrepl/cider-middleware", "--nrepl-middleware=refactor-nrepl.middleware/wrap-refactor"],
+    )
+
+    assert request.args[-9:] == (
+        *_MAIN[ClojureNRepl],
+        "--middleware",
+        "[cider.nrepl/cider-middleware refactor-nrepl.middleware/wrap-refactor]",
+    )
+
+
+def test_nrepl_without_middleware_passes_none(rule_runner: RuleRunner) -> None:
+    """With `[nrepl].middleware` empty, nREPL's own config files say what the middleware is."""
+    request = _repl_request(rule_runner, ClojureNRepl)
+
+    assert "--middleware" not in request.args
+
+
+# -----------------------------------------------------------------------------------------------
 # Which JDK the REPL runs on
 #
 # The JDK comes from the targets the user asked for. With `load_resolve_sources` on (the

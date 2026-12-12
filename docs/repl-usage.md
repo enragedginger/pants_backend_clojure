@@ -62,8 +62,42 @@ pants repl --shell=nrepl projects/example/project-a/src:java17
   `~/.nrepl/nrepl.edn` (or `nrepl.edn` in the directory that `NREPL_CONFIG_DIR` names). The
   host and port that Pants passes take precedence over theirs. Middleware that a config file
   names is loaded, so it has to be on the REPL's classpath: with `cider.nrepl/cider-middleware`
-  in `~/.nrepl/nrepl.edn`, the server does not start unless `cider-nrepl` is a dependency in
-  the resolve. Point `NREPL_CONFIG_DIR` at another directory to leave that config out.
+  in `~/.nrepl/nrepl.edn`, the server does not start unless `cider-nrepl` is in
+  `[nrepl].extra_artifacts` (or a dependency in the resolve). Point `NREPL_CONFIG_DIR` at
+  another directory to leave that config out.
+
+#### Editor middleware (CIDER and others)
+
+Editors add features to nREPL with middleware, which comes in artifacts of its own: CIDER
+(and Calva, Conjure and vim-fireplace) use `cider-nrepl`. Two `[nrepl]` options put them in
+the server without making them dependencies of your code:
+
+- `extra_artifacts`: Maven coordinates (`group:artifact:version`) of more JARs for the
+  server's classpath.
+- `middleware`: the middleware vars to start the server with. They are passed to nREPL as one
+  `--middleware` option.
+
+```bash
+pants repl --shell=nrepl projects/example/project-a/src:java17 \
+  --nrepl-extra-artifacts=cider:cider-nrepl:0.64.1 \
+  --nrepl-middleware=cider.nrepl/cider-middleware
+```
+
+- The extra artifacts are fetched without a lockfile, as nREPL itself is, and are part of no
+  resolve: they don't change what your code depends on, or `pants test` and `pants package`.
+- They are resolved together with nREPL, so the classpath has one nREPL: the highest version
+  of `[nrepl].version` and of those the extra artifacts depend on. (cider-nrepl 0.64.1 depends
+  on nREPL 1.7.0, so with the default `[nrepl].version` the server runs 1.7.0.)
+- Which middleware, and which version of it, is each developer's choice: CIDER, for one,
+  wants the cider-nrepl version it was released with (`cider-required-middleware-version`),
+  and warns of any other. So set these where each developer chooses: in the command an
+  editor runs to start the server, on the command line, or in `~/.pants.rc`. Set them in
+  `pants.toml` only for what everyone working in the repository wants. On the command line,
+  `--nrepl-extra-artifacts=x` (without `[...]`) adds to what the config files say.
+- nREPL takes the last `--middleware` it is given, so one given after `--` replaces
+  `[nrepl].middleware`. A `--middleware` on the command line also replaces the `:middleware`
+  of nREPL's config files, unless one of the two is marked `^:concat` (nREPL 1.7.0 and
+  later).
 
 **nREPL runs any code it is sent, and does not ask who is sending it.** It binds to
 `127.0.0.1` by default, so only programs on your own machine can reach it. With
@@ -94,8 +128,8 @@ The classpath of a REPL is, in this order:
 2. **The JARs** those targets depend on, as they were when the REPL started: third-party
    libraries from the lockfile, first-party Java compiled by Pants, and resources. A change to
    any of these needs a new REPL.
-3. The JARs of nREPL or Rebel Readline, for those shells. They come last, so a library that
-   the code and the shell both have is the code's. Rebel Readline brings the Clojure it was
+3. The JARs of nREPL (and `[nrepl].extra_artifacts`) or Rebel Readline, for those shells.
+   They come last, so a library that the code and the shell both have is the code's. Rebel Readline brings the Clojure it was
    built with, 1.8.0, and the REPL runs the Clojure of your resolve all the same.
 
 Which targets are loaded depends on `[clojure-repl].load_resolve_sources`:
@@ -198,6 +232,9 @@ pants help nrepl
 - `--nrepl-port=<port>`: Port to bind to (default: 0, a free port that the OS picks)
 - `--nrepl-host=<host>`: Host to bind to (default: 127.0.0.1)
 - `--nrepl-version=<version>`: nREPL version (default: 1.4.0)
+- `--nrepl-extra-artifacts=<group:artifact:version>`: More JARs for the server, such as an
+  editor's middleware (see "Editor middleware" above)
+- `--nrepl-middleware=<ns/var>`: Middleware to start the server with
 
 ### Rebel Readline
 
