@@ -22,8 +22,10 @@ PLUGIN_VERSION = "0.2.0"
 ```
 
 (The `/update-release-version` skill does this and updates the README
-references for you.) Also update `CHANGELOG.md`. Commit and push to `main`,
-and ensure CI passes.
+references for you; it does not touch the changelog.) In `CHANGELOG.md`, put a
+`## [X.Y.Z] - YYYY-MM-DD` heading under `## [Unreleased]`, so that what was
+unreleased becomes this version's section. Commit and push to `main`, and
+ensure CI passes on that commit before tagging it.
 
 ### 2. Create a git tag
 
@@ -63,13 +65,32 @@ The workflow will:
 - Attest build provenance
 - Create a draft GitHub release with the artifacts attached
 
-### 4. Review the draft release
+### 4. Write the release notes and publish the draft
 
-1. Go to **Releases** in the GitHub repo
-2. Find the draft release
-3. Review the attached artifacts (wheel and source archive)
-4. Edit the release notes as needed
-5. When satisfied, click **Publish release** (this removes the draft status)
+The workflow gives the draft a one-line placeholder for its text. The release
+notes have to be written by hand; this step is easy to skip, because nothing
+fails without it.
+
+1. Write the notes from the version's section of `CHANGELOG.md`:
+   - Start with `Release of version X.Y.Z of pants-backend-clojure.` and a
+     `pants.toml` snippet that pins the new version.
+   - Then the changelog section, with its `###` headings raised to `##`. Join
+     each wrapped paragraph and list item into one line: GitHub shows a line
+     break in a release's text as a line break.
+   - End with a link that compares the previous release tag with this one:
+     `**Full Changelog**: https://github.com/enragedginger/pants_backend_clojure/compare/releases/vA.B.C...releases/vX.Y.Z`
+2. Set them on the draft, keeping it a draft:
+
+   ```bash
+   gh release edit releases/v0.2.0 --notes-file notes.md --draft
+   ```
+
+   A draft's URL changes each time it is edited, so take the link from
+   `gh release view releases/v0.2.0 --json url` afterwards.
+3. Review the notes and the attached artifacts (wheel and source archive) on
+   the **Releases** page.
+4. When satisfied, click **Publish release** (this removes the draft status).
+   Publishing the release does not start the upload to PyPI.
 
 ### 5. Publish to PyPI
 
@@ -109,6 +130,12 @@ even after deleting the release there.
 
 Publishing uses trusted publishing via the `testpypi` / `pypi` GitHub
 environments, so there are no tokens to pass.
+
+When the run has finished, see that PyPI serves both files:
+
+```bash
+curl -s https://pypi.org/pypi/pants-backend-clojure/0.2.0/json | jq '.urls[].filename'
+```
 
 ## Lockfiles of the JVM tools
 

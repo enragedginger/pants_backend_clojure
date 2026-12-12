@@ -28,4 +28,6 @@ The user must specify one of: `major`, `minor`, or `patch`.
 ## Important
 
 - Do NOT commit or push. The user will do that separately.
+- This is only the first step of a release. `docs/releasing.md` has the rest: the changelog
+  heading, the tag, the draft release and its release notes, and the upload to PyPI.
 - Only update version strings that match the current version exactly to avoid false replacements.
