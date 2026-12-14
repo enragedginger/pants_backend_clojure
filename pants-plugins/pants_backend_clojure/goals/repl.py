@@ -182,11 +182,15 @@ class NReplSubsystem(Subsystem):
     middleware = StrListOption(
         help=softwrap(
             """
-            nREPL middleware to start the server with, as namespace-qualified symbols:
-            `--nrepl-middleware=cider.nrepl/cider-middleware`. They are passed to nREPL as one
-            `--middleware` option. nREPL loads their namespaces, so the artifacts that have them
-            must be on the classpath (see `[nrepl].extra_artifacts`), or the server does not
-            start. See "Editor middleware" in `docs/repl-usage.md`.
+            nREPL middleware to start the server with, specified as namespace-qualified
+            symbols.
+
+            For example, to load cider middleware:
+            `--nrepl-middleware=cider.nrepl/cider-middleware`.
+
+            nREPL loads their namespaces, so the artifacts that have them must be on the
+            classpath (see `[nrepl].extra_artifacts`), or the server does not start. See
+            "Editor middleware" in `docs/repl-usage.md`.
             """
         ),
     )
