@@ -183,22 +183,16 @@ class NReplSubsystem(Subsystem):
         help=softwrap(
             """
             nREPL middleware to start the server with, as namespace-qualified symbols:
-            `--nrepl-middleware=cider.nrepl/cider-middleware`. Each is a var holding a middleware
-            or a sequence of them. nREPL loads their namespaces, so the artifacts that have them
+            `--nrepl-middleware=cider.nrepl/cider-middleware`. They are passed to nREPL as one
+            `--middleware` option. nREPL loads their namespaces, so the artifacts that have them
             must be on the classpath (see `[nrepl].extra_artifacts`), or the server does not
-            start.
-
-            They are passed to nREPL as one `--middleware` option, and only when this is not
-            empty. nREPL takes the last `--middleware` it is given, so one given after `--` on the
-            command line replaces these. A `--middleware` on the command line also replaces the
-            `:middleware` of nREPL's config files (`.nrepl.edn`, `~/.nrepl/nrepl.edn`), unless
-            one of the two is marked `^:concat` (nREPL 1.7.0 and later).
+            start. See "Editor middleware" in `docs/repl-usage.md`.
             """
         ),
     )
 
     def extra_artifact_requirements(self) -> tuple[ArtifactRequirement, ...]:
-        """The requirements of `[nrepl].extra_artifacts`, or an error that names the one that is not a coordinate."""
+        """Parse [nrepl].extra_artifacts, naming any entry that is not a coordinate."""
         requirements = []
         for coord in self.extra_artifacts:
             try:

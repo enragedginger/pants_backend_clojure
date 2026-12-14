@@ -88,12 +88,11 @@ pants repl --shell=nrepl projects/example/project-a/src:java17 \
 - They are resolved together with nREPL, so the classpath has one nREPL: the highest version
   of `[nrepl].version` and of those the extra artifacts depend on. (cider-nrepl 0.64.1 depends
   on nREPL 1.7.0, so with the default `[nrepl].version` the server runs 1.7.0.)
-- Which middleware, and which version of it, is each developer's choice: CIDER, for one,
-  wants the cider-nrepl version it was released with (`cider-required-middleware-version`),
-  and warns of any other. So set these where each developer chooses: in the command an
-  editor runs to start the server, on the command line, or in `~/.pants.rc`. Set them in
-  `pants.toml` only for what everyone working in the repository wants. On the command line,
-  `--nrepl-extra-artifacts=x` (without `[...]`) adds to what the config files say.
+- Which middleware, and which version of it, is each developer's choice, so set these where
+  each developer chooses: in the command an editor runs to start the server, on the command
+  line, or in `~/.pants.rc`. Set them in `pants.toml` only for what everyone working in the
+  repository wants. On the command line, `--nrepl-extra-artifacts=x` (without `[...]`) adds
+  to what the config files say.
 - nREPL takes the last `--middleware` it is given, so one given after `--` replaces
   `[nrepl].middleware`. A `--middleware` on the command line also replaces the `:middleware`
   of nREPL's config files, unless one of the two is marked `^:concat` (nREPL 1.7.0 and
@@ -128,9 +127,9 @@ The classpath of a REPL is, in this order:
 2. **The JARs** those targets depend on, as they were when the REPL started: third-party
    libraries from the lockfile, first-party Java compiled by Pants, and resources. A change to
    any of these needs a new REPL.
-3. The JARs of nREPL (and `[nrepl].extra_artifacts`) or Rebel Readline, for those shells.
-   They come last, so a library that the code and the shell both have is the code's. Rebel Readline brings the Clojure it was
-   built with, 1.8.0, and the REPL runs the Clojure of your resolve all the same.
+3. The JARs of nREPL (and `[nrepl].extra_artifacts`) or Rebel Readline, for those shells. They come
+   last, so a library that the code and the shell both have is the code's. Rebel Readline brings the
+   Clojure it was built with, 1.8.0, and the REPL runs the Clojure of your resolve all the same.
 
 Which targets are loaded depends on `[clojure-repl].load_resolve_sources`:
 
