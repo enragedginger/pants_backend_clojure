@@ -981,12 +981,6 @@ def test_nrepl_host_and_port_are_arguments_of_nrepls_own_command_line(rule_runne
 _CIDER_NREPL = "cider:cider-nrepl:0.64.1"
 
 
-def _nrepl_jars(classpath: list[str]) -> list[str]:
-    """The nREPL JARs of a classpath, by file name: `nrepl_nrepl_<version>.jar`, and nothing else
-    with "nrepl" in it (cider-nrepl's is `cider_cider-nrepl_...`)."""
-    return [entry for entry in classpath if entry.rsplit("/", 1)[-1].startswith("nrepl_nrepl_")]
-
-
 @pytest.mark.parametrize(
     "nrepl_version, expected_jar",
     [
@@ -995,31 +989,48 @@ def _nrepl_jars(classpath: list[str]) -> list[str]:
         ("1.8.0", "nrepl_nrepl_1.8.0.jar"),
     ],
 )
-def test_nrepl_extra_artifacts_are_on_the_classpath_with_one_nrepl(rule_runner: RuleRunner, nrepl_version: str, expected_jar: str) -> None:
+def test_nrepl_extra_artifacts_are_on_the_classpath_with_one_nrepl(
+    rule_runner: RuleRunner,
+    nrepl_version: str,
+    expected_jar: str,
+) -> None:
     """The extra artifacts are resolved together with nREPL, so the classpath has one nREPL.
 
     Resolved apart, cider-nrepl would bring its own nREPL beside the one of `[nrepl].version`,
     and which of the two a namespace was loaded from would depend on the order of the JARs.
     """
-    request = _repl_request(rule_runner, ClojureNRepl, [f"--nrepl-version={nrepl_version}", f"--nrepl-extra-artifacts={_CIDER_NREPL}"])
-
-    classpath = request.args[request.args.index("-cp") + 1].split(":")
-    assert [jar.rsplit("/", 1)[-1] for jar in _nrepl_jars(classpath)] == [expected_jar]
-    cider_nrepl = [i for i, entry in enumerate(classpath) if entry.endswith("/cider_cider-nrepl_0.64.1.jar")]
-    assert len(cider_nrepl) == 1
-    # After the code's JARs, as nREPL's are: a library the code's resolve has too is the resolve's.
-    clojure = next(i for i, entry in enumerate(classpath) if "org.clojure_clojure" in entry)
-    assert clojure < cider_nrepl[0]
-
-
-def test_nrepl_extra_artifacts_append_on_the_command_line(rule_runner: RuleRunner) -> None:
-    """A list option given on the command line without `[...]` adds to what was set before it, as
-    it does for every Pants option. Here that is an earlier flag; `pants.toml` and `~/.pants.rc`
-    are added to the same way, so an editor's artifacts join a team's."""
     request = _repl_request(
         rule_runner,
         ClojureNRepl,
-        ["--nrepl-extra-artifacts=['org.clojure:data.json:2.5.1']", f"--nrepl-extra-artifacts={_CIDER_NREPL}"],
+        [f"--nrepl-version={nrepl_version}", f"--nrepl-extra-artifacts={_CIDER_NREPL}"],
+    )
+
+    classpath = request.args[request.args.index("-cp") + 1].split(":")
+    jars = [entry.rsplit("/", 1)[-1] for entry in classpath]
+
+    # Only nREPL's own JAR is `nrepl_nrepl_...`: cider-nrepl's is `cider_cider-nrepl_...`.
+    assert [jar for jar in jars if jar.startswith("nrepl_nrepl_")] == [expected_jar]
+    assert jars.count("cider_cider-nrepl_0.64.1.jar") == 1
+
+    # After the code's JARs, as nREPL's are: a library the code's resolve has too is the resolve's.
+    clojure = next(i for i, jar in enumerate(jars) if jar.startswith("org.clojure_clojure_"))
+    assert clojure < jars.index("cider_cider-nrepl_0.64.1.jar")
+
+
+def test_nrepl_extra_artifacts_append_on_the_command_line(rule_runner: RuleRunner) -> None:
+    """Each `--nrepl-extra-artifacts` on the command line adds to the ones before it.
+
+    A list option given without `[...]` adds to what was set before it, as it does for every
+    Pants option. Here that is an earlier flag; `pants.toml` and `~/.pants.rc` are added to the
+    same way, so an editor's artifacts join a team's.
+    """
+    request = _repl_request(
+        rule_runner,
+        ClojureNRepl,
+        [
+            "--nrepl-extra-artifacts=['org.clojure:data.json:2.5.1']",
+            f"--nrepl-extra-artifacts={_CIDER_NREPL}",
+        ],
     )
 
     classpath = request.args[request.args.index("-cp") + 1]
@@ -1032,17 +1043,24 @@ def test_nrepl_extra_artifact_that_is_no_coordinate_says_which(rule_runner: Rule
         _repl_request(rule_runner, ClojureNRepl, ["--nrepl-extra-artifacts=cider/cider-nrepl"])
 
     message = str(raised.value.wrapped_exceptions[0])
-    assert "`[nrepl].extra_artifacts` has 'cider/cider-nrepl', which is not a Maven coordinate" in message
+    expected = "`[nrepl].extra_artifacts` has 'cider/cider-nrepl', which is not a Maven coordinate"
+    assert expected in message
     assert "`group:artifact:version`" in message
 
 
 def test_nrepl_middleware_is_one_option_of_nrepls_command_line(rule_runner: RuleRunner) -> None:
-    """All of the middleware is one vector, after host and port, and before the arguments after
-    `--`, which Pants appends: nREPL takes the last `--middleware`, so the user's would win."""
+    """All of the middleware is passed as one vector, after host and port.
+
+    It comes before the arguments after `--`, which Pants appends: nREPL takes the last
+    `--middleware`, so the user's would win.
+    """
     request = _repl_request(
         rule_runner,
         ClojureNRepl,
-        ["--nrepl-middleware=cider.nrepl/cider-middleware", "--nrepl-middleware=refactor-nrepl.middleware/wrap-refactor"],
+        [
+            "--nrepl-middleware=cider.nrepl/cider-middleware",
+            "--nrepl-middleware=refactor-nrepl.middleware/wrap-refactor",
+        ],
     )
 
     assert request.args[-9:] == (
