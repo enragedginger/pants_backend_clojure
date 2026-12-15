@@ -1051,8 +1051,8 @@ def test_nrepl_extra_artifact_that_is_no_coordinate_says_which(rule_runner: Rule
 def test_nrepl_middleware_is_one_option_of_nrepls_command_line(rule_runner: RuleRunner) -> None:
     """All of the middleware is passed as one vector, after host and port.
 
-    It comes before the arguments after `--`, which Pants appends: nREPL takes the last
-    `--middleware`, so the user's would win.
+    It is the last of the arguments here, so that arguments after `--`, which Pants appends,
+    come after it.
     """
     request = _repl_request(
         rule_runner,

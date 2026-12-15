@@ -69,8 +69,8 @@ pants repl --shell=nrepl projects/example/project-a/src:java17
 #### Editor middleware (CIDER and others)
 
 Editors add features to nREPL with middleware, which comes in artifacts of its own: CIDER
-(and Calva, Conjure and vim-fireplace) use `cider-nrepl`. Two `[nrepl]` options put them in
-the server without making them dependencies of your code:
+(and Calva, Conjure and vim-fireplace) can use `cider-nrepl`. Two `[nrepl]` options put
+them in the server without making them dependencies of your code:
 
 - `extra_artifacts`: Maven coordinates (`group:artifact:version`) of more JARs for the
   server's classpath.
@@ -85,9 +85,9 @@ pants repl --shell=nrepl projects/example/project-a/src:java17 \
 
 - The extra artifacts are fetched without a lockfile, as nREPL itself is, and are part of no
   resolve: they don't change what your code depends on, or `pants test` and `pants package`.
-- They are resolved together with nREPL, so the classpath has one nREPL: the highest version
-  of `[nrepl].version` and of those the extra artifacts depend on. (cider-nrepl 0.64.1 depends
-  on nREPL 1.7.0, so with the default `[nrepl].version` the server runs 1.7.0.)
+- They are resolved together with nREPL, so the classpath has one nREPL: the highest version of
+  `[nrepl].version` and of those the extra artifacts depend on. (cider-nrepl 0.64.1 depends on
+  nREPL 1.7.0, so with the default `[nrepl].version` the server runs 1.7.0.)
 - Which middleware, and which version of it, is each developer's choice, so set these where
   each developer chooses: in the command an editor runs to start the server, on the command
   line, or in `~/.pants.rc`. Set them in `pants.toml` only for what everyone working in the
