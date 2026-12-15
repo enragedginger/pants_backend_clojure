@@ -17,7 +17,8 @@ from pants.jvm.classpath import Classpath
 from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, prepare_jdk_environment
 from pants.jvm.resolve import jvm_tool
-from pants.jvm.resolve.common import ArtifactRequirement, ArtifactRequirements, Coordinate
+from pants.jvm.resolve.common import ArtifactRequirement, ArtifactRequirements
+from pants.jvm.resolve.coordinate import Coordinate, InvalidCoordinateString
 from pants.jvm.resolve.coursier_fetch import ToolClasspathRequest, materialize_classpath_for_tool
 from pants.jvm.resolve.jvm_tool import JvmToolBase
 from pants.jvm.subsystems import JvmSubsystem
@@ -161,6 +162,63 @@ class NReplSubsystem(Subsystem):
             "given after `--` on the command line is what holds, whatever is set here.)"
         ),
     )
+
+    extra_artifacts = StrListOption(
+        help=softwrap(
+            """
+            Extra artifacts to put on the nREPL server's classpath.
+
+            Artifacts must be specified as Maven coordinates (`group:artifact:version`).
+            For example: `--nrepl-extra-artifacts=cider:cider-nrepl:0.64.1`.
+
+            These extra JARs are for the nREPL server's classpath only, not part of any
+            resolve. They are not locked with any lockfile.
+
+            To have nREPL use middleware from these artifacts, see `[nrepl].middleware`.
+            """
+        ),
+    )
+
+    middleware = StrListOption(
+        help=softwrap(
+            """
+            nREPL middleware to start the server with, specified as namespace-qualified
+            symbols.
+
+            For example, to load cider middleware:
+            `--nrepl-middleware=cider.nrepl/cider-middleware`.
+
+            nREPL loads their namespaces, so the artifacts that have them must be on the
+            classpath (see `[nrepl].extra_artifacts`), or the server does not start. See
+            "Editor middleware" in `docs/repl-usage.md`.
+            """
+        ),
+    )
+
+    def extra_artifact_requirements(self) -> tuple[ArtifactRequirement, ...]:
+        """Parse [nrepl].extra_artifacts, naming any entry that is not a coordinate."""
+        requirements = []
+        for coord in self.extra_artifacts:
+            try:
+                coordinate = Coordinate.from_coord_str(coord)
+            except InvalidCoordinateString as e:
+                raise ValueError(
+                    softwrap(
+                        f"""
+                        `[nrepl].extra_artifacts` has {coord!r}, which is not a Maven coordinate.
+                        Each element is one artifact, as `group:artifact:version`, such as
+                        `cider:cider-nrepl:0.64.1`.
+                        """
+                    )
+                ) from e
+            requirements.append(ArtifactRequirement(coordinate=coordinate))
+        return tuple(requirements)
+
+    def middleware_args(self) -> tuple[str, ...]:
+        """The `--middleware` option of `nrepl.cmdline` for `[nrepl].middleware`, if it is set."""
+        if not self.middleware:
+            return ()
+        return ("--middleware", f"[{' '.join(self.middleware)}]")
 
 
 class RebelSubsystem(JvmToolBase):
@@ -380,9 +438,13 @@ async def create_clojure_repl_request(
 class ClojureNRepl(ReplImplementation):
     """nREPL server for editor integration.
 
-    Arguments after `--` on the command line are more options for `nrepl.cmdline`, such as
-    `--middleware`. They come after the options that Pants gives, and nREPL takes the last of two:
-    `-- --port 7999` is the port, and `-- --bind 0.0.0.0` the address, whatever `[nrepl]` says.
+    Arguments after `--` on the command line are more options for `nrepl.cmdline`. They come after
+    the options that Pants gives, and nREPL takes the last of two: `-- --port 7999` is the port,
+    `-- --bind 0.0.0.0` the address, and `-- --middleware '[...]'` the middleware, whatever
+    `[nrepl]` says.
+
+    `[nrepl].extra_artifacts` adds JARs to the server's classpath, and `[nrepl].middleware` the
+    middleware from them: what an editor such as CIDER injects when it starts a server.
     """
 
     name = "nrepl"
@@ -414,10 +476,11 @@ async def create_nrepl_request(
         )
     )
 
-    # Get nREPL classpath
+    # nREPL and `[nrepl].extra_artifacts` are resolved in one request, so that the classpath has a
+    # single nREPL even when an extra artifact (cider-nrepl, say) depends on another version of it.
     nrepl_classpath = await materialize_classpath_for_tool(
         ToolClasspathRequest(
-            artifact_requirements=ArtifactRequirements([nrepl_artifact]),
+            artifact_requirements=ArtifactRequirements([nrepl_artifact, *nrepl_subsystem.extra_artifact_requirements()]),
         ),
     )
 
@@ -436,8 +499,18 @@ async def create_nrepl_request(
     # writes the port to `.nrepl-port` in the directory it runs in, which is the build root and
     # where editors look for it, and removes the file when it ends. It prints one line, in the
     # form editors read the port from; with port 0 that line and the file have the port nREPL
-    # was given. Host and port are arguments to it, and not text in a Clojure form.
-    main = ("clojure.main", "-m", "nrepl.cmdline", "--bind", nrepl_subsystem.host, "--port", str(nrepl_subsystem.port))
+    # was given. Host and port are arguments to it, and not text in a Clojure form. Middleware
+    # comes after them, and arguments after `--` after that: nREPL takes the last of two.
+    main = (
+        "clojure.main",
+        "-m",
+        "nrepl.cmdline",
+        "--bind",
+        nrepl_subsystem.host,
+        "--port",
+        str(nrepl_subsystem.port),
+        *nrepl_subsystem.middleware_args(),
+    )
 
     return ReplRequest(
         digest=input_digest,

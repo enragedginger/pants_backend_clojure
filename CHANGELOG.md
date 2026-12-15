@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `[nrepl].extra_artifacts` and `[nrepl].middleware`: put an editor's nREPL middleware, such
+  as CIDER's `cider-nrepl`, in the server that `pants repl --shell=nrepl` starts, without
+  making it a dependency of your code. The artifacts are fetched without a lockfile and
+  resolved together with nREPL. Both are meant to be set per developer, by an editor or in
+  `~/.pants.rc`. See "Editor middleware" in `docs/repl-usage.md`.
+
 ## [0.4.0] - 2026-12-09
 
 This release comes from a review of the whole plugin. Most of it is fixes, and several of
