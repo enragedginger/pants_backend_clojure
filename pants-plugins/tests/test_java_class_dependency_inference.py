@@ -9,6 +9,7 @@ third-party artifacts here need only `jvm_artifact` targets, and the lockfile pi
 from __future__ import annotations
 
 import logging
+from collections.abc import Mapping
 from textwrap import dedent
 
 import pytest
@@ -32,7 +33,7 @@ from pants_backend_clojure.dependency_inference import ClojureSourceDependencies
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import ClojureSourceTarget
-from tests.clojure_test_fixtures import EMPTY_LOCKFILE, JVM_BASE_RULES
+from tests.clojure_test_fixtures import EMPTY_LOCKFILE, JVM_BASE_RULES, local_jar_artifacts
 
 
 @pytest.fixture
@@ -74,7 +75,7 @@ _SLF4J = Address("3rdparty/jvm", target_name="slf4j")
 _ACME = Address("3rdparty/jvm", target_name="acme")
 
 
-def _infer(rule_runner: RuleRunner, source: str, *, extra_files: dict[str, str] | None = None) -> InferredDependencies:
+def _infer(rule_runner: RuleRunner, source: str, *, extra_files: Mapping[str, str | bytes] | None = None) -> InferredDependencies:
     """Infer the dependencies of `src/my/app.clj` holding `source`."""
     rule_runner.write_files(
         {
@@ -144,6 +145,169 @@ def test_class_used_many_times_is_looked_up_once(rule_runner: RuleRunner, caplog
     assert "uses the class `org.acme.Outer` (as `org.acme.Outer$A`, `org.acme.Outer$B`)" in warning
     assert "3rdparty/jvm:acme" in warning
     assert "3rdparty/more:acme-extras" in warning
+
+
+# ===== Artifacts that share a group =====
+
+
+def _jars_of_one_group(packages: dict[str, list[str]] | None = None) -> dict[str, str | bytes]:
+    """Two artifacts of the group `org.acme`, which Pants takes for owners of all of `org.acme`."""
+    return local_jar_artifacts(
+        {
+            "one": ["org/acme/one/Thing.class", "org/acme/one/Outer$Inner.class", "org/acme/both/Shared.class"],
+            "two": ["org/acme/two/Thing.class", "org/acme/both/Shared.class"],
+        },
+        coordinates={"one": ("org.acme", "one"), "two": ("org.acme", "two")},
+        packages=packages,
+    )
+
+
+_ONE = Address("3rdparty/jvm", target_name="one")
+_TWO = Address("3rdparty/jvm", target_name="two")
+
+
+def test_jars_say_which_artifact_of_a_group_has_a_class(rule_runner: RuleRunner, caplog) -> None:
+    source = "(ns my.app (:import (org.acme.one Thing)))\n\n(def x org.acme.two.Thing/VALUE)\n"
+    assert _infer(rule_runner, source, extra_files=_jars_of_one_group()) == InferredDependencies([_ONE, _TWO])
+
+    nested = "(ns my.app (:import (org.acme.one Outer$Inner)))\n"
+    assert _infer(rule_runner, nested, extra_files=_jars_of_one_group()) == InferredDependencies([_ONE])
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("name", ["org.acme.both.Shared", "org.acme.elsewhere.Thing"], ids=["in both", "in neither"])
+def test_class_that_the_jars_do_not_settle_is_ambiguous(rule_runner: RuleRunner, caplog, name: str) -> None:
+    """In neither, it may be in a JAR that one of them depends on, and which one is not known."""
+    assert _infer(rule_runner, f"(ns my.app)\n\n(def x {name}/VALUE)\n", extra_files=_jars_of_one_group()) == InferredDependencies([])
+
+    (warning,) = _warnings(caplog)
+    assert f"uses the class `{name}`" in warning
+    assert "3rdparty/jvm:one" in warning
+    assert "3rdparty/jvm:two" in warning
+
+
+def test_what_an_artifact_claims_with_packages_is_not_judged_by_its_jar(rule_runner: RuleRunner, caplog) -> None:
+    """`packages` may name classes of a JAR that the artifact brings along."""
+    files = _jars_of_one_group(packages={"two": ["org.acme.elsewhere.**"]})
+
+    assert _infer(rule_runner, "(ns my.app)\n\n(def x org.acme.elsewhere.Thing/VALUE)\n", extra_files=files) == InferredDependencies([_TWO])
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize("jars", [["one"], ["one", "two"]], ids=["one artifact", "two artifacts"])
+def test_first_party_type_is_not_taken_for_a_class_of_an_artifact(rule_runner: RuleRunner, caplog, jars: list[str]) -> None:
+    """An organisation that names its code and its published libraries alike has artifacts whose
+    group is the start of its own namespaces, and so of the classes of its records."""
+    files = {
+        **local_jar_artifacts({jar: [f"org/acme/{jar}/Thing.class"] for jar in jars}, coordinates={jar: ("org.acme", jar) for jar in jars}),
+        "src/org/acme/BUILD": "clojure_source(name='shapes', source='my_shapes.clj')\n",
+        "src/org/acme/my_shapes.clj": "(ns org.acme.my-shapes)\n\n(defrecord Circle [radius])\n",
+    }
+    source = "(ns my.app\n  (:require [org.acme.my-shapes])\n  (:import (org.acme.my_shapes Circle)))\n"
+
+    assert _infer(rule_runner, source, extra_files=files) == InferredDependencies([Address("src/org/acme", target_name="shapes")])
+    assert _warnings(caplog) == []
+
+
+@pytest.mark.parametrize(
+    ("name", "artifact"),
+    [("org.acme.my_shapes.Widget", "widgets"), ("org.acme.my_shapes.Elsewhere", "one")],
+    ids=["in the JAR of another group", "in no JAR of a declared artifact"],
+)
+def test_java_class_in_a_package_named_as_a_first_party_namespace(rule_runner: RuleRunner, caplog, name: str, artifact: str) -> None:
+    """The file does not require the namespace, so the class is no record or type of it.
+
+    In no JAR, it may be in one that the only artifact of the group brings along.
+    """
+    files = {
+        **local_jar_artifacts(
+            {"one": ["org/acme/one/Thing.class"], "widgets": ["org/acme/my_shapes/Widget.class"]},
+            coordinates={"one": ("org.acme", "one"), "widgets": ("com.acme-libs", "widgets")},
+        ),
+        "src/org/acme/BUILD": "clojure_source(name='shapes', source='my_shapes.clj')\n",
+        "src/org/acme/my_shapes.clj": "(ns org.acme.my-shapes)\n",
+    }
+
+    inferred = _infer(rule_runner, f"(ns my.app)\n\n(def x {name}/VALUE)\n", extra_files=files)
+
+    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name=artifact)])
+    assert _warnings(caplog) == []
+
+
+def test_first_party_type_named_in_full_without_a_require_is_quiet(rule_runner: RuleRunner, caplog) -> None:
+    """The file relies on other code having loaded the namespace. That several artifacts share a
+    group with it is no reason to ask which of them has the class."""
+    files = {
+        **local_jar_artifacts(
+            {"one": ["org/acme/one/Thing.class"], "two": ["org/acme/two/Thing.class"]},
+            coordinates={"one": ("org.acme", "one"), "two": ("org.acme", "two")},
+        ),
+        "src/org/acme/BUILD": "clojure_source(name='shapes', source='my_shapes.clj')\n",
+        "src/org/acme/my_shapes.clj": "(ns org.acme.my-shapes)\n(defrecord Circle [radius])\n",
+    }
+
+    inferred = _infer(rule_runner, "(ns my.app)\n\n(defn circle? [x] (instance? org.acme.my_shapes.Circle x))\n", extra_files=files)
+
+    assert inferred == InferredDependencies([])
+    assert _warnings(caplog) == []
+
+
+def test_a_files_own_type_is_not_taken_for_a_class_of_an_artifact(rule_runner: RuleRunner, caplog) -> None:
+    """clj-kondo names it after the namespace as written, `org.acme.my-app.Circle`, dashes and all."""
+    files = {
+        **_jars_of_one_group(),
+        "src/BUILD": "clojure_source(name='app', source='org/acme/my_app.clj')\n",
+        "src/org/acme/my_app.clj": "(ns org.acme.my-app)\n\n(defrecord Circle [r])\n\n(defn circle? [x] (instance? Circle x))\n",
+    }
+
+    assert _infer(rule_runner, "", extra_files=files) == InferredDependencies([])
+    assert _warnings(caplog) == []
+
+
+# ===== Artifacts whose packages are not under their group =====
+
+
+def _jars_of_other_groups(packages: dict[str, list[str]] | None = None) -> dict[str, str | bytes]:
+    return local_jar_artifacts(
+        {
+            "quartz": ["org/quartz/Job.class", "javax/servlet/Servlet.class", "org/w3c/dom/Node.class"],
+            "io": ["org/apache/commons/io/FileUtils.class"],
+            "text": ["org/apache/commons/text/Case.class"],
+        },
+        coordinates={"quartz": ("org.quartz-scheduler", "quartz"), "io": ("commons-io", "io"), "text": ("org.apache.commons", "text")},
+        packages=packages,
+    )
+
+
+@pytest.mark.parametrize(
+    ("name", "artifact"),
+    [
+        ("org.quartz.Job", "quartz"),
+        ("javax.servlet.Servlet", "quartz"),
+        # Of the group `org.apache.commons` by its name, but not in the JAR of that group's artifact.
+        ("org.apache.commons.io.FileUtils", "io"),
+        # The JDK's own, whatever JAR has a copy.
+        ("org.w3c.dom.Node", None),
+    ],
+)
+def test_class_is_found_in_the_jar_of_an_artifact_of_another_group(
+    rule_runner: RuleRunner, caplog, name: str, artifact: str | None
+) -> None:
+    """Nothing used to be inferred for the first two, without a word; the third was a wrong guess."""
+    inferred = _infer(rule_runner, f"(ns my.app)\n\n(def x {name}/VALUE)\n", extra_files=_jars_of_other_groups())
+
+    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name=artifact)] if artifact else [])
+    assert _warnings(caplog) == []
+
+
+def test_packages_do_not_hide_the_other_classes_of_a_jar(rule_runner: RuleRunner, caplog) -> None:
+    """`packages` is often set for one contested package, and is no full list of what is there."""
+    files = _jars_of_other_groups(packages={"quartz": ["org.quartz.impl.**"]})
+
+    inferred = _infer(rule_runner, "(ns my.app)\n\n(def x org.quartz.Job/VALUE)\n", extra_files=files)
+
+    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name="quartz")])
+    assert _warnings(caplog) == []
 
 
 # ===== Nested classes =====

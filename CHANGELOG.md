@@ -7,6 +7,45 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- `pants lint` now uses the directories that `:config-paths` in `.clj-kondo/config.edn` names
+  when they are outside `.clj-kondo/`, such as the `clj-kondo.exports` of a library in the same
+  repository. They used to be left out without a word, and macros they configure were reported as
+  unresolved symbols. A path in which Pants sees no files gives a warning.
+- `pants lint` no longer loses the clj-kondo configuration that libraries ship when the
+  repository has a `config.edn` two directories down in `.clj-kondo/`, such as
+  `.clj-kondo/<org>/<lib>/config.edn`. Every macro that needed it was reported as unresolved.
+- A `#_{:clj-kondo/ignore [...]}` hint in front of a Java call no longer makes clj-kondo crash
+  while it analyses namespaces, which stopped dependency inference for the whole resolve.
+- Hooks in `.clj-kondo/config.edn` no longer print "not found while loading hook" for every file
+  during inference. Hooks and linters set for one namespace, call or tag (`:config-in-ns`,
+  `:config-in-call`, `:config-in-tag`, or `:clj-kondo/config` on the `ns` form) no longer keep the
+  analysis from being cached, and `:skip-comments false` set there no longer has requires in
+  `(comment ...)` blocks inferred. `:lint-as` still counts, wherever it is set.
+- A Java class is no longer reported as ambiguous between artifacts that merely share a Maven
+  group: their JARs say which of them has it. The dependency is now inferred, where before it was
+  left out with a warning. The JARs also give the dependency where a class is not under its
+  artifact's group, such as `org.quartz.Job` in `org.quartz-scheduler:quartz`, which used to be
+  left out without a word unless the artifact set `packages`. A first-party `defrecord` or
+  `deftype` class is no longer attributed to an artifact whose group is the start of its name, in
+  a file that declares or requires the namespace of that class.
+- A generic `target` named `resources` next to `src/` or `test/` no longer fails with
+  `ClasspathSourceMissing`: the resources and files it groups are inferred instead.
+- An error from clj-kondo during inference shows the end of its output, and names the file at
+  fault where several were analysed together.
+
+### Added
+
+- `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
+  analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
+
+### Changed
+
+- Dependency inference has clj-kondo analyse first-party files about 32 at a time, where it
+  used to start it once for each file. Inference is much faster in a large repository when
+  nothing is cached.
+
 ## [0.4.0] - 2026-12-09
 
 This release comes from a review of the whole plugin. Most of it is fixes, and several of
