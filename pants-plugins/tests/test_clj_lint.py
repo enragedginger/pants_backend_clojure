@@ -293,6 +293,93 @@ def test_clj_kondo_config_file_is_not_seen_while_pants_ignores_the_directory(rul
     assert "example.clj:4:9: warning: unused binding y" in lint_result.stdout
 
 
+# A macro that binds a name, which clj-kondo reports as unresolved unless it is told how to read it.
+_USES_A_MACRO = """\
+(ns example
+  (:require [lib.macros :refer [with-thing]]))
+
+(defn run []
+  (with-thing [x 1] x))
+"""
+_UNRESOLVED = "Unresolved symbol: x"
+
+
+@pytest.mark.parametrize(
+    "configs",
+    [
+        pytest.param(
+            {
+                ".clj-kondo/config.edn": '{:config-paths ["../lib/exports/org/lib"]}\n',
+                "lib/exports/org/lib/config.edn": "{:lint-as {lib.macros/with-thing clojure.core/let}}\n",
+            },
+            id="outside-the-config-directory",
+        ),
+        pytest.param(
+            {
+                ".clj-kondo/config.edn": '{:config-paths ["extra"]}\n',
+                ".clj-kondo/extra/config.edn": "{:lint-as {lib.macros/with-thing clojure.core/let}}\n",
+            },
+            id="inside-the-config-directory",
+        ),
+        pytest.param(
+            {
+                ".clj-kondo/config.edn": '{:config-paths ["../a"]}\n',
+                "a/config.edn": '{:config-paths ["../b"]}\n',
+                "b/config.edn": '{:config-paths ["../a"] :lint-as {lib.macros/with-thing clojure.core/let}}\n',
+            },
+            id="named-by-another-one",
+        ),
+        pytest.param(
+            {
+                ".clj-kondo/config.edn": '{:config-paths ["../lib/exports/org/lib"]}\n',
+                "lib/exports/org/lib/config.edn": "{:hooks {:analyze-call {lib.macros/with-thing hooks.lib/with-thing}}}\n",
+                "lib/exports/org/lib/hooks/lib.clj_kondo": (
+                    "(ns hooks.lib (:require [clj-kondo.hooks-api :as api]))\n"
+                    "(defn with-thing [{:keys [node]}]\n"
+                    "  {:node (api/list-node (list* (api/token-node 'let) (rest (:children node))))})\n"
+                ),
+            },
+            id="with-hooks",
+        ),
+    ],
+)
+def test_directories_that_config_paths_names_are_used(
+    rule_runner_that_sees_clj_kondo_config: RuleRunner, caplog: pytest.LogCaptureFixture, configs: dict[str, str]
+) -> None:
+    rule_runner = rule_runner_that_sees_clj_kondo_config
+    sources = {"BUILD": "clojure_source(name='example', source='example.clj')", "example.clj": _USES_A_MACRO}
+
+    rule_runner.write_files({**sources, **configs, ".clj-kondo/config.edn": "{}\n"})
+    assert _UNRESOLVED in run_clj_kondo(rule_runner, [Address("", target_name="example")]).stdout
+
+    rule_runner.write_files(configs)
+    lint_result = run_clj_kondo(rule_runner, [Address("", target_name="example")])
+
+    assert _UNRESOLVED not in lint_result.stdout
+    assert lint_result.exit_code == 0
+    assert ":config-paths" not in caplog.text
+
+
+@pytest.mark.parametrize("path", ["../missing", "missing", "../../elsewhere", "/etc", ".."])
+def test_config_path_that_pants_cannot_use_gives_a_warning(
+    rule_runner_that_sees_clj_kondo_config: RuleRunner, caplog: pytest.LogCaptureFixture, path: str
+) -> None:
+    """clj-kondo passes over such a path in silence."""
+    rule_runner = rule_runner_that_sees_clj_kondo_config
+    rule_runner.write_files(
+        {
+            ".clj-kondo/config.edn": f'{{:config-paths ["{path}"]}}\n',
+            "BUILD": "clojure_source(name='example', source='example.clj')",
+            "example.clj": "(ns example)\n",
+        }
+    )
+
+    lint_result = run_clj_kondo(rule_runner, [Address("", target_name="example")])
+
+    assert lint_result.exit_code == 0
+    assert caplog.text.count(f"without the configuration in '{path}'") == 1
+
+
 def test_clj_kondo_with_cljc_files(rule_runner: RuleRunner) -> None:
     """Test that clj-kondo lints .cljc files."""
     rule_runner.write_files(
