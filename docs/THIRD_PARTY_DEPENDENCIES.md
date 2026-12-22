@@ -148,7 +148,10 @@ that none of its patterns cover are still found, so you only need a pattern for 
 you want to settle. (`packages` is the same field Pants' Java inference uses; a pattern written
 for Java packages does not cost the artifact its Clojure namespaces. The reverse does not hold:
 for Java classes, Pants maps an artifact with no `packages` to everything under its group, and
-setting `packages` replaces that default.)
+setting `packages` replaces that default. Where that default gives a class several owners, as it
+does for artifacts that share a group, Clojure inference looks in their JARs and keeps those that
+have the class. Where it finds no owner, as for `org.quartz.Job` in `org.quartz-scheduler:quartz`,
+Clojure inference looks in the JARs of all the resolve's `jvm_artifact` targets.)
 
 Keep a pattern as narrow as what the artifact owns. Because a claim wins over every JAR, a broad
 one takes namespaces that belong to other libraries, and nothing warns you: `packages=["clojure.**"]`

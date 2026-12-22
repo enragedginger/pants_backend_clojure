@@ -481,7 +481,9 @@ any library configuration that is there (`.clj-kondo/imports/<org>/<lib>/`), whi
 place of what the library ships. Editors and clojure-lsp write library configuration into that
 directory by themselves, so either commit it or put it in `.gitignore`: what is there on one
 machine and not on another makes the two lint differently. A configuration in your home
-directory (`~/.config/clj-kondo`) is not read. **Pants does not see `.clj-kondo/` unless you
+directory (`~/.config/clj-kondo`) is not read. Directories that `:config-paths` in your
+`config.edn` names are used too, wherever they are in the repository, and Pants warns about one
+in which it sees no files. **Pants does not see `.clj-kondo/` unless you
 un-ignore it**, because it ignores every directory whose name starts with a dot:
 
 ```toml
@@ -494,6 +496,14 @@ To lint without any knowledge of third-party dependencies:
 ```toml
 [clj-kondo]
 use_classpath = false
+```
+
+To use the clj-kondo configuration that libraries ship, but not check calls into them, which is
+what linting after `clj-kondo --copy-configs --skip-lint` gives you outside Pants:
+
+```toml
+[clj-kondo]
+library_configs_only = true
 ```
 
 ### Formatting with cljfmt
