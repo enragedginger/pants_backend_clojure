@@ -490,20 +490,28 @@ def test_sibling_directory_without_a_resources_target(rule_runner: RuleRunner, r
 
 
 @pytest.mark.parametrize(
-    "resources_target",
+    ("resources_target", "inferred_names"),
     [
-        pytest.param("resource(name='resources', source='config.edn')", id="resource"),
-        pytest.param("files(name='resources', sources=['*.edn'])", id="files"),
-        pytest.param("file(name='resources', source='config.edn')", id="file"),
-        pytest.param("resources(name='data', sources=['*.edn'])\ntarget(name='resources', dependencies=[':data'])", id="target"),
+        pytest.param("resource(name='resources', source='config.edn')", ["resources"], id="resource"),
+        pytest.param("files(name='resources', sources=['*.edn'])", ["resources"], id="files"),
+        pytest.param("file(name='resources', source='config.edn')", ["resources"], id="file"),
+        pytest.param("resources(name='data', sources=['*.edn'])\ntarget(name='resources', dependencies=[':data'])", ["data"], id="target"),
+        pytest.param(
+            "resources(name='data', sources=['*.edn'])\nfiles(name='loose', sources=['*.edn'])\n"
+            "target(name='group', dependencies=[':loose', '//3rdparty/jvm:org.clojure_clojure'])\n"
+            "target(name='resources', dependencies=[':data', ':group'])",
+            ["data", "loose"],
+            id="nested targets",
+        ),
     ],
 )
-def test_infer_sibling_resources_of_other_kinds(rule_runner: RuleRunner, resources_target: str) -> None:
+def test_infer_sibling_resources_of_other_kinds(rule_runner: RuleRunner, resources_target: str, inferred_names: list[str]) -> None:
     """Besides a `resources` generator, the target may be a `resource`, `files`, `file` or `target`.
 
     `files` are not put on the classpath, but the test goal copies them into the sandbox for
     tests that read them by path, so a `files` target next to `src/` is a dependency too. A
-    generic `target` has no sources of its own; it groups resources and files under one name.
+    generic `target` groups resources and files under one name. Those are the dependencies, and
+    not the `target`, which Pants fails to put on a JVM classpath.
     """
     rule_runner.write_files(
         {
@@ -517,7 +525,7 @@ def test_infer_sibling_resources_of_other_kinds(rule_runner: RuleRunner, resourc
 
     inferred = _infer_sibling_resources(rule_runner, Address("mylib/src", target_name="lib"))
 
-    assert inferred == InferredDependencies([Address("mylib/resources", target_name="resources")])
+    assert inferred == InferredDependencies([Address("mylib/resources", target_name=name) for name in inferred_names])
 
 
 def test_sibling_target_named_resources_must_hold_resources_or_files(rule_runner: RuleRunner) -> None:
@@ -853,6 +861,35 @@ def test_infer_first_party_under_a_source_root(rule_runner: RuleRunner) -> None:
         "my-app.core": (Address("project/src", target_name="core"),),
         "my-app.main": (Address("project/src", target_name="main"),),
     }
+
+
+def test_files_are_analysed_in_batches_and_a_change_redoes_only_its_own(rule_runner: RuleRunner) -> None:
+    """Starting clj-kondo costs more than analysing a file, so it is not started for each. But
+    one run over all the files would have to be done again whenever any of them changed."""
+    count = 400
+    files = {f"src/app/n{i}.clj": f"(ns app.n{i} (:require [app.n{(i + 1) % count}]))\n" for i in range(count)}
+    rule_runner.write_files({**_3RDPARTY_WITH_NOTHING_LOCKED, "src/BUILD": "clojure_sources(name='app', sources=['app/*.clj'])\n", **files})
+
+    def processes_run() -> int:
+        metrics = rule_runner.scheduler.get_metrics()
+        return metrics.get("local_execution_requests", 0) + metrics.get("local_cache_requests_cached", 0)
+
+    def dependencies_of(i: int) -> InferredDependencies:
+        return _infer_source_dependencies(rule_runner, Address("src", target_name="app", relative_file_path=f"app/n{i}.clj"))
+
+    def address(i: int) -> Address:
+        return Address("src", target_name="app", relative_file_path=f"app/n{i}.clj")
+
+    assert dependencies_of(7) == InferredDependencies([address(8)])
+    first = processes_run()
+    assert 1 < first < 40
+
+    assert dependencies_of(200) == InferredDependencies([address(201)])
+    assert processes_run() == first
+
+    rule_runner.write_files({"src/app/n7.clj": "(ns app.n7 (:require [app.n9]))\n"})
+    assert dependencies_of(7) == InferredDependencies([address(9)])
+    assert processes_run() == first + 1
 
 
 def test_path_suffix_alone_does_not_provide_a_namespace(rule_runner: RuleRunner) -> None:

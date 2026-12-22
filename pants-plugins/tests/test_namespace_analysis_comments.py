@@ -100,23 +100,32 @@ def test_ns_form_in_a_comment_block_does_not_name_the_file(rule_runner: RuleRunn
 _NS_METADATA_SOURCE = _PROFILED.replace("(ns example.core\n", "(ns example.core\n  {:clj-kondo/config '{:skip-comments false}}\n")
 
 
+_OPTED_IN = "{:config-in-comment {:skip-comments false}}"
+_OPTED_IN_BY_METADATA = _PROFILED.replace("(ns example.core\n", f"(ns example.core\n  {{:clj-kondo/config '{_OPTED_IN}}}\n")
+
+
 @pytest.mark.parametrize(
     ("user_config", "source"),
     [
         ("{:skip-comments false}", _PROFILED),
-        ("{:config-in-comment {:skip-comments false}}", _PROFILED),
+        (_OPTED_IN, _PROFILED),
         ("{:config-in-ns {example.core {:skip-comments false}}}", _PROFILED),
+        (f"{{:config-in-ns {{example.core {_OPTED_IN}}}}}", _PROFILED),
         (None, _NS_METADATA_SOURCE),
+        (None, _OPTED_IN_BY_METADATA),
     ],
-    ids=["top level", "config-in-comment", "config-in-ns", "ns metadata"],
+    ids=[
+        "top level",
+        "config-in-comment",
+        "config-in-ns",
+        "config-in-comment in config-in-ns",
+        "ns metadata",
+        "config-in-comment in ns metadata",
+    ],
 )
 def test_user_config_cannot_bring_comment_blocks_back(rule_runner: RuleRunner, user_config: str | None, source: str) -> None:
-    """Someone may want their comment blocks linted; that is no statement about dependencies.
-
-    The analysis config sets `:skip-comments true` under `:config-in-comment`, which beats all
-    four. Set at the top level instead, it beat only the first of them.
-    """
-    assert _PROFILED != _NS_METADATA_SOURCE
+    """Someone may want their comment blocks linted; that is no statement about dependencies."""
+    assert _PROFILED not in (_NS_METADATA_SOURCE, _OPTED_IN_BY_METADATA)
 
     analysis = analyze(rule_runner, {"example/core.clj": source}, user_config=user_config)
 
@@ -124,28 +133,12 @@ def test_user_config_cannot_bring_comment_blocks_back(rule_runner: RuleRunner, u
     assert analysis.java_classes == FrozenDict({"example/core.clj": ("java.util.UUID",)})
 
 
-_OPTED_IN = "{:config-in-comment {:skip-comments false}}"
-_OPTED_IN_BY_METADATA = _PROFILED.replace("(ns example.core\n", f"(ns example.core\n  {{:clj-kondo/config '{_OPTED_IN}}}\n")
+def test_user_config_is_read(rule_runner: RuleRunner) -> None:
+    """The tests above would pass if this fixture's `.clj-kondo/config.edn` were never seen."""
+    source = '(ns example.core (:require [example.dev :as dev]))\n(dev/note (java.io.File. "notes"))\n'
 
+    without_config = analyze(rule_runner, {"example/core.clj": source})
+    with_config = analyze(rule_runner, {"example/core.clj": source}, user_config="{:lint-as {example.dev/note clojure.core/comment}}")
 
-@pytest.mark.parametrize(
-    ("user_config", "source"),
-    [(None, _OPTED_IN_BY_METADATA), (f"{{:config-in-ns {{example.core {_OPTED_IN}}}}}", _PROFILED)],
-    ids=["ns metadata", "config-in-ns"],
-)
-def test_namespace_scoped_config_in_comment_brings_comment_blocks_back(
-    rule_runner: RuleRunner, user_config: str | None, source: str
-) -> None:
-    """The known exception: `:config-in-comment {:skip-comments false}` scoped to a namespace.
-
-    clj-kondo merges namespace-scoped config after the analysis config, so this outranks the
-    analysis config's own `:config-in-comment`, and that namespace's comment blocks are read.
-    This pins the behaviour so that a clj-kondo upgrade that changes it is noticed. The
-    `config-in-ns` case also shows that this fixture's `.clj-kondo/config.edn` is read at all,
-    which the cases above rely on.
-    """
-    assert _OPTED_IN_BY_METADATA != _PROFILED
-
-    analysis = analyze(rule_runner, {"example/core.clj": source}, user_config=user_config)
-
-    assert analysis.requires == FrozenDict({"example/core.clj": ("clj-async-profiler.core", "clojure.string")})
+    assert without_config.java_classes == FrozenDict({"example/core.clj": ("java.io.File",)})
+    assert with_config.java_classes == FrozenDict({})
