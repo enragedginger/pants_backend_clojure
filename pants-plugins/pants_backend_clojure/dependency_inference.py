@@ -154,6 +154,8 @@ async def infer_clojure_source_dependencies(
         if maybe_disambiguated:
             dependencies.add(maybe_disambiguated)
 
+    namespaces_of_file = required_namespaces.union(namespace_analysis.namespace_definitions.get(file_path, ()))
+
     # Handle Java classes using SymbolMapping
     for class_name in sorted(java_classes):
         # Query symbol mapping for this class
@@ -170,17 +172,17 @@ async def infer_clojure_source_dependencies(
         # class, the JARs of the others may have it: `org.quartz.Job` is in an artifact of the
         # group `org.quartz-scheduler`.
         for matches in symbol_matches.values() or [()]:
-            may_have_it = third_party.without_those_that_lack_class(class_name, matches)
-            if may_have_it:
-                candidates = may_have_it
-            elif first_party.may_define_class(class_name):
+            candidates = third_party.without_those_that_lack_class(class_name, matches) or third_party.addresses_with_class(class_name)
+            if candidates:
+                pass
+            elif first_party.may_define_class(class_name, used_in=namespaces_of_file):
                 # A record or type of first-party Clojure code, and not of the artifact whose group
                 # happens to be the start of its name. The file requires its namespace for it.
                 continue
             else:
                 # In no JAR of a declared artifact, it is perhaps in one that a match brings along.
                 # There is no telling which, so this is as if nothing were known of the JARs.
-                candidates = third_party.addresses_with_class(class_name) or tuple(matches)
+                candidates = tuple(matches)
             if not candidates:
                 continue
             nested = sorted(java_classes[class_name] - {class_name})
@@ -322,13 +324,20 @@ async def infer_clojure_resource_dependency(
         return InferredDependencies([])
 
     # A target of another kind that merely happens to be named "resources" is not a dependency,
-    # and nor is one that a generic `target` groups with resources.
+    # and nor is one that a generic `target` groups with resources. One that is ignored in the
+    # `dependencies` of the Clojure target is left out with all that it groups. Pants would leave
+    # out only the very address that is named.
+    ignored = (
+        await determine_explicitly_provided_dependencies(
+            ExplicitlyProvidedDependenciesRequest(request.field_set.dependencies), **implicitly()
+        )
+    ).ignores
     found: set[Address] = set()
     seen: set[Address] = set()
     pending: list[Target] = [wrapped_target.target]
     while pending:
         target = pending.pop()
-        if target.address in seen:
+        if target.address in seen or target.address in ignored:
             continue
         seen.add(target.address)
         if isinstance(target, GenericTarget):

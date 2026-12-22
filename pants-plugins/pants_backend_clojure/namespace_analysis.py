@@ -60,37 +60,49 @@ def _excerpt(output: bytes, limit: int = 2000) -> str:
     return f"{text[:half]}\n... ({len(text) - 2 * half} more characters) ...\n{text[-half:]}"
 
 
-# What a source file says to clj-kondo, and text of the same length that says nothing to it.
-_WORDS_TO_CLJ_KONDO = {
-    b":clj-kondo/ignore": b":clj-kondo/ignorE",
-    b":clj-kondo/config": b":clj-kondo/confiG",
+# Keywords that make clj-kondo do what an analysis must not, each with one of the same length that
+# means nothing to it.
+_IGNORE_HINT = {b":clj-kondo/ignore": b":clj-kondo/ignorE"}
+_CONFIG_ABOUT_LINTING = {
+    b":linters": b":linterS",
+    b":hooks": b":hookS",
+    b":skip-comments": b":skip-commentS",
 }
 
 
-# Awaited by the rule below, and so defined above it.
-async def _without_words_to_clj_kondo(digest: Digest) -> Digest:
-    """The source files with what they say to clj-kondo made meaningless. It is about linting.
+def _silenced(path: str, content: bytes) -> bytes:
+    """A source or config file with the parts that are about linting made meaningless to clj-kondo.
 
     - `#_{:clj-kondo/ignore [...]}`: clj-kondo copies such a hint into its account of a Java class
       used right after it, and then cannot write the list of linters as JSON: it stops with
       "Cannot JSON encode object of class: class clojure.core$vec" and prints no analysis (seen
       with 2026.01.19 and 2026.10.20).
-    - `(ns a {:clj-kondo/config '{...}})`: clj-kondo merges this over the config that the process
-      gives it, so it could turn a linter on, name a hook that is not in the sandbox, or have
-      comment blocks read. The first two make clj-kondo exit 2 or 3, which Pants does not cache.
+    - Linters, hooks and `:skip-comments` in configuration. Set for one namespace, call or tag
+      (`:config-in-ns`, `:config-in-call`, `:config-in-tag`, or `:clj-kondo/config` on an `ns`
+      form), they are merged over the config that the process gives clj-kondo. So they could turn
+      a linter on, name a hook that is not in the sandbox, or have comment blocks read. The first
+      two make clj-kondo exit 2 or 3, which Pants does not cache.
+
+    The rest of the configuration stays, wherever it is set: `:lint-as` says which macros import
+    classes or require namespaces, and so has a say in what a file depends on.
     """
+    keywords = dict(_IGNORE_HINT)
+    # A source file can hold configuration only by naming clj-kondo. In others these are keywords
+    # of the program, and no concern of this.
+    if path.endswith(".edn") or b"clj-kondo" in content:
+        keywords.update(_CONFIG_ABOUT_LINTING)
+    for keyword, nothing in keywords.items():
+        content = content.replace(keyword, nothing)
+    return content
+
+
+# Awaited by the rule below, and so defined above it.
+async def _without_what_is_about_linting(digest: Digest) -> Digest:
     contents = await get_digest_contents(digest)
-    if not any(words in file.content for file in contents for words in _WORDS_TO_CLJ_KONDO):
+    silenced = [FileContent(file.path, _silenced(file.path, file.content), is_executable=file.is_executable) for file in contents]
+    if all(new.content == file.content for new, file in zip(silenced, contents, strict=True)):
         return digest
-
-    def silenced(content: bytes) -> bytes:
-        for words, nothing in _WORDS_TO_CLJ_KONDO.items():
-            content = content.replace(words, nothing)
-        return content
-
-    return await create_digest(
-        CreateDigest(FileContent(file.path, silenced(file.content), is_executable=file.is_executable) for file in contents)
-    )
+    return await create_digest(CreateDigest(silenced))
 
 
 @dataclass(frozen=True)
@@ -175,7 +187,10 @@ async def clojure_namespace_analysis_process(
         ),
     )
 
-    sources = await _without_words_to_clj_kondo(request.snapshot.digest)
+    sources, config = await concurrently(
+        _without_what_is_about_linting(request.snapshot.digest),
+        _without_what_is_about_linting(config_files.snapshot.digest),
+    )
 
     # clj-kondo looks for a `.clj-kondo` directory where it runs, and failing that in every
     # directory above. One that it finds above, it takes its configuration from and keeps its
@@ -190,7 +205,7 @@ async def clojure_namespace_analysis_process(
                 sources,
                 downloaded.digest,
                 own_config_directory,
-                config_files.snapshot.digest,
+                config,
             ]
         ),
     )
@@ -206,11 +221,8 @@ async def clojure_namespace_analysis_process(
     # turn one back on). clj-kondo exits 2 or 3 when it has lint findings, which most real code
     # does, and Pants only caches a process that exits 0: with the linters on, the analysis of
     # most files would be recomputed after every pantsd restart and on every CI run. The analysis
-    # does not depend on the linters.
-    #
-    # `:config-in-ns ^:replace {}` is there because config scoped to a namespace is merged after
-    # this one and would outrank it. What a file says for its own namespace is taken out of the
-    # file, see `_without_words_to_clj_kondo`.
+    # does not depend on the linters. Config that is scoped to a namespace, call or tag is merged
+    # after this one and would outrank it: see `_silenced` for what is done about that.
     #
     # `:hooks ^:replace {}` drops the hooks that the user's config names. Their code is not in the
     # sandbox, and clj-kondo would complain of that for every form that has a hook, which for
@@ -241,7 +253,7 @@ async def clojure_namespace_analysis_process(
                 "--lint",
                 *request.snapshot.files,
                 "--config",
-                "{:linters ^:replace {} :hooks ^:replace {} :config-in-ns ^:replace {} :cljc {:features ^:replace [:clj]}"
+                "{:linters ^:replace {} :hooks ^:replace {} :cljc {:features ^:replace [:clj]}"
                 " :config-in-comment {:skip-comments true}"
                 " :output {:analysis {:java-class-usages true :var-usages false :var-definitions false} :format :json}}",
             ],

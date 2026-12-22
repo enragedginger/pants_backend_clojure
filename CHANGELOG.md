@@ -19,9 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A `#_{:clj-kondo/ignore [...]}` hint in front of a Java call no longer makes clj-kondo crash
   while it analyses namespaces, which stopped dependency inference for the whole resolve.
 - Hooks in `.clj-kondo/config.edn` no longer print "not found while loading hook" for every file
-  during inference. Neither they nor clj-kondo configuration scoped to one namespace
-  (`:config-in-ns`, or `:clj-kondo/config` on the `ns` form) keep the analysis from being cached
-  any more, and such configuration can no longer have requires in `(comment ...)` blocks inferred.
+  during inference. Hooks and linters set for one namespace, call or tag (`:config-in-ns`,
+  `:config-in-call`, `:config-in-tag`, or `:clj-kondo/config` on the `ns` form) no longer keep the
+  analysis from being cached, and `:skip-comments false` set there no longer has requires in
+  `(comment ...)` blocks inferred. `:lint-as` still counts, wherever it is set.
 - A Java class is no longer reported as ambiguous between artifacts that merely share a Maven
   group: their JARs say which of them has it. The dependency is now inferred, where before it was
   left out with a warning. The JARs also give the dependency where a class is not under its

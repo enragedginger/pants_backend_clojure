@@ -528,6 +528,48 @@ def test_infer_sibling_resources_of_other_kinds(rule_runner: RuleRunner, resourc
     assert inferred == InferredDependencies([Address("mylib/resources", target_name=name) for name in inferred_names])
 
 
+@pytest.mark.parametrize(
+    ("ignored", "inferred_names"),
+    [("resources", []), ("group", ["data"]), ("data", ["loose"])],
+)
+def test_what_is_ignored_of_a_grouping_target_named_resources(rule_runner: RuleRunner, ignored: str, inferred_names: list[str]) -> None:
+    """Ignoring a group ignores what it groups. Pants itself only leaves out the address that is named."""
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "mylib/src/BUILD": f"clojure_source(name='lib', source='my/core.clj', dependencies=['!mylib/resources:{ignored}'])",
+            "mylib/src/my/core.clj": "(ns my.core)\n",
+            "mylib/resources/BUILD": (
+                "resources(name='data', sources=['*.edn'])\nfiles(name='loose', sources=['*.edn'])\n"
+                "target(name='group', dependencies=[':loose'])\ntarget(name='resources', dependencies=[':data', ':group'])\n"
+            ),
+            "mylib/resources/config.edn": "{}\n",
+        }
+    )
+
+    inferred = _infer_sibling_resources(rule_runner, Address("mylib/src", target_name="lib"))
+
+    assert inferred == InferredDependencies([Address("mylib/resources", target_name=name) for name in inferred_names])
+
+
+def test_source_written_with_a_leading_dot_provides_its_namespace(rule_runner: RuleRunner) -> None:
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "src/app/BUILD": "clojure_source(name='util', source='./util.clj')\nclojure_source(name='core', source='./core.clj')",
+            "src/app/util.clj": "(ns app.util)\n",
+            "src/app/core.clj": "(ns app.core (:require [app.util]))\n",
+        }
+    )
+    target = rule_runner.get_target(Address("src/app", target_name="core"))
+
+    inferred = rule_runner.request(
+        InferredDependencies, [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(target))]
+    )
+
+    assert inferred == InferredDependencies([Address("src/app", target_name="util")])
+
+
 def test_sibling_target_named_resources_must_hold_resources_or_files(rule_runner: RuleRunner) -> None:
     """A target that is merely named `resources` is not a dependency.
 

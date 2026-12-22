@@ -11,14 +11,16 @@ clj-kondo over every Clojure file.
 from __future__ import annotations
 
 import logging
+import os
 from collections import ChainMap, defaultdict
+from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import PurePath
 
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.engine.addresses import Address
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import AllTargets, Targets
+from pants.engine.target import AllTargets, Target, Targets
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmResolveField
 from pants.source.source_root import SourceRootConfig, SourceRootsRequest, get_optional_source_roots
@@ -73,15 +75,28 @@ class FirstPartyClojureNamespaces:
     # The same namespaces, munged: the Java packages of the types they define.
     packages_of_types: frozenset[str]
 
-    def may_define_class(self, class_name: str) -> bool:
+    def may_define_class(self, class_name: str, used_in: Iterable[str]) -> bool:
         """Whether the class can be a record or type (`defrecord`, `deftype`) of one of these namespaces.
+
+        `used_in` are the namespaces that the file naming the class declares and requires. A type
+        exists only once its namespace is loaded, so it has to be of one of those: without that, a
+        Java class is not mistaken for one because its package is named as some namespace is.
 
         clj-kondo names a file's own types after the namespace as it is written, with its dashes.
         """
-        return munge_namespace(class_name.rpartition(".")[0]) in self.packages_of_types
+        package = munge_namespace(class_name.rpartition(".")[0])
+        return package in self.packages_of_types and any(package == munge_namespace(namespace) for namespace in used_in)
 
     def addresses_for_namespace(self, namespace: str) -> tuple[Address, ...]:
         return self.mapping.get(namespace, ())
+
+
+def _path_of(target: Target) -> str:
+    """The path of a target's source file as snapshots, and so clj-kondo's analysis, have it.
+
+    `source` may be written `./core.clj`, and `file_path` keeps the dot.
+    """
+    return os.path.normpath(target[ClojureSourceField].file_path)
 
 
 # How many files clj-kondo is given at a time, about. Starting it costs far more than analysing a
@@ -105,9 +120,7 @@ async def analyze_first_party_clojure_files(
 ) -> FirstPartyClojureAnalysis:
     # By path and not by address, so that resolves that share files share the batches too.
     sources = {
-        tgt[ClojureSourceField].file_path: tgt[ClojureSourceField]
-        for tgt in clojure_targets
-        if tgt[JvmResolveField].normalized_value(jvm) == request.resolve
+        _path_of(tgt): tgt[ClojureSourceField] for tgt in clojure_targets if tgt[JvmResolveField].normalized_value(jvm) == request.resolve
     }
     # The batches are cut at places that depend on the paths near them, so that a file that is
     # added or removed changes its own batch and leaves the others as they were.
@@ -201,7 +214,7 @@ async def map_first_party_clojure_namespaces(
     # namespace of the file that it would do for.
     roots_needed: dict[str, dict[str, str]] = {}
     for tgt in targets:
-        file_path = tgt[ClojureSourceField].file_path
+        file_path = _path_of(tgt)
         for namespace in analysis.namespace_definitions.get(file_path, ()):
             if provides_namespace(file_path, namespace):
                 providers[namespace].add(tgt.address)

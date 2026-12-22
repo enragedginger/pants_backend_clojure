@@ -500,16 +500,28 @@ def test_unparseable_file_exits_zero(rule_runner: RuleRunner) -> None:
         ("{:clj-kondo/config '{:hooks {:analyze-call {example.core/shout hooks.nowhere/shout}}}}", None),
         ("", "{:config-in-ns {example.core {:linters {:missing-docstring {:level :error}}}}}"),
         ("", "{:config-in-ns {example.core {:hooks {:analyze-call {example.core/shout hooks.nowhere/shout}}}}}"),
+        ("", "{:config-in-call {clojure.core/defn {:linters {:redundant-do {:level :error}}}}}"),
+        ("", "{:config-in-tag {my/tag {:linters {:redundant-do {:level :error}}}}}"),
     ],
-    ids=["linter in ns metadata", "hook in ns metadata", "linter in config-in-ns", "hook in config-in-ns"],
+    ids=[
+        "linter in ns metadata",
+        "hook in ns metadata",
+        "linter in config-in-ns",
+        "hook in config-in-ns",
+        "linter in config-in-call",
+        "linter in config-in-tag",
+    ],
 )
-def test_namespace_scoped_config_does_not_keep_the_analysis_from_being_cached(
+def test_scoped_config_does_not_keep_the_analysis_from_being_cached(
     rule_runner_with_user_config: RuleRunner, ns_metadata: str, user_config: str | None
 ) -> None:
-    """clj-kondo applies config scoped to a namespace after the config it is given, and exits 2 or
-    3 for what a linter turned on there finds, or (from some version after 2026.01.19) for a hook
-    that it cannot load."""
-    source = f"(ns example.core\n  {ns_metadata}\n  (:require [clojure.string :as str]))\n(defn shout [s] (str/upper-case s))\n(shout 1)\n"
+    """clj-kondo applies config scoped to a namespace, call or tag after the config it is given, and
+    exits 2 or 3 for what a linter turned on there finds, or (from some version after 2026.01.19)
+    for a hook that it cannot load."""
+    source = (
+        f"(ns example.core\n  {ns_metadata}\n  (:require [clojure.string :as str]))\n"
+        "(defn shout [s] (do (do (str/upper-case s) 1)))\n(shout 1)\n#my/tag (do (do 1 2))\n"
+    )
     files = {"example.clj": source, **({".clj-kondo/config.edn": user_config} if user_config else {})}
 
     _, result = run_clj_kondo(rule_runner_with_user_config, files, sources=["example.clj"])
@@ -518,6 +530,29 @@ def test_namespace_scoped_config_does_not_keep_the_analysis_from_being_cached(
     analysis = analyze_files(rule_runner_with_user_config, files, sources=["example.clj"])
     assert analysis.namespaces == FrozenDict({"example.clj": "example.core"})
     assert analysis.requires == FrozenDict({"example.clj": ("clojure.string",)})
+
+
+@pytest.mark.parametrize(
+    ("ns_metadata", "user_config"),
+    [
+        ("", "{:lint-as {example.dev/imp clojure.core/import}}"),
+        ("", "{:config-in-ns {example.core {:lint-as {example.dev/imp clojure.core/import}}}}"),
+        ("{:clj-kondo/config '{:lint-as {example.dev/imp clojure.core/import} :linters {:missing-docstring {:level :error}}}}", None),
+    ],
+    ids=["top level", "config-in-ns", "ns metadata"],
+)
+def test_lint_as_says_what_a_macro_does_wherever_it_is_set(
+    rule_runner_with_user_config: RuleRunner, ns_metadata: str, user_config: str | None
+) -> None:
+    """Unlike linters and hooks, `:lint-as` tells clj-kondo of classes that a file imports."""
+    source = f"(ns example.core\n  {ns_metadata}\n  (:require [example.dev :as dev]))\n(dev/imp [org.acme Thing Other])\n(defn f [] 1)\n"
+    files = {"example.clj": source, **({".clj-kondo/config.edn": user_config} if user_config else {})}
+
+    _, result = run_clj_kondo(rule_runner_with_user_config, files, sources=["example.clj"])
+    assert result.exit_code == 0
+
+    analysis = analyze_files(rule_runner_with_user_config, files, sources=["example.clj"])
+    assert analysis.java_classes == FrozenDict({"example.clj": ("org.acme.Other", "org.acme.Thing")})
 
 
 def test_clj_kondo_failure_raises_with_its_stderr(rule_runner_with_user_config: RuleRunner) -> None:
