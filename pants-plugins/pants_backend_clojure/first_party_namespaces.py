@@ -75,17 +75,20 @@ class FirstPartyClojureNamespaces:
     # The same namespaces, munged: the Java packages of the types they define.
     packages_of_types: frozenset[str]
 
-    def may_define_class(self, class_name: str, used_in: Iterable[str]) -> bool:
+    def may_define_class(self, class_name: str, used_in: Iterable[str] | None = None) -> bool:
         """Whether the class can be a record or type (`defrecord`, `deftype`) of one of these namespaces.
 
-        `used_in` are the namespaces that the file naming the class declares and requires. A type
-        exists only once its namespace is loaded, so it has to be of one of those: without that, a
-        Java class is not mistaken for one because its package is named as some namespace is.
+        `used_in` are the namespaces that the file naming the class declares and requires. If given,
+        the class has to be of one of those. A type exists only once its namespace is loaded, so
+        this tells it from a Java class whose package is named as some namespace is. It misses a
+        type whose namespace the file leaves to other code to load.
 
         clj-kondo names a file's own types after the namespace as it is written, with its dashes.
         """
         package = munge_namespace(class_name.rpartition(".")[0])
-        return package in self.packages_of_types and any(package == munge_namespace(namespace) for namespace in used_in)
+        if package not in self.packages_of_types:
+            return False
+        return used_in is None or any(package == munge_namespace(namespace) for namespace in used_in)
 
     def addresses_for_namespace(self, namespace: str) -> tuple[Address, ...]:
         return self.mapping.get(namespace, ())

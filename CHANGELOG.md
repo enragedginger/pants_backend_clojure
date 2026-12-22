@@ -28,7 +28,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   left out with a warning. The JARs also give the dependency where a class is not under its
   artifact's group, such as `org.quartz.Job` in `org.quartz-scheduler:quartz`, which used to be
   left out without a word unless the artifact set `packages`. A first-party `defrecord` or
-  `deftype` class is no longer attributed to an artifact whose group is the start of its name.
+  `deftype` class is no longer attributed to an artifact whose group is the start of its name, in
+  a file that declares or requires the namespace of that class.
 - A generic `target` named `resources` next to `src/` or `test/` no longer fails with
   `ClasspathSourceMissing`: the resources and files it groups are inferred instead.
 - An error from clj-kondo during inference shows the end of its output, and names the file at

@@ -173,26 +173,29 @@ async def infer_clojure_source_dependencies(
         # group `org.quartz-scheduler`.
         for matches in symbol_matches.values() or [()]:
             candidates = third_party.without_those_that_lack_class(class_name, matches) or third_party.addresses_with_class(class_name)
-            if candidates:
-                pass
-            elif first_party.may_define_class(class_name, used_in=namespaces_of_file):
-                # A record or type of first-party Clojure code, and not of the artifact whose group
-                # happens to be the start of its name. The file requires its namespace for it.
-                continue
-            else:
+            perhaps_first_party = False
+            if not candidates:
+                if first_party.may_define_class(class_name, used_in=namespaces_of_file):
+                    # A record or type of first-party Clojure code, and not of the artifact whose
+                    # group happens to be the start of its name. The file requires its namespace.
+                    continue
                 # In no JAR of a declared artifact, it is perhaps in one that a match brings along.
                 # There is no telling which, so this is as if nothing were known of the JARs.
                 candidates = tuple(matches)
+                perhaps_first_party = first_party.may_define_class(class_name)
             if not candidates:
                 continue
             nested = sorted(java_classes[class_name] - {class_name})
             as_written = f" (as {', '.join(f'`{name}`' for name in nested)})" if nested else ""
-            explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
-                candidates,
-                field_set.address,
-                import_reference="class",
-                context=f"The target {field_set.address} uses the class `{class_name}`{as_written}",
-            )
+            # A file can name a first-party type and leave it to other code to load its namespace.
+            # That is likelier than a class from who knows where, so there is nothing to ask.
+            if not perhaps_first_party:
+                explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
+                    candidates,
+                    field_set.address,
+                    import_reference="class",
+                    context=f"The target {field_set.address} uses the class `{class_name}`{as_written}",
+                )
             maybe_disambiguated = explicitly_provided_deps.disambiguated(candidates)
             if maybe_disambiguated:
                 dependencies.add(maybe_disambiguated)

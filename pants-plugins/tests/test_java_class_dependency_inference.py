@@ -234,6 +234,24 @@ def test_java_class_in_a_package_named_as_a_first_party_namespace(rule_runner: R
     assert _warnings(caplog) == []
 
 
+def test_first_party_type_named_in_full_without_a_require_is_quiet(rule_runner: RuleRunner, caplog) -> None:
+    """The file relies on other code having loaded the namespace. That several artifacts share a
+    group with it is no reason to ask which of them has the class."""
+    files = {
+        **local_jar_artifacts(
+            {"one": ["org/acme/one/Thing.class"], "two": ["org/acme/two/Thing.class"]},
+            coordinates={"one": ("org.acme", "one"), "two": ("org.acme", "two")},
+        ),
+        "src/org/acme/BUILD": "clojure_source(name='shapes', source='my_shapes.clj')\n",
+        "src/org/acme/my_shapes.clj": "(ns org.acme.my-shapes)\n(defrecord Circle [radius])\n",
+    }
+
+    inferred = _infer(rule_runner, "(ns my.app)\n\n(defn circle? [x] (instance? org.acme.my_shapes.Circle x))\n", extra_files=files)
+
+    assert inferred == InferredDependencies([])
+    assert _warnings(caplog) == []
+
+
 def test_a_files_own_type_is_not_taken_for_a_class_of_an_artifact(rule_runner: RuleRunner, caplog) -> None:
     """clj-kondo names it after the namespace as written, `org.acme.my-app.Circle`, dashes and all."""
     files = {
