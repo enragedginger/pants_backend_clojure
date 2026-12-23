@@ -76,31 +76,94 @@ _TIMEOUT_SECONDS = 15 * 60
 
 _AGENTS = ("-agentlib:", "-agentpath:", "-javaagent:", "-Xrun")
 
-# Clojure puts what a function closes over in the order of the hash codes of `LocalBinding`
-# objects, and an object that does not say otherwise has a random one. This makes a copy of that
-# class that does: the number of the local. So the same code always gives the same classes. (An
-# option of the JVM, `-XX:hashCode`, does so for all objects. It breaks code that tells objects
-# apart by `System/identityHashCode`, and a macro can do so.)
-_STABLE_ORDER_SCRIPT = "__stable_order.clj"
-_STABLE_ORDER_SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io])
-(import '(clojure.asm ClassReader ClassWriter Opcodes))
+# Three changes to Clojure's compiler, made in copies of its classes that go before them on the
+# classpath of the "compile" step, and of no other. With the first two the same code always gives
+# the same classes. Both are for the objects that the JVM gives a random hash code. (An option of
+# the JVM, `-XX:hashCode`, does so for every object, and so breaks code that tells objects apart by
+# `System/identityHashCode`, as a macro can do.)
+#
+# 1. What a function closes over is put in the order of the hash codes of `LocalBinding` objects.
+#    Each now has the number of its local.
+# 2. `gen-class` puts methods and fields in the order of maps with classes in their keys. In
+#    Clojure's own maps a class now has the hash code of its name.
+# 3. Classes are given to the function `precompile/write-class`, and not written to files. The name
+#    of a function has the names of all those around it, so that of one within many can be too long
+#    for a file, though not for a JAR.
+_COMPILER_SCRIPT = "__change_compiler.clj"
+_COMPILER_SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io])
+(import '(clojure.asm ClassReader ClassVisitor ClassWriter Label MethodVisitor Opcodes))
 
-(let [local-binding "clojure/lang/Compiler$LocalBinding"
-      file (str local-binding ".class")
-      writer (ClassWriter. ClassWriter/COMPUTE_MAXS)
-      out (io/file "stable_order" file)]
-  (with-open [in (io/input-stream (io/resource file))]
-    (.accept (ClassReader. in) writer 0))
-  (doto (.visitMethod writer Opcodes/ACC_PUBLIC "hashCode" "()I" nil nil)
-    (.visitCode)
-    (.visitVarInsn Opcodes/ALOAD 0)
-    (.visitFieldInsn Opcodes/GETFIELD local-binding "idx" "I")
-    (.visitInsn Opcodes/IRETURN)
-    (.visitMaxs 1 1)
-    (.visitEnd))
-  (io/make-parents out)
-  (with-open [stream (io/output-stream out)]
-    (.write stream (.toByteArray writer))))
+(defn change [class-name changes-of]
+  (let [file (str class-name ".class")
+        writer (ClassWriter. ClassWriter/COMPUTE_MAXS)
+        out (io/file "changed" file)]
+    (with-open [in (io/input-stream (io/resource file))]
+      (.accept (ClassReader. in) (changes-of writer) 0))
+    (io/make-parents out)
+    (with-open [stream (io/output-stream out)]
+      (.write stream (.toByteArray writer)))))
+
+(change "clojure/lang/Compiler$LocalBinding"
+        (fn [^ClassWriter writer]
+          (doto (.visitMethod writer Opcodes/ACC_PUBLIC "hashCode" "()I" nil nil)
+            (.visitCode)
+            (.visitVarInsn Opcodes/ALOAD 0)
+            (.visitFieldInsn Opcodes/GETFIELD "clojure/lang/Compiler$LocalBinding" "idx" "I")
+            (.visitInsn Opcodes/IRETURN)
+            (.visitMaxs 1 1)
+            (.visitEnd))
+          writer))
+
+(change "clojure/lang/Util"
+        (fn [^ClassWriter writer]
+          (proxy [ClassVisitor] [Opcodes/ASM4 writer]
+            (visitMethod [access method descriptor signature exceptions]
+              (let [^MethodVisitor code (.visitMethod writer access method descriptor signature exceptions)]
+                (if (= [method descriptor] ["hasheq" "(Ljava/lang/Object;)I"])
+                  (proxy [MethodVisitor] [Opcodes/ASM4 code]
+                    (visitCode []
+                      (let [not-a-class (Label.)]
+                        (doto code
+                          (.visitCode)
+                          (.visitVarInsn Opcodes/ALOAD 0)
+                          (.visitTypeInsn Opcodes/INSTANCEOF "java/lang/Class")
+                          (.visitJumpInsn Opcodes/IFEQ not-a-class)
+                          (.visitVarInsn Opcodes/ALOAD 0)
+                          (.visitTypeInsn Opcodes/CHECKCAST "java/lang/Class")
+                          (.visitMethodInsn Opcodes/INVOKEVIRTUAL "java/lang/Class" "getName" "()Ljava/lang/String;" false)
+                          (.visitMethodInsn Opcodes/INVOKEVIRTUAL "java/lang/String" "hashCode" "()I" false)
+                          (.visitInsn Opcodes/IRETURN)
+                          (.visitLabel not-a-class)
+                          (.visitFrame Opcodes/F_SAME 0 nil 0 nil)))))
+                  code))))))
+
+(change "clojure/lang/Compiler"
+        (fn [^ClassWriter writer]
+          (proxy [ClassVisitor] [Opcodes/ASM4 writer]
+            (visitMethod [access method descriptor signature exceptions]
+              (let [^MethodVisitor code (.visitMethod writer access method descriptor signature exceptions)]
+                (if (= [method descriptor] ["writeClassFile" "(Ljava/lang/String;[B)V"])
+                  (do
+                    (doto code
+                      (.visitCode)
+                      (.visitLdcInsn "precompile")
+                      (.visitLdcInsn "write-class")
+                      (.visitMethodInsn Opcodes/INVOKESTATIC "clojure/lang/RT" "var"
+                                        "(Ljava/lang/String;Ljava/lang/String;)Lclojure/lang/Var;" false)
+                      (.visitVarInsn Opcodes/ALOAD 0)
+                      (.visitVarInsn Opcodes/ALOAD 1)
+                      (.visitMethodInsn Opcodes/INVOKEVIRTUAL "clojure/lang/Var" "invoke"
+                                        "(Ljava/lang/Object;Ljava/lang/Object;)Ljava/lang/Object;" false)
+                      (.visitInsn Opcodes/POP)
+                      (.visitInsn Opcodes/RETURN)
+                      (.visitMaxs 3 2)
+                      (.visitEnd))
+                    ;; So that the code that was there is left out.
+                    nil)
+                  code))))))
+
+(flush)
+(System/exit 0)
 """
 
 _SCRIPT = "__precompile.clj"
@@ -179,11 +242,15 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
           [under exactly] ((juxt filter remove) #(str/ends-with? % ".**") (map munged (lines "source")))
           under (map #(subs % 0 (- (count %) 3)) under)
           exactly (set exactly)
-          left-as-source? (fn [n] (or (exactly n) (some #(or (= n %) (str/starts-with? n (str % "."))) under)))
           scratch (io/file out-dir "scratch")
+          ;; By the directory that each would have been written to, and then by file name.
+          written (atom {})
+          _ (intern (create-ns 'precompile) 'write-class
+                    (fn [class-name content] (swap! written assoc-in [*compile-path* (str class-name ".class")] content)))
+          left-as-source? (fn [n] (or (exactly n) (some #(or (= n %) (str/starts-with? n (str % "."))) under)))
 
-          ;; What is known of each namespace that was loaded: :dir, where its classes are, or
-          ;; :shipped, if its JAR has them already, or :source, why it stays as source; and the
+          ;; What is known of each namespace that was loaded: the :dir of its classes,
+          ;; or :shipped, if its JAR has them already, or :source, why it stays as source; and the
           ;; :needs, other namespaces, and :jars, those its classes were compiled against.
           known (atom {})
           directories (atom 0)
@@ -224,13 +291,29 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                           by-jar (map (comp first val) (group-by jar-of found))]
                       (and (next by-jar) (< 1 (count (distinct (map slurp by-jar)))))))
 
-          ;; Clojure numbers the functions of all namespaces with one counter. Here each namespace
-          ;; has a range of its own, so that its classes are the same whatever was compiled before.
+          ;; Clojure numbers functions, and the names that `gensym` makes, with one counter for all
+          ;; namespaces. Here each namespace has a range of its own, which its name decides, so that
+          ;; its classes are the same whatever was compiled before. Two that come to the same range
+          ;; do not share it, for no two may make the same name: the second has the next that is free.
           ^java.util.concurrent.atomic.AtomicInteger counter
           (try (.get (doto (.getDeclaredField clojure.lang.RT "id") (.setAccessible true)) nil) (catch Throwable _ nil))
-          ;; Six digits, as in any large application: the name of a function has the numbers of all
-          ;; those around it, and is a file name, of which there can be 255 characters.
-          first-number (fn [n] (+ 100000 (* 100 (mod (hash n) 9000))))
+          range-size 10000
+          ranges 200000
+          first-of (fn [r] (* range-size (+ 1000 r)))
+          taken (atom #{})
+          take-range (fn [n]
+                       (locking taken
+                         (let [r (first (remove @taken (map #(mod (+ (hash n) %) ranges) (range ranges))))]
+                           (swap! taken conj r)
+                           r)))
+          ;; One that makes more names than a range has goes on into those that follow. Whether they
+          ;; were free.
+          take-overrun (fn [r]
+                         (locking taken
+                           (let [more (range (inc r) (inc (quot (- (dec (.get counter)) (first-of 0)) range-size)))
+                                 free? (not-any? @taken more)]
+                             (swap! taken into more)
+                             free?)))
 
           load-file-of clojure.core/load
           ;; How often one failed, and not which: where many require one that fails, each has to see it.
@@ -242,22 +325,25 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                   why (cond (left-as-source? n) "excluded"
                             (nil? (some-> (source-of n) jar-of)) "it is not in a JAR"
                             (unlike? n) "several JARs of the resolve have it, and they differ")
-                  ;; Loaded once more, with `:reload`. The classes of the first time are kept: a macro may well
-                  ;; leave out what it finds defined already.
+                  ;; Loaded once more, with `:reload`. Its code can be other code the second time, and classes are
+                  ;; loaded only once, so that no classes do what the source does.
                   again? (some? (:dir (@known n)))
                   fresh? (nil? (find-ns (symbol (str/replace n "_" "-"))))
                   dir (io/file scratch (str (swap! directories inc)))
                   loading (fn [compile?]
-                            (when counter (.set counter (first-number n)))
-                            (if compile?
-                              (do (.mkdirs dir) (binding [*compile-files* true *compile-path* (str dir)] (load-file-of path)))
-                              (binding [*compile-files* false] (load-file-of path))))]
+                            (let [r (when counter (take-range n))]
+                              (when counter (.set counter (first-of r)))
+                              (if compile?
+                                (do (.mkdirs dir) (binding [*compile-files* true *compile-path* (str dir)] (load-file-of path)))
+                                (binding [*compile-files* false] (load-file-of path)))
+                              (when (and counter (not (take-overrun r)) compile?)
+                                (throw (Exception. "it makes so many names that some may be those of another namespace")))))]
               (needs n)
               (when-not again? (swap! known assoc n {:order (count @known) :jar (some-> (source-of n) jar-of)}))
               (.set ^ThreadLocal current n)
               (try
                 (cond
-                  again? (loading false)
+                  again? (do (swap! known update n assoc :source "it is loaded more than once" :set-aside true) (loading false))
                   ;; Even with classes in its JAR, one to be left as source is no sure ground for others: first-party
                   ;; code may have another version of it.
                   (and (shipped? n) (not (left-as-source? n)))
@@ -332,13 +418,16 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
             lost? (fn [n] (or (stays-source? n) (and (known n) (not (kept n)))))
             needs-lost (fn [n] (when (lost? n) (some #(when (lost? %) (str "it needs " %)) (sort (:needs (known n))))))
             jar-of-ns (fn [n] (or (:jar (known n)) (some-> (or (class-of n) (source-of n)) jar-of)))
+            ;; These are not from Clojure's compiler: a library can write classes of its own.
+            files-in (fn [^File dir]
+                       (for [^File f (file-seq dir) :when (.isFile f)]
+                         [(str/replace (str (.relativize (.toPath dir) (.toPath f))) "\\" "/")
+                          (java.nio.file.Files/readAllBytes (.toPath f))]))
             classes (into (sorted-map)
                           (for [[n {:keys [dir]}] known :when (and dir (kept n))]
                             [n (into (sorted-map)
-                                     (for [^File f (file-seq dir) :when (.isFile f)]
-                                       (let [entry (str/replace (str (.relativize (.toPath ^File dir) (.toPath f))) "\\" "/")
-                                             content (java.nio.file.Files/readAllBytes (.toPath f))]
-                                         [entry (if (str/includes? entry "/proxy$") (in-order content) content)])))]))]
+                                     (for [[entry content] (into (@written (str dir) {}) (files-in dir))]
+                                       [entry (if (str/includes? entry "/proxy$") (in-order content) content)]))]))]
         (write-jar (io/file out-dir "classes.jar") (apply merge {} (vals classes)))
         (spit (io/file out-dir "compiled.edn")
               (pr-str {:compiled (into (sorted-map)
@@ -542,29 +631,33 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
             )
         ),
     )
-    clojure_itself = tuple(
-        library
-        for entry, library in zip(entries, library_entries, strict=True)
-        if (entry.coord.group, entry.coord.artifact) in _CLOJURE_ITSELF
-    )
-    ordering = JvmProcess(
-        jdk=jdk,
-        argv=["clojure.main", _STABLE_ORDER_SCRIPT],
-        classpath_entries=ClasspathEntry.immutable_inputs_args(clojure_itself, prefix="__libraries"),
-        input_digest=await create_digest(CreateDigest([FileContent(_STABLE_ORDER_SCRIPT, _STABLE_ORDER_SCRIPT_SOURCE.encode())])),
-        extra_immutable_input_digests=dict(ClasspathEntry.immutable_inputs(clojure_itself, prefix="__libraries")),
-        description="Prepare Clojure's compiler to compile libraries",
-        output_directories=("stable_order",),
-        level=LogLevel.DEBUG,
-        use_nailgun=False,
-    )
-    stable_order = await execute_process(await jvm_process(**implicitly({ordering: JvmProcess})), **implicitly())
-    if stable_order.exit_code != 0:
-        logger.warning(_process_failed_message(resolve, "prepare to compile", stable_order))
-        return _NOTHING_PRECOMPILED
-
     libraries = dict(ClasspathEntry.immutable_inputs(library_entries, prefix="__libraries"))
     library_jars = tuple(ClasspathEntry.immutable_inputs_args(library_entries, prefix="__libraries"))
+    # A library that draws would otherwise open a window, or fail where there is no display.
+    # And one that waits for a debugger would wait for ever. No other agent is loaded either: its
+    # file may be one that only the tests are given.
+    jvm_options = (
+        "-Djava.awt.headless=true",
+        *(option for option in request.jvm_options if not option.startswith(_AGENTS)),
+    )
+    # With every JAR, for the one that has Clojure's compiler can be a fork with a name of its own.
+    changing = JvmProcess(
+        jdk=jdk,
+        argv=["clojure.main", _COMPILER_SCRIPT],
+        classpath_entries=library_jars,
+        input_digest=await create_digest(CreateDigest([FileContent(_COMPILER_SCRIPT, _COMPILER_SCRIPT_SOURCE.encode())])),
+        extra_immutable_input_digests=libraries,
+        extra_jvm_options=jvm_options,
+        description="Prepare Clojure's compiler to compile libraries",
+        output_directories=("changed",),
+        level=LogLevel.DEBUG,
+        timeout_seconds=_TIMEOUT_SECONDS,
+        use_nailgun=False,
+    )
+    compiler = await execute_process(await jvm_process(**implicitly({changing: JvmProcess})), **implicitly())
+    if compiler.exit_code != 0:
+        logger.warning(_process_failed_message(resolve, "prepare to compile", compiler))
+        return _NOTHING_PRECOMPILED
 
     def step(name: str, argv: tuple[str, ...], digest: Digest, **kwargs) -> JvmProcess:
         return JvmProcess(
@@ -579,19 +672,12 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
             **kwargs,
         )
 
-    # A library that draws would otherwise open a window, or fail where there is no display.
-    # And one that waits for a debugger would wait for ever. No other agent is loaded either: its
-    # file may be one that only the tests are given.
-    jvm_options = (
-        "-Djava.awt.headless=true",
-        *(option for option in request.jvm_options if not option.startswith(_AGENTS)),
-    )
     compiling = step(
         "compile",
         ("requested", "compiled"),
         script,
-        classpath_entries=("__compiler/stable_order", *library_jars),
-        inputs={"__compiler": stable_order.output_digest},
+        classpath_entries=("__compiler/changed", *library_jars),
+        inputs={"__compiler": compiler.output_digest},
         extra_jvm_options=jvm_options,
         output_files=("compiled/classes.jar", "compiled/compiled.edn"),
     )
