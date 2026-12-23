@@ -205,7 +205,7 @@ via parametrized resolves.
 
 ### Preview resolves for unreleased Pants versions
 
-A resolve can track a release candidate (currently `pants-2.34`, pinned to `2.34.0rc0`) so
+A resolve can track a release candidate (as `pants-2.34` did until 2.34.0 was released) so
 that upcoming API changes show up in CI early. For a preview resolve, skip step 6 above:
 `pants_version` and `default_resolve` stay on the latest stable version, and the
 `python_distribution` stays where it is (on the lowest supported resolve). Re-pin the resolve to the final release when it ships.
