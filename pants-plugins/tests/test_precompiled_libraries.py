@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import hashlib
+import io
 import logging
 import re
+import zipfile
 from collections.abc import Mapping
 from textwrap import dedent
 
@@ -13,7 +16,7 @@ from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as core_test_rules
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
-from pants.engine.fs import EMPTY_DIGEST
+from pants.engine.fs import EMPTY_DIGEST, DigestContents
 from pants.engine.rules import QueryRule
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.jdk_rules import JdkRequest
@@ -23,8 +26,14 @@ from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants.util.frozendict import FrozenDict
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
+from pants_backend_clojure.jar_entries import JarEntries
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.precompiled_libraries import PrecompiledLibraries, PrecompiledLibrariesRequest, PrecompiledLibrary
+from pants_backend_clojure.precompiled_libraries import (
+    PrecompiledLibraries,
+    PrecompiledLibrariesRequest,
+    PrecompiledLibrary,
+    names_to_leave_as_source,
+)
 from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
     ClojureSourceTarget,
@@ -81,7 +90,7 @@ _THROWS_WHEN_COMPILED = '(when *compile-files* (throw (Exception. "not ahead of 
 
 def _write(
     rule_runner: RuleRunner,
-    libraries: Mapping[str, Mapping[str, str]],
+    libraries: Mapping[str, Mapping[str, str] | bytes],
     first_party: Mapping[str, str],
     *,
     uses: Mapping[str, list[str]] | None = None,
@@ -120,12 +129,12 @@ def _run(rule_runner: RuleRunner, name: str, *options: str) -> None:
     assert result.exit_code == 0, (result.stdout_bytes + result.stderr_bytes).decode()
 
 
-def _precompile(rule_runner: RuleRunner, *, exclude: tuple[str, ...] = ()) -> PrecompiledLibraries:
+def _precompile(rule_runner: RuleRunner, *, exclude: tuple[str, ...] = (), jvm_options: tuple[str, ...] = ()) -> PrecompiledLibraries:
     _set_options(rule_runner)
     with open(f"{rule_runner.build_root}/{_LOCKFILE}") as lockfile:
         digest = rule_runner.make_snapshot({_LOCKFILE: lockfile.read()}).digest
     key = CoursierResolveKey("jvm-default", _LOCKFILE, digest)
-    return rule_runner.request(PrecompiledLibraries, [PrecompiledLibrariesRequest(key, JdkRequest.SOURCE_DEFAULT, exclude=exclude)])
+    return rule_runner.request(PrecompiledLibraries, [PrecompiledLibrariesRequest(key, JdkRequest.SOURCE_DEFAULT, jvm_options, exclude)])
 
 
 def _names(precompiled: PrecompiledLibraries) -> set[str]:
@@ -232,6 +241,95 @@ def test_library_namespace_that_first_party_code_replaces(rule_runner: RuleRunne
     shapes_test = _shapes_test("[:source :source]").replace('(= "9"', '(= "replaced 9"')
     _write(rule_runner, _SHAPES, {"shapes/core.clj": replacement, "shapes_test.clj": shapes_test})
     _run(rule_runner, "shapes_test")
+
+
+def test_library_namespace_with_classes_in_its_jar_that_first_party_code_replaces(rule_runner: RuleRunner) -> None:
+    """The classes that `shapes` ships are not those of the project's `shapes.core`, which `squares` has to work with."""
+    test = _shapes_test("[:source :source]").replace('(= "9"', '(= "replaced 9"')
+    _write(rule_runner, _SHAPES, {"shapes_test.clj": test})
+    classes = _precompile(rule_runner).libraries["com.example_shapes_1.0.jar"].digest
+    [jar_of_classes] = rule_runner.request(DigestContents, [classes])
+    # Dated as a library's are: its classes later than its source, and both before the project's own file.
+    jar = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(jar_of_classes.content)) as classes_only, zipfile.ZipFile(jar, "w") as shipped:
+        shipped.writestr(zipfile.ZipInfo("shapes/core.clj", (2019, 1, 1, 0, 0, 0)), _SHAPES["shapes"]["shapes/core.clj"])
+        for name in classes_only.namelist():
+            shipped.writestr(zipfile.ZipInfo(name, (2020, 1, 1, 0, 0, 0)), classes_only.read(name))
+
+    replacement = '(ns shapes.core)\n(defprotocol Shape (area [this]))\n(defn describe [s] (str "replaced " (area s)))\n'
+    _write(rule_runner, {**_SHAPES, "shapes": jar.getvalue()}, {"shapes/core.clj": replacement, "shapes_test.clj": test})
+    _run(rule_runner, "shapes_test")
+
+
+def test_long_chain_of_libraries_that_lack_another(rule_runner: RuleRunner) -> None:
+    """Each is tried twice, compiled and from source. If each tried the next twice as well, this would not end."""
+    length = 16
+    chain = {f"chain/n{i}.clj": f"(ns chain.n{i} (:require [chain.n{i + 1}]))\n" for i in range(length)}
+    chain[f"chain/n{length}.clj"] = f"(ns chain.n{length} (:require [app.plugin]))\n"
+    chain |= {f"chain/other{i}.clj": f"(ns chain.other{i} (:require [chain.n0]))\n" for i in range(3)}
+    chain["chain/fine.clj"] = "(ns chain.fine)\n(defn f [] 1)\n"
+    required = " ".join(f"[chain.{name}]" for name in ("fine", "n0", "other0", "other1", "other2"))
+    _write(rule_runner, {"chain": chain}, {"chain_test.clj": f"(ns chain-test (:require {required}))\n"})
+    assert _names(_precompile(rule_runner)) == {"chain"}
+
+
+# What the lockfile of the fixtures says of Clojure -> what it would say of an old one.
+_OLDER_CLOJURE = {
+    "1.12.3": "1.10.3",
+    "cb2a1a3db1c2cd76ef4fa4a545d5a65f10b1b48b7f7672f0a109f5476f057166": "7f12472daed8f6b517498aaa2ab13a562475c3edf51478e4581cc761e98979a3",
+    "4230055": "3914649",
+    "0.4.74": "0.2.56",
+    "eb73ac08cf49ba840c88ba67beef11336ca554333d9408808d78946e0feb9ddb": "fcf442bde02b04a863f2fcc58ee6a2a30c4cf0c970f7dab85634f0ab711166b6",
+    "4306": "4316",
+    "0.5.238": "0.2.194",
+    "94cd99b6ea639641f37af4860a643b6ed399ee5a8be5d717cff0b663c8d75077": "cf6899f985298c64b13ea129946ad9028dee8dadf0eab9ae18e455027d38249c",
+    "636643": "620651",
+}
+
+
+def test_oldest_clojure(rule_runner: RuleRunner, caplog) -> None:
+    _write(rule_runner, _SHAPES, {"shapes_test.clj": _shapes_test("[:classes :classes]")})
+    for path in (_LOCKFILE, "3rdparty/jvm/BUILD"):
+        with open(f"{rule_runner.build_root}/{path}") as file:
+            content = file.read()
+        for new, old in _OLDER_CLOJURE.items():
+            content = content.replace(new, old)
+        rule_runner.write_files({path: content})
+    _run(rule_runner, "shapes_test")
+    assert not _warnings(caplog)
+
+
+def test_first_party_namespaces_count_only_if_a_library_has_them() -> None:
+    """Else every first-party file that is added would have all libraries compiled again."""
+    jars = [JarEntries(("my_lib/core.clj", "my_lib/util.cljc")), JarEntries(("other/core__init.class", "other/core.clj"))]
+    first_party = ["app.core", "my-lib.core", "other.core"]
+    assert names_to_leave_as_source(["x.**"], first_party, jars) == ("my-lib.core", "other.core", "x.**")
+    assert names_to_leave_as_source(["x.**"], [*first_party, "app.new-test"], jars) == ("my-lib.core", "other.core", "x.**")
+
+
+def test_jar_that_cannot_be_fetched_fails_only_what_needs_it(rule_runner: RuleRunner, caplog) -> None:
+    libraries = {**_SHAPES, "private": {"private/core.clj": "(ns private.core)\n"}}
+    test = {"shapes_test.clj": _shapes_test("[:source :source]")}
+    _write(rule_runner, libraries, test, uses={"shapes_test.clj": ["shapes", "squares"]})
+    # What is fetched for `private` is not what the lockfile says: an error, and one without a network.
+    with open(f"{rule_runner.build_root}/3rdparty/local/private.jar", "rb") as jar:
+        digest = hashlib.sha256(jar.read()).hexdigest()
+    with open(f"{rule_runner.build_root}/{_LOCKFILE}") as file:
+        lockfile = file.read()
+    assert digest in lockfile
+    rule_runner.write_files({_LOCKFILE: lockfile.replace(digest, "0" * 64)})
+    _run(rule_runner, "shapes_test")
+    [warning] = set(_warnings(caplog))
+    assert "one could not be fetched" in warning
+    assert "artifact='private'" in warning
+
+
+def test_agents_of_the_tests_are_not_loaded(rule_runner: RuleRunner, caplog) -> None:
+    """The file of one can be there only for the tests that depend on it."""
+    _write(rule_runner, _SHAPES, {"shapes_test.clj": _shapes_test("[]")})
+    agents = ("-javaagent:tools/agent.jar", "-agentpath:tools/agent.so", "-agentlib:jdwp=transport=dt_socket,server=y,suspend=y")
+    assert _names(_precompile(rule_runner, jvm_options=agents)) == {"shapes", "squares"}
+    assert not _warnings(caplog)
 
 
 def test_library_that_lacks_another_is_left_as_source_without_a_warning(rule_runner: RuleRunner, caplog) -> None:

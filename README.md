@@ -270,6 +270,9 @@ Your own code is not compiled ahead, and these libraries are loaded from source 
   or type that is loaded from source
   ([CLJ-1544](https://clojure.atlassian.net/browse/CLJ-1544)).
 
+To compile them, Pants fetches every JAR of the resolve's lockfile. If one cannot be fetched, a
+warning says so, and tests load all libraries from source.
+
 With `-ldebug`, Pants logs each library namespace that is loaded from source, and why.
 
 ```toml
@@ -284,8 +287,9 @@ precompile_exclude = ["midje.sweet", "cognitect.aws.**"]
 A macro can look at its surroundings when it is compiled: whether another library is there, a
 system property, an environment variable. In a precompiled library the answer is that of when it
 was compiled, with all the libraries of the resolve on the classpath and with
-`[clojure-test-runner].jvm_options`, but without the environment variables of the test. If a
-library behaves otherwise in your tests than it should, put it in `precompile_exclude`.
+`[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but without the
+environment variables of the test. If a library behaves otherwise in your tests than it should,
+put it in `precompile_exclude`.
 
 #### Concurrency slots for parallel tests
 

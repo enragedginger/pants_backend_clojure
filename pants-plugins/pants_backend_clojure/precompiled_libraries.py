@@ -60,6 +60,10 @@ from pants_backend_clojure.first_party_namespaces import (
     map_first_party_clojure_namespaces,
 )
 from pants_backend_clojure.first_party_namespaces import rules as first_party_namespaces_rules
+from pants_backend_clojure.jar_entries import JarEntries, JarEntriesRequest, list_jar_entries
+from pants_backend_clojure.jar_entries import rules as jar_entries_rules
+from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
+from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -69,6 +73,8 @@ _CLOJURE_ITSELF = {("org.clojure", "clojure"), ("org.clojure", "spec.alpha"), ("
 # Compiling the libraries of a large application takes half a minute. A library that waits for
 # something as it loads would wait for ever.
 _TIMEOUT_SECONDS = 15 * 60
+
+_AGENTS = ("-agentlib:", "-agentpath:", "-javaagent:", "-Xrun")
 
 _SCRIPT = "__precompile.clj"
 _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str])
@@ -198,7 +204,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
           first-number (fn [n] (* 100000 (+ 1 (mod (hash n) 20000))))
 
           load-file-of clojure.core/load
-          failed (atom #{})
+          ;; How often one failed, and not which: where many require one that fails, each has to see it.
+          failures (atom 0)
           load-one
           (fn [^String path n]
             (let [by (.get ^ThreadLocal current)
@@ -218,21 +225,24 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
               (.set ^ThreadLocal current n)
               (try
                 (cond
-                  (shipped? n) (do (swap! known update n assoc :shipped true :jar (jar-of (class-of n))) (load-file-of path))
+                  ;; Even with classes in its JAR, one to be left as source is no sure ground for others: first-party
+                  ;; code may have another version of it.
+                  (and (shipped? n) (not (left-as-source? n)))
+                  (do (swap! known update n assoc :shipped true :jar (jar-of (class-of n))) (load-file-of path))
                   why (do (swap! known update n assoc :source why :set-aside true) (loading false))
                   :else
-                  (let [failed-before (count @failed)]
+                  (let [failures-before @failures]
                     (try
                       (loading true)
                       (swap! known assoc-in [n :dir] dir)
                       (catch Throwable thrown
                         (swap! known assoc-in [n :source] (root-message thrown))
                         ;; What needs a namespace that loads in no way does not load either.
-                        (when (< failed-before (count @failed)) (throw thrown))
+                        (when (< failures-before @failures) (throw thrown))
                         (when fresh? (remove-ns (symbol (str/replace n "_" "-"))))
                         (loading false)))))
                 (catch Throwable thrown
-                  (swap! failed conj n)
+                  (swap! failures inc)
                   (swap! known update-in [n :source] #(or % (root-message thrown)))
                   ;; Not a library that cannot be compiled, but one that lacks another: one that the
                   ;; resolve leaves out, or a namespace that first-party code has.
@@ -329,7 +339,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                                                   (catch Throwable thrown (root-message thrown)))]
                                :when problem]
                            [n problem])))
-          kept (surviving (update-vals compiled :needs) broken)
+          kept (surviving (into {} (map (fn [[n {:keys [needs]}]] [n needs])) compiled) broken)
           ;; Of those that broke, the ones to name are those that need no other that did.
           roots (into (sorted-map) (remove (fn [[n _]] (some broken (:needs (compiled n))))) broken)
           by-jar (group-by (comp :jar compiled) (sort kept))
@@ -413,6 +423,16 @@ class PrecompiledLibraries:
 _NOTHING_PRECOMPILED = PrecompiledLibraries(FrozenDict())
 
 
+def names_to_leave_as_source(exclude: Iterable[str], first_party: Iterable[str], jars: Iterable[JarEntries]) -> tuple[str, ...]:
+    """The names in `exclude`, and the namespaces that both first-party code and one of the JARs have.
+
+    Only those, for libraries are compiled again when this changes, and that is not to happen with
+    each first-party file that is added.
+    """
+    in_jars = {namespace for jar in jars for namespace in namespaces_for_jar_entries(jar.entries)}
+    return tuple(sorted({*exclude, *(namespace for namespace in first_party if munge_namespace(namespace) in in_jars)}))
+
+
 def _lines(names: Iterable[str]) -> bytes:
     return "".join(f"{name}\n" for name in sorted(set(names))).encode()
 
@@ -422,8 +442,17 @@ def _process_failed_message(resolve: str, step: str, result: FallibleProcessResu
     return (
         f"The Clojure libraries of the resolve `{resolve}` could not be precompiled (to {step} them ended with exit code "
         f"{result.exit_code}), so tests load them from source, which is slower. A library may do something as it is loaded that "
-        "stops the JVM or never ends: name its namespaces in `[clojure-test-runner].precompile_exclude`. To do without "
+        "stops the JVM or never ends: name its namespaces in `[clojure-test-runner].precompile_exclude`. Or an option in "
+        "`[clojure-test-runner].jvm_options` may work only where tests run, such as one that names a file. To do without "
         f"precompiled libraries, set `[clojure-test-runner].precompile_libraries = false`.\n\n{output[-2000:]}"
+    )
+
+
+def _fetch_failed_message(resolve: str, error: Exception) -> str:
+    return (
+        f"The Clojure libraries of the resolve `{resolve}` could not be precompiled, so tests load them from source, which is "
+        "slower. To compile them takes every JAR of the lockfile, and one could not be fetched. To do without precompiled "
+        f"libraries, set `[clojure-test-runner].precompile_libraries = false`.\n\n{str(error)[-2000:]}"
     )
 
 
@@ -459,18 +488,26 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
     # Clojure first: a library can come with an old copy of a namespace of Clojure's own, and the
     # first on the classpath is the one that is loaded.
     entries = sorted(lockfile.entries, key=lambda entry: (entry.coord.group, entry.coord.artifact) not in _CLOJURE_ITSELF)
-    jdk, script, *library_entries = await concurrently(
+    try:
+        library_entries = await concurrently(coursier_fetch_one_coord(entry, **implicitly()) for entry in entries)
+    except Exception as e:
+        # A test needs only the JARs it depends on, and may well have them.
+        logger.warning(_fetch_failed_message(resolve, e))
+        return _NOTHING_PRECOMPILED
+    jar_entries = await concurrently(
+        list_jar_entries(JarEntriesRequest(entry.digest, entry.filenames[0]), **implicitly()) for entry in library_entries
+    )
+    jdk, script = await concurrently(
         prepare_jdk_environment(**implicitly({request.jdk: JdkRequest})),
         create_digest(
             CreateDigest(
                 [
                     FileContent(_SCRIPT, _SCRIPT_SOURCE.encode()),
                     FileContent("requested/wanted", _lines(wanted)),
-                    FileContent("requested/source", _lines((*request.exclude, *first_party.mapping))),
+                    FileContent("requested/source", _lines(names_to_leave_as_source(request.exclude, first_party.mapping, jar_entries))),
                 ]
             )
         ),
-        *(coursier_fetch_one_coord(entry, **implicitly()) for entry in entries),
     )
     libraries = dict(ClasspathEntry.immutable_inputs(library_entries, prefix="__libraries"))
     library_jars = tuple(ClasspathEntry.immutable_inputs_args(library_entries, prefix="__libraries"))
@@ -489,10 +526,11 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
         )
 
     # A library that draws would otherwise open a window, or fail where there is no display.
-    # And one that waits for a debugger would wait for ever.
+    # And one that waits for a debugger would wait for ever. No other agent is loaded either: its
+    # file may be one that only the tests are given.
     jvm_options = (
         "-Djava.awt.headless=true",
-        *(option for option in request.jvm_options if not option.startswith(("-agentlib:jdwp", "-Xrunjdwp"))),
+        *(option for option in request.jvm_options if not option.startswith(_AGENTS)),
     )
     compiling = step(
         "compile",
@@ -552,4 +590,4 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
 
 
 def rules():
-    return [*collect_rules(), *first_party_namespaces_rules()]
+    return [*collect_rules(), *first_party_namespaces_rules(), *jar_entries_rules()]
