@@ -152,7 +152,9 @@ goal says so. The Clojure CLI takes credentials from `~/.m2/settings.xml`: a `<s
 ```
 
 The versions are those of `[nrepl].version` and `[rebel-repl].version`, so that `clj -M:nrepl`
-starts the nREPL that `pants repl --shell=nrepl` would.
+starts the nREPL that `pants repl --shell=nrepl` would. `[nrepl].extra_artifacts` and
+`[nrepl].middleware` are not in the file: they are each developer's choice, and an editor that
+starts its REPL through the Clojure CLI adds its own.
 
 ## Options
 

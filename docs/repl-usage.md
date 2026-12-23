@@ -85,9 +85,11 @@ pants repl --shell=nrepl projects/example/project-a/src:java17 \
 
 - The extra artifacts are fetched without a lockfile, as nREPL itself is, and are part of no
   resolve: they don't change what your code depends on, or `pants test` and `pants package`.
-- They are resolved together with nREPL, so the classpath has one nREPL: the highest version of
+- They are resolved together with nREPL, so they bring one nREPL: the highest version of
   `[nrepl].version` and of those the extra artifacts depend on. (cider-nrepl 0.64.1 depends on
-  nREPL 1.7.0, so with the default `[nrepl].version` the server runs 1.7.0.)
+  nREPL 1.7.0, so with the default `[nrepl].version` the server runs 1.7.0.) If your code itself
+  depends on nREPL, the server runs the version in your resolve instead, because the JARs of
+  your code come first on the classpath.
 - Which middleware, and which version of it, is each developer's choice, so set these where
   each developer chooses: in the command an editor runs to start the server, on the command
   line, or in `~/.pants.rc`. Set them in `pants.toml` only for what everyone working in the

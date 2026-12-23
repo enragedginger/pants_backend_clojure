@@ -1038,12 +1038,20 @@ def test_nrepl_extra_artifacts_append_on_the_command_line(rule_runner: RuleRunne
     assert "/cider_cider-nrepl_0.64.1.jar" in classpath
 
 
-def test_nrepl_extra_artifact_that_is_no_coordinate_says_which(rule_runner: RuleRunner) -> None:
+@pytest.mark.parametrize(
+    "element",
+    [
+        "cider/cider-nrepl",
+        # Two in one element: the second must not be dropped without a word.
+        f"{_CIDER_NREPL} refactor-nrepl:refactor-nrepl:3.11.0",
+    ],
+)
+def test_nrepl_extra_artifact_that_is_no_coordinate_says_which(rule_runner: RuleRunner, element: str) -> None:
     with pytest.raises(ExecutionError) as raised:
-        _repl_request(rule_runner, ClojureNRepl, ["--nrepl-extra-artifacts=cider/cider-nrepl"])
+        _repl_request(rule_runner, ClojureNRepl, [f"--nrepl-extra-artifacts={element}"])
 
     message = str(raised.value.wrapped_exceptions[0])
-    expected = "`[nrepl].extra_artifacts` has 'cider/cider-nrepl', which is not a Maven coordinate"
+    expected = f"`[nrepl].extra_artifacts` has {element!r}, which is not a Maven coordinate"
     assert expected in message
     assert "`group:artifact:version`" in message
 

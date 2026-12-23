@@ -18,7 +18,7 @@ from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, prepare_jdk_environment
 from pants.jvm.resolve import jvm_tool
 from pants.jvm.resolve.common import ArtifactRequirement, ArtifactRequirements
-from pants.jvm.resolve.coordinate import Coordinate, InvalidCoordinateString
+from pants.jvm.resolve.coordinate import Coordinate
 from pants.jvm.resolve.coursier_fetch import ToolClasspathRequest, materialize_classpath_for_tool
 from pants.jvm.resolve.jvm_tool import JvmToolBase
 from pants.jvm.subsystems import JvmSubsystem
@@ -187,6 +187,7 @@ class NReplSubsystem(Subsystem):
 
             For example, to load cider middleware:
             `--nrepl-middleware=cider.nrepl/cider-middleware`.
+            Each element is one symbol, without the `[...]` that nREPL's own `--middleware` takes.
 
             nREPL loads their namespaces, so the artifacts that have them must be on the
             classpath (see `[nrepl].extra_artifacts`), or the server does not start. See
@@ -199,9 +200,9 @@ class NReplSubsystem(Subsystem):
         """Parse [nrepl].extra_artifacts, naming any entry that is not a coordinate."""
         requirements = []
         for coord in self.extra_artifacts:
-            try:
-                coordinate = Coordinate.from_coord_str(coord)
-            except InvalidCoordinateString as e:
+            # `from_coord_str` matches only the start of the string: of two coordinates in one element
+            # it would take the first and drop the second without a word.
+            if Coordinate.REGEX.fullmatch(coord) is None:
                 raise ValueError(
                     softwrap(
                         f"""
@@ -210,8 +211,8 @@ class NReplSubsystem(Subsystem):
                         `cider:cider-nrepl:0.64.1`.
                         """
                     )
-                ) from e
-            requirements.append(ArtifactRequirement(coordinate=coordinate))
+                )
+            requirements.append(ArtifactRequirement(coordinate=Coordinate.from_coord_str(coord)))
         return tuple(requirements)
 
     def middleware_args(self) -> tuple[str, ...]:
