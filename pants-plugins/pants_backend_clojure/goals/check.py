@@ -7,13 +7,15 @@ import signal
 from dataclasses import dataclass
 
 from pants.core.goals.check import CheckRequest, CheckResult, CheckResults
+from pants.core.target_types import FileSourceField
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.core.util_rules.stripped_source_files import StrippedFileNameRequest, strip_file_name, strip_source_roots
 from pants.engine.addresses import Addresses
 from pants.engine.fs import CreateDigest, FileContent, MergeDigests
+from pants.engine.internals.graph import transitive_targets
 from pants.engine.intrinsics import create_digest, execute_process, merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import FieldSet, Target
+from pants.engine.target import FieldSet, SourcesField, Target, TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
 from pants.jvm.classpath import classpath
 from pants.jvm.jdk_rules import JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
@@ -178,13 +180,25 @@ async def check_clojure_field_set(
     # conflicts when a clojure_source depends directly on jvm_artifact(clojure).
     jdk_request = JdkRequest.from_field(field_set.jdk_version)
 
-    jdk, clspath = await concurrently(
+    jdk, clspath, trans_targets = await concurrently(
         prepare_jdk_environment(**implicitly({jdk_request: JdkRequest})),
         classpath(**implicitly({Addresses([field_set.address]): Addresses})),
+        transitive_targets(TransitiveTargetsRequest([field_set.address]), **implicitly()),
     )
 
-    # Get source files and extract namespaces
-    sources = await determine_source_files(SourceFilesRequest([field_set.sources]))
+    # Get source files and extract namespaces. What `file`, `files` and `relocated_files` targets
+    # hold is not on the classpath that Pants gives, and code can read it as it is loaded: it is
+    # put where `test` puts it.
+    sources, file_sources = await concurrently(
+        determine_source_files(SourceFilesRequest([field_set.sources])),
+        determine_source_files(
+            SourceFilesRequest(
+                (tgt.get(SourcesField) for tgt in trans_targets.dependencies),
+                for_sources_types=(FileSourceField,),
+                enable_codegen=True,
+            )
+        ),
+    )
 
     # Strip source roots so files are at proper paths for Clojure's namespace resolution
     stripped_sources = await strip_source_roots(sources)
@@ -240,6 +254,7 @@ async def check_clojure_field_set(
         MergeDigests(
             [
                 loader_digest,
+                file_sources.snapshot.digest,
                 stripped_sources.snapshot.digest,
                 *clspath.digests(),
             ]

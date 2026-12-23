@@ -32,6 +32,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   a file that declares or requires the namespace of that class.
 - A generic `target` named `resources` next to `src/` or `test/` no longer fails with
   `ClasspathSourceMissing`: the resources and files it groups are inferred instead.
+- `pants check` gives code the `file`, `files` and `relocated_files` it depends on, as `pants test`
+  does. Code that reads one as it is loaded failed in `check` alone.
 - An error from clj-kondo during inference shows the end of its output, and names the file at
   fault where several were analysed together.
 
