@@ -39,12 +39,14 @@ from pants.engine.target import SourcesField, TransitiveTargetsRequest
 from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.jdk_rules import JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
 from pants.jvm.subsystems import JvmSubsystem
-from pants.option.option_types import SkipOption, StrListOption, StrOption
+from pants.option.option_types import BoolOption, SkipOption, StrListOption, StrOption
 from pants.option.subsystem import Subsystem
 from pants.util.logging import LogLevel
 from pants.util.strutil import softwrap
 
 from pants_backend_clojure.namespace_analysis import ClojureNamespaceAnalysisRequest, analyze_clojure_namespaces
+from pants_backend_clojure.precompiled_libraries import PrecompiledLibrariesRequest, precompile_libraries
+from pants_backend_clojure.precompiled_libraries import rules as precompiled_libraries_rules
 from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureTestFieldSet,
@@ -246,6 +248,9 @@ _RUNNER_SOURCE = r"""(require 'clojure.test 'clojure.stacktrace 'clojure.string 
     (System/exit (if (and (clojure.test/successful? outcome) (not nothing-ran)) 0 1))))
 """
 
+# Where the precompiled libraries are.
+_PRECOMPILED = "__precompiled"
+
 # Where the reports of a run are written, each test target in a directory of its own.
 _REPORTS = "__reports"
 
@@ -275,6 +280,38 @@ class ClojureTestSubsystem(Subsystem):
             """
         ),
         advanced=True,
+    )
+
+    precompile_libraries = BoolOption(
+        default=True,
+        help=softwrap(
+            """
+            If true, tests run with the Clojure libraries they use already compiled. If false, the
+            JVM of each test file compiles them from source.
+
+            The libraries of a resolve are compiled once, and again when the lockfile changes or
+            first-party code requires another library namespace. Each test file is still cached by
+            itself, and runs again only when the classes of a library that it uses change.
+
+            First-party code is not compiled ahead. Neither is a library that does not compile, or
+            that does not load once it is compiled, nor what requires it: those are loaded from
+            source, and a warning names them.
+
+            Libraries are compiled with the JVM options that tests run with, but not with the
+            environment variables of a test. If a macro of a library looks at one, or looks for
+            another library, what it finds is settled when the library is compiled. Name such a
+            library in `precompile_exclude`.
+            """
+        ),
+    )
+    precompile_exclude = StrListOption(
+        help=softwrap(
+            """
+            Library namespaces to load from source in tests, with whatever requires them, though
+            `precompile_libraries` is on. `some.library.core` is that namespace alone;
+            `some.library.**` is `some.library` and every namespace under it.
+            """
+        ),
     )
 
     execution_slot_var = StrOption(
@@ -445,6 +482,22 @@ async def setup_clojure_test_for_target(
 
     runner = await create_digest(CreateDigest([FileContent(_RUNNER, _RUNNER_SOURCE.encode())]))
 
+    # The classes of libraries, each JAR in a directory of its own, so that Pants keeps one copy of
+    # it for all tests. `require` finds them wherever they are on the classpath, since it takes
+    # classes that are newer than the source.
+    precompiled = {}
+    if clojure_test.precompile_libraries:
+        libraries = await precompile_libraries(
+            PrecompiledLibrariesRequest(
+                resolve=classpath.resolve,
+                jdk=jdk_request,
+                jvm_options=tuple(clojure_test.jvm_options),
+                exclude=tuple(clojure_test.precompile_exclude),
+            ),
+            **implicitly(),
+        )
+        precompiled = libraries.for_classpath(classpath.args())
+
     # Merge classpath JARs with all source files and file targets
     input_digest = await merge_digests(
         MergeDigests([*classpath.digests(), all_source_files.snapshot.digest, file_sources.snapshot.digest, runner]),
@@ -474,7 +527,8 @@ async def setup_clojure_test_for_target(
 
     process = JvmProcess(
         jdk=jdk,
-        classpath_entries=[".", *classpath.args()],
+        classpath_entries=[".", *(f"{_PRECOMPILED}/{jar}/{jar}" for jar in precompiled), *classpath.args()],
+        extra_immutable_input_digests={f"{_PRECOMPILED}/{jar}": digest for jar, digest in precompiled.items()},
         argv=[
             *extra_jvm_args,
             "clojure.main",
@@ -584,4 +638,5 @@ def rules():
     return [
         *collect_rules(),
         *ClojureTestRequest.rules(),
+        *precompiled_libraries_rules(),
     ]

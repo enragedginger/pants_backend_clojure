@@ -39,9 +39,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
+- `[clojure-test-runner].precompile_libraries` and `precompile_exclude`: see "Changed".
 
 ### Changed
 
+- The plugin is tested against the release of Pants 2.34, where it was tested against a release
+  candidate. In a large repository 2.34.0 is much the better choice: 2.33 can take minutes to
+  start a test after some edits
+  ([pantsbuild/pants#23737](https://github.com/pantsbuild/pants/pull/23737)).
+- `pants test` compiles third-party Clojure libraries once, ahead, where the JVM of each test
+  file used to compile those it loads. Test files start faster, and each is still cached by
+  itself. A library that cannot be compiled ahead is loaded from source as before, and a warning
+  names it. `[clojure-test-runner].precompile_exclude` leaves out the libraries you name, and
+  `precompile_libraries = false` turns this off. See "Precompiled libraries" in the README.
 - Dependency inference has clj-kondo analyse first-party files about 32 at a time, where it
   used to start it once for each file. Inference is much faster in a large repository when
   nothing is cached.
