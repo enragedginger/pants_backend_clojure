@@ -76,6 +76,33 @@ _TIMEOUT_SECONDS = 15 * 60
 
 _AGENTS = ("-agentlib:", "-agentpath:", "-javaagent:", "-Xrun")
 
+# Clojure puts what a function closes over in the order of the hash codes of `LocalBinding`
+# objects, and an object that does not say otherwise has a random one. This makes a copy of that
+# class that does: the number of the local. So the same code always gives the same classes. (An
+# option of the JVM, `-XX:hashCode`, does so for all objects. It breaks code that tells objects
+# apart by `System/identityHashCode`, and a macro can do so.)
+_STABLE_ORDER_SCRIPT = "__stable_order.clj"
+_STABLE_ORDER_SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io])
+(import '(clojure.asm ClassReader ClassWriter Opcodes))
+
+(let [local-binding "clojure/lang/Compiler$LocalBinding"
+      file (str local-binding ".class")
+      writer (ClassWriter. ClassWriter/COMPUTE_MAXS)
+      out (io/file "stable_order" file)]
+  (with-open [in (io/input-stream (io/resource file))]
+    (.accept (ClassReader. in) writer 0))
+  (doto (.visitMethod writer Opcodes/ACC_PUBLIC "hashCode" "()I" nil nil)
+    (.visitCode)
+    (.visitVarInsn Opcodes/ALOAD 0)
+    (.visitFieldInsn Opcodes/GETFIELD local-binding "idx" "I")
+    (.visitInsn Opcodes/IRETURN)
+    (.visitMaxs 1 1)
+    (.visitEnd))
+  (io/make-parents out)
+  (with-open [stream (io/output-stream out)]
+    (.write stream (.toByteArray writer))))
+"""
+
 _SCRIPT = "__precompile.clj"
 _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str])
 (import '(clojure.asm ClassReader ClassVisitor ClassWriter Opcodes)
@@ -201,7 +228,9 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
           ;; has a range of its own, so that its classes are the same whatever was compiled before.
           ^java.util.concurrent.atomic.AtomicInteger counter
           (try (.get (doto (.getDeclaredField clojure.lang.RT "id") (.setAccessible true)) nil) (catch Throwable _ nil))
-          first-number (fn [n] (* 100000 (+ 1 (mod (hash n) 20000))))
+          ;; Six digits, as in any large application: the name of a function has the numbers of all
+          ;; those around it, and is a file name, of which there can be 255 characters.
+          first-number (fn [n] (+ 100000 (* 100 (mod (hash n) 9000))))
 
           load-file-of clojure.core/load
           ;; How often one failed, and not which: where many require one that fails, each has to see it.
@@ -213,6 +242,9 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                   why (cond (left-as-source? n) "excluded"
                             (nil? (some-> (source-of n) jar-of)) "it is not in a JAR"
                             (unlike? n) "several JARs of the resolve have it, and they differ")
+                  ;; Loaded once more, with `:reload`. The classes of the first time are kept: a macro may well
+                  ;; leave out what it finds defined already.
+                  again? (some? (:dir (@known n)))
                   fresh? (nil? (find-ns (symbol (str/replace n "_" "-"))))
                   dir (io/file scratch (str (swap! directories inc)))
                   loading (fn [compile?]
@@ -221,10 +253,11 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                               (do (.mkdirs dir) (binding [*compile-files* true *compile-path* (str dir)] (load-file-of path)))
                               (binding [*compile-files* false] (load-file-of path))))]
               (needs n)
-              (swap! known assoc n {:order (count @known) :jar (some-> (source-of n) jar-of)})
+              (when-not again? (swap! known assoc n {:order (count @known) :jar (some-> (source-of n) jar-of)}))
               (.set ^ThreadLocal current n)
               (try
                 (cond
+                  again? (loading false)
                   ;; Even with classes in its JAR, one to be left as source is no sure ground for others: first-party
                   ;; code may have another version of it.
                   (and (shipped? n) (not (left-as-source? n)))
@@ -509,6 +542,27 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
             )
         ),
     )
+    clojure_itself = tuple(
+        library
+        for entry, library in zip(entries, library_entries, strict=True)
+        if (entry.coord.group, entry.coord.artifact) in _CLOJURE_ITSELF
+    )
+    ordering = JvmProcess(
+        jdk=jdk,
+        argv=["clojure.main", _STABLE_ORDER_SCRIPT],
+        classpath_entries=ClasspathEntry.immutable_inputs_args(clojure_itself, prefix="__libraries"),
+        input_digest=await create_digest(CreateDigest([FileContent(_STABLE_ORDER_SCRIPT, _STABLE_ORDER_SCRIPT_SOURCE.encode())])),
+        extra_immutable_input_digests=dict(ClasspathEntry.immutable_inputs(clojure_itself, prefix="__libraries")),
+        description="Prepare Clojure's compiler to compile libraries",
+        output_directories=("stable_order",),
+        level=LogLevel.DEBUG,
+        use_nailgun=False,
+    )
+    stable_order = await execute_process(await jvm_process(**implicitly({ordering: JvmProcess})), **implicitly())
+    if stable_order.exit_code != 0:
+        logger.warning(_process_failed_message(resolve, "prepare to compile", stable_order))
+        return _NOTHING_PRECOMPILED
+
     libraries = dict(ClasspathEntry.immutable_inputs(library_entries, prefix="__libraries"))
     library_jars = tuple(ClasspathEntry.immutable_inputs_args(library_entries, prefix="__libraries"))
 
@@ -536,15 +590,9 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
         "compile",
         ("requested", "compiled"),
         script,
-        classpath_entries=library_jars,
-        # Clojure puts what a function closes over in the order of the hash codes of objects, which
-        # are random numbers. With this they are all the same, and the order is that of the code.
-        extra_jvm_options=(
-            *jvm_options,
-            "-XX:+IgnoreUnrecognizedVMOptions",
-            "-XX:+UnlockExperimentalVMOptions",
-            "-XX:hashCode=2",
-        ),
+        classpath_entries=("__compiler/stable_order", *library_jars),
+        inputs={"__compiler": stable_order.output_digest},
+        extra_jvm_options=jvm_options,
         output_files=("compiled/classes.jar", "compiled/compiled.edn"),
     )
     compiled = await execute_process(await jvm_process(**implicitly({compiling: JvmProcess})), **implicitly())

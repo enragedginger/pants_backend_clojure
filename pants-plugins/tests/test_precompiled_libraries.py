@@ -415,6 +415,58 @@ def test_classes_do_not_depend_on_what_else_is_compiled(rule_runner: RuleRunner)
     assert alone.libraries[name] == together.libraries[name]
 
 
+def test_objects_have_their_own_identity_as_libraries_are_compiled(rule_runner: RuleRunner) -> None:
+    """A macro that knows by `System/identityHashCode` what it has seen, as a cache may, gives what it gives from source."""
+    core = """\
+        (ns ids.core)
+        (def seen (atom #{}))
+        (defn seen? [x] (let [id (System/identityHashCode x)] (or (contains? @seen id) (do (swap! seen conj id) false))))
+        (defmacro fresh [] (seen? (Object.)) (if (seen? (Object.)) :wrong :right))
+        (defn answer [] (fresh))
+        """
+    test = f"""\
+        (ns ids-test (:require [clojure.test :refer [deftest is]] [ids.core :as ids]))
+        {_LOADED_FROM.replace(chr(10), " ")}
+        (deftest works (is (= [:classes :right] [(loaded-from ids/answer) (ids/answer)])))
+        """
+    _write(rule_runner, {"ids": {"ids/core.clj": dedent(core)}}, {"ids_test.clj": dedent(test)})
+    _run(rule_runner, "ids_test")
+
+
+def test_library_that_is_loaded_again_as_another_is_loaded(rule_runner: RuleRunner) -> None:
+    """The second time its macro finds the record defined and leaves it out. The classes to keep are those of the first."""
+    once = """\
+        (ns once.core)
+        (defonce defined (atom false))
+        (defmacro define-once [] (when (compare-and-set! defined false true) '(defrecord Thing [x])))
+        (define-once)
+        (defn thing [x] (->Thing x))
+        """
+    libraries = {
+        "once": {"once/core.clj": dedent(once)},
+        "reloads": {"reloads/core.clj": "(ns reloads.core (:require [once.core]))\n(require 'once.core :reload)\n"},
+    }
+    test = """\
+        (ns once-test (:require [clojure.test :refer [deftest is]] [once.core :as once] [reloads.core]))
+        (deftest works (is (= 1 (:x (once/thing 1)))))
+        """
+    _write(rule_runner, libraries, {"once_test.clj": dedent(test)})
+    assert _names(_precompile(rule_runner)) == {"once", "reloads"}
+    _run(rule_runner, "once_test")
+
+
+def test_functions_in_functions_in_functions(rule_runner: RuleRunner, caplog) -> None:
+    """The name of the class of each has the numbers of all those around it, and is not to be too long for a file."""
+    nested = "(fn [] " * 18 + "1" + ")" * 18
+    _write(
+        rule_runner,
+        {"deep": {"deep/core.clj": f"(ns deep.core)\n(defn f [] {nested})\n"}},
+        {"deep_test.clj": "(ns deep-test (:require [deep.core]))\n"},
+    )
+    assert _names(_precompile(rule_runner)) == {"deep"}
+    assert not _warnings(caplog)
+
+
 def test_only_what_is_required_is_compiled(rule_runner: RuleRunner, caplog) -> None:
     """A namespace that nothing requires may need a library that is not there, and that is no fault."""
     libraries = {
