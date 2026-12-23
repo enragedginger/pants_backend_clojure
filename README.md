@@ -265,6 +265,7 @@ Your own code is not compiled ahead, and these libraries are loaded from source 
 - One that needs a namespace or a Java class that no library of the resolve has, for instance
   one of your own.
 - One that several libraries have, each with a different version of the file.
+- One that another library loads more than once, with `:reload`.
 - One that you name in `precompile_exclude`.
 - Every library namespace that requires one of these: compiled code cannot see a protocol, record
   or type that is loaded from source
@@ -289,7 +290,8 @@ system property, an environment variable. In a precompiled library the answer is
 was compiled, with all the libraries of the resolve on the classpath and with
 `[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but without the
 environment variables of the test. If a library behaves otherwise in your tests than it should,
-put it in `precompile_exclude`.
+put it in `precompile_exclude`. So too if a test loads a library again itself, with `:reload`: that
+does nothing to a library that is precompiled.
 
 #### Concurrency slots for parallel tests
 

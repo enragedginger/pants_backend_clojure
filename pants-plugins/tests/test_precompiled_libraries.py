@@ -24,6 +24,7 @@ from pants.jvm.resolve.key import CoursierResolveKey
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants.util.frozendict import FrozenDict
+from pants_backend_clojure import precompiled_libraries
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
 from pants_backend_clojure.jar_entries import JarEntries
@@ -392,14 +393,18 @@ def test_a_test_is_given_only_the_libraries_that_it_depends_on(rule_runner: Rule
 def test_classes_do_not_depend_on_what_else_is_compiled(rule_runner: RuleRunner) -> None:
     """So a library that is added, or used for the first time, leaves the results of other tests cached."""
     steady = """\
-        (ns steady.core)
+        (ns steady.core (:gen-class :extends org.xml.sax.helpers.DefaultHandler))
         (defn close-over [a b c d e f g h] (fn [] (fn [] [h g f e d c b a])))
         (defmacro twice [x] `(let [x# ~x] (+ x# x#)))
         (defn four [] (map (fn [x] (twice x)) [2]))
         (defn random ^java.util.Random [] (proxy [java.util.Random] [] (nextInt [] 4)))
         """
     steady_jar = {"steady/core.clj": dedent(steady)}
-    first = {"first/core.clj": "(ns first.core)\n(defn f [] (fn [] (fn [] 1)))\n(defn r [] (proxy [java.util.Random] [] (nextInt [] 1)))\n"}
+    # It uses up hash codes of the JVM as well, so that the objects that come after it have others.
+    first = {
+        "first/core.clj": "(ns first.core)\n(defn f [] (fn [] (fn [] 1)))\n(defn r [] (proxy [java.util.Random] [] (nextInt [] 1)))\n"
+        "(dotimes [_ 99] (System/identityHashCode (Object.)))\n"
+    }
     libraries = {"first": first, "steady": steady_jar}
     steady_test = "(ns steady-test (:require [clojure.test :refer [deftest is]] [steady.core]))\n(deftest works (is true))\n"
 
@@ -413,6 +418,118 @@ def test_classes_do_not_depend_on_what_else_is_compiled(rule_runner: RuleRunner)
     assert _names(together) == {"first", "steady"}
     [name] = alone.libraries
     assert alone.libraries[name] == together.libraries[name]
+
+
+def test_objects_have_their_own_identity_as_libraries_are_compiled(rule_runner: RuleRunner) -> None:
+    """A macro that knows by `System/identityHashCode` what it has seen, as a cache may, gives what it gives from source."""
+    core = """\
+        (ns ids.core)
+        (def seen (atom #{}))
+        (defn seen? [x] (let [id (System/identityHashCode x)] (or (contains? @seen id) (do (swap! seen conj id) false))))
+        (defmacro fresh [] (seen? (Object.)) (if (seen? (Object.)) :wrong :right))
+        (defn answer [] (fresh))
+        """
+    test = f"""\
+        (ns ids-test (:require [clojure.test :refer [deftest is]] [ids.core :as ids]))
+        {_LOADED_FROM.replace(chr(10), " ")}
+        (deftest works (is (= [:classes :right] [(loaded-from ids/answer) (ids/answer)])))
+        """
+    _write(rule_runner, {"ids": {"ids/core.clj": dedent(core)}}, {"ids_test.clj": dedent(test)})
+    _run(rule_runner, "ids_test")
+
+
+def test_library_that_is_loaded_again_as_another_is_loaded(rule_runner: RuleRunner, caplog) -> None:
+    """No classes do what its source does: of `once` the first time counts, and of `mode` the second."""
+    once = """\
+        (ns once.core)
+        (defonce defined (atom false))
+        (defmacro define-once [] (when (compare-and-set! defined false true) '(defrecord Thing [x])))
+        (define-once)
+        (defn thing [x] (->Thing x))
+        """
+    mode = '(ns mode.core)\n(defmacro current [] (System/getProperty "a.mode" "plain"))\n(defn f [] (current))\n'
+    reloads = """\
+        (ns reloads.core (:require [mode.core] [once.core]))
+        (System/setProperty "a.mode" "fast")
+        (require 'once.core 'mode.core :reload)
+        """
+    libraries = {
+        "fine": {"fine/core.clj": "(ns fine.core)\n(defn f [] 1)\n"},
+        "mode": {"mode/core.clj": mode},
+        "once": {"once/core.clj": dedent(once)},
+        "reloads": {"reloads/core.clj": dedent(reloads)},
+    }
+    test = """\
+        (ns once-test
+          (:require [clojure.test :refer [deftest is]] [fine.core] [mode.core :as mode] [once.core :as once] [reloads.core]))
+        (deftest works (is (= 1 (:x (once/thing 1)))) (is (= "fast" (mode/f))))
+        """
+    _write(rule_runner, libraries, {"once_test.clj": dedent(test)})
+    assert _names(_precompile(rule_runner)) == {"fine"}
+    assert not _warnings(caplog)
+    _run(rule_runner, "once_test")
+
+
+# By the hash codes of their names, the first two come to the same range of numbers. So do the next two in
+# ranges of 100 numbers, and the last two come to ranges side by side.
+@pytest.mark.parametrize("names", [("n1453", "n1974"), ("n59", "n370"), ("n7", "n2539"), ("n2539", "n7")])
+def test_no_two_namespaces_make_the_same_name(rule_runner: RuleRunner, names: tuple[str, str]) -> None:
+    """Each fills a registry, under names that `gensym` makes as it is compiled, and makes more names than a range has."""
+    registry = """\
+        (ns names.registry)
+        (def registered (atom []))
+        (defmacro register [] `(swap! registered into ~(mapv name (repeatedly 60 #(gensym "k")))))
+        """
+    prefix = "g" if "n59" in names else "names"
+    library = {
+        "names/registry.clj": dedent(registry),
+        **{f"{prefix}/{n}.clj": f"(ns {prefix}.{n} (:require [names.registry :as r]))\n" + "(r/register)\n" * 200 for n in names},
+    }
+    test = f"""\
+        (ns names-test
+          (:require [clojure.test :refer [deftest is]] [names.registry :as r] [{prefix}.{names[0]}] [{prefix}.{names[1]}]))
+        (deftest works (is (= 24000 (count @r/registered) (count (set @r/registered)))))
+        """
+    _write(rule_runner, {"names": library}, {"names_test.clj": dedent(test)})
+    _run(rule_runner, "names_test")
+
+
+def test_clojure_under_another_name(rule_runner: RuleRunner, caplog, monkeypatch) -> None:
+    """As a fork of it has."""
+    monkeypatch.setattr(precompiled_libraries, "_CLOJURE_ITSELF", set())
+    _write(rule_runner, _SHAPES, {"shapes_test.clj": _shapes_test("[:classes :classes]")})
+    assert _names(_precompile(rule_runner)) == {"shapes", "squares"}
+    assert not _warnings(caplog)
+
+
+def test_library_that_writes_classes_of_its_own(rule_runner: RuleRunner, caplog) -> None:
+    """Some do as they are compiled, to the directory that is `*compile-path*`."""
+    writes = """\
+        (ns writes.core (:require [clojure.java.io :as io]))
+        (when *compile-files*
+          (let [file (io/file *compile-path* "writes" "made" "Thing.class")]
+            (io/make-parents file)
+            (spit file "made")))
+        """
+    test = """\
+        (ns writes-test (:require [clojure.java.io :as io] [clojure.test :refer [deftest is]] [writes.core]))
+        (deftest works (is (= "made" (slurp (io/resource "writes/made/Thing.class")))))
+        """
+    _write(rule_runner, {"writes": {"writes/core.clj": dedent(writes)}}, {"writes_test.clj": dedent(test)})
+    _run(rule_runner, "writes_test")
+    assert not _warnings(caplog)
+
+
+def test_functions_in_functions_in_functions(rule_runner: RuleRunner, caplog) -> None:
+    """The name of the class of each has the numbers of all those around it, and is not to be too long for a file."""
+    nested = "(fn [] " * 40 + "1" + ")" * 40
+    _write(
+        rule_runner,
+        {"deep": {"deep/core.clj": f"(ns deep.core)\n(defn f [] {nested})\n"}},
+        {"deep_test.clj": "(ns deep-test (:require [deep.core]))\n"},
+    )
+    assert _names(_precompile(rule_runner)) == {"deep"}
+    assert not _warnings(caplog)
 
 
 def test_only_what_is_required_is_compiled(rule_runner: RuleRunner, caplog) -> None:
