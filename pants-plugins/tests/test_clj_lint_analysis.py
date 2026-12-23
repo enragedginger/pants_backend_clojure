@@ -220,6 +220,43 @@ def test_configuration_that_a_library_ships_takes_effect(rule_runner: RuleRunner
     assert findings(lint(rule_runner, ["src/app/things.clj"], options=("--no-clj-kondo-use-classpath",))) == _WITHOUT_THE_CONFIG
 
 
+@pytest.mark.parametrize("nested_config", [".clj-kondo/config/modules", ".clj-kondo/other/library"], ids=["own", "of_a_library"])
+def test_configuration_that_a_library_ships_takes_effect_beside_nested_config_of_the_repository(
+    rule_runner_that_sees_clj_kondo_config: RuleRunner, nested_config: str
+) -> None:
+    """With a `config.edn` two directories down in `.clj-kondo/`, clj-kondo copies what libraries
+    ship to its older place, `.clj-kondo/<org>/<lib>/`, and not to `.clj-kondo/imports/`."""
+    rule_runner = rule_runner_that_sees_clj_kondo_config
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts(_LIBRARY_WITH_A_MACRO),
+            ".clj-kondo/config.edn": "{}\n",
+            f"{nested_config}/config.edn": "{}\n",
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/things.clj": _USES_THE_MACRO,
+        }
+    )
+
+    assert findings(lint(rule_runner, ["src/app/things.clj"])) == []
+
+
+def test_library_configs_only_takes_the_configuration_and_not_the_code(rule_runner: RuleRunner) -> None:
+    library = _LIBRARY_WITH_A_MACRO["macros"]
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts({"macros": {**library, "macros/core.clj": library["macros/core.clj"] + "\n(defn f [x] x)\n"}}),
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/things.clj": _USES_THE_MACRO + "\n(defn wrong [] (m/f 1 2))\n",
+        }
+    )
+
+    # `answer` is known to be defined either way. Only one of them knows how many arguments `f` takes.
+    assert findings(lint(rule_runner, ["src/app/things.clj"])) == [
+        "src/app/things.clj:9:16: error: macros.core/f is called with 2 args but expects 1"
+    ]
+    assert findings(lint(rule_runner, ["src/app/things.clj"], options=("--clj-kondo-library-configs-only",))) == []
+
+
 @pytest.mark.parametrize("committed_at", [".clj-kondo/imports/acme/macros", ".clj-kondo/acme/macros"], ids=["imports", "older_layout"])
 def test_configuration_committed_for_a_library_wins_over_what_the_library_ships(
     rule_runner_that_sees_clj_kondo_config: RuleRunner, committed_at: str

@@ -50,7 +50,7 @@ Anyhow, back to your regularly scheduled AI generated readme doc:
 
 - **Dependency Inference**: Automatically discovers dependencies from `require` and `import` forms, and from Java classes used by their full name
 - **REPL**: Interactive development with nREPL support and rebel-readline
-- **Testing**: Run tests with `clojure.test` via `pants test`
+- **Testing**: Run tests with `clojure.test` via `pants test`, each file in its own JVM, with [third-party libraries compiled ahead](#precompiled-libraries)
 - **Linting**: Static analysis with [clj-kondo](https://github.com/clj-kondo/clj-kondo)
 - **Formatting**: Code formatting with [cljfmt](https://github.com/weavejester/cljfmt)
 - **Packaging**: Build uberjars with AOT compilation, and with direct linking if you ask for it
@@ -248,6 +248,50 @@ clojure_tests(
     overrides={"browser_only_test.cljc": {"allow_no_tests": True}},
 )
 ```
+
+#### Precompiled libraries
+
+Clojure libraries ship as source, and a JVM that loads one compiles it. As each test file has a
+JVM of its own, `pants test` compiles the libraries once, ahead, and gives every test the
+classes of those it depends on. This is on by default. It takes a few seconds to half a minute
+the first time, and again when the lockfile changes or first-party code requires a library
+namespace that it did not before. Each test file is still cached by itself: it runs again only
+when the classes of a library that it uses change.
+
+Your own code is not compiled ahead, and these libraries are loaded from source as before:
+
+- One that does not compile, or that compiles and then does not load. A warning names it.
+- One that your code replaces, with a file of its own for the same namespace.
+- One that needs a namespace or a Java class that no library of the resolve has, for instance
+  one of your own.
+- One that several libraries have, each with a different version of the file.
+- One that another library loads more than once, with `:reload`.
+- One that you name in `precompile_exclude`.
+- Every library namespace that requires one of these: compiled code cannot see a protocol, record
+  or type that is loaded from source
+  ([CLJ-1544](https://clojure.atlassian.net/browse/CLJ-1544)).
+
+To compile them, Pants fetches every JAR of the resolve's lockfile. If one cannot be fetched, a
+warning says so, and tests load all libraries from source.
+
+With `-ldebug`, Pants logs each library namespace that is loaded from source, and why.
+
+```toml
+# pants.toml
+[clojure-test-runner]
+# A namespace, or everything under a name.
+precompile_exclude = ["midje.sweet", "cognitect.aws.**"]
+# To do without: every test compiles its libraries from source.
+# precompile_libraries = false
+```
+
+A macro can look at its surroundings when it is compiled: whether another library is there, a
+system property, an environment variable. In a precompiled library the answer is that of when it
+was compiled, with all the libraries of the resolve on the classpath and with
+`[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but without the
+environment variables of the test. If a library behaves otherwise in your tests than it should,
+put it in `precompile_exclude`. So too if a test loads a library again itself, with `:reload`: that
+does nothing to a library that is precompiled.
 
 #### Concurrency slots for parallel tests
 
@@ -481,7 +525,9 @@ any library configuration that is there (`.clj-kondo/imports/<org>/<lib>/`), whi
 place of what the library ships. Editors and clojure-lsp write library configuration into that
 directory by themselves, so either commit it or put it in `.gitignore`: what is there on one
 machine and not on another makes the two lint differently. A configuration in your home
-directory (`~/.config/clj-kondo`) is not read. **Pants does not see `.clj-kondo/` unless you
+directory (`~/.config/clj-kondo`) is not read. Directories that `:config-paths` in your
+`config.edn` names are used too, wherever they are in the repository, and Pants warns about one
+in which it sees no files. **Pants does not see `.clj-kondo/` unless you
 un-ignore it**, because it ignores every directory whose name starts with a dot:
 
 ```toml
@@ -494,6 +540,14 @@ To lint without any knowledge of third-party dependencies:
 ```toml
 [clj-kondo]
 use_classpath = false
+```
+
+To use the clj-kondo configuration that libraries ship, but not check calls into them, which is
+what linting after `clj-kondo --copy-configs --skip-lint` gives you outside Pants:
+
+```toml
+[clj-kondo]
+library_configs_only = true
 ```
 
 ### Formatting with cljfmt
@@ -578,7 +632,7 @@ Both get `[jvm].global_options` as well. `pants help-advanced clojure-tools-buil
 
 ## System Requirements
 
-- **Pants**: 2.33.0+ (the plugin is tested against 2.33; if you are on an older Pants, upgrade Pants first)
+- **Pants**: 2.33.0+ (the plugin is tested against 2.33 and 2.34; if you are on an older Pants, upgrade Pants first)
 - **Pants launcher**: `pants` (scie-pants) 0.13.2 or newer, which Pants 2.32+ itself requires
 - **Python**: only needed to develop the plugin (3.14); Pants supplies its own interpreter at runtime
 - **JDK**: 11+ (17 or 21 recommended)

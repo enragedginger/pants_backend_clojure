@@ -45,7 +45,8 @@ class CljKondo(ExternalTool):
         default=True,
         help=(
             "If true, clj-kondo runs with the repository's `.clj-kondo/` directory: its "
-            "`config.edn`, its hooks, and any library configuration committed there. Where a "
+            "`config.edn`, its hooks, and any library configuration committed there, and with the "
+            "directories in the repository that `:config-paths` in its `config.edn` names. Where a "
             "library's configuration is committed, that copy is used and not the one the "
             "library ships.\n\n"
             "Note: You must tell Pants to include the `.clj-kondo` directory by "
@@ -79,6 +80,19 @@ class CljKondo(ExternalTool):
             "If false, files are linted with no knowledge of dependencies: calls into them are "
             "not checked, and macros that need a library's configuration are not understood. "
             "Calls between your own namespaces are checked either way."
+        ),
+    )
+
+    library_configs_only = BoolOption(
+        default=False,
+        advanced=True,
+        help=(
+            "If true, `use_classpath` takes from the JARs only the clj-kondo configuration that "
+            "libraries ship, and does not analyse their code. Macros that need a library's "
+            "configuration are then understood, but calls into libraries are not checked. That is "
+            "what a project gets that runs `clj-kondo --copy-configs --skip-lint` on its classpath "
+            "and then lints its own code, so it helps to match such a setup when moving to Pants.\n\n"
+            "Has no effect if `use_classpath` is false."
         ),
     )
 

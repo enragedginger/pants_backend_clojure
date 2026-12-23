@@ -8,6 +8,7 @@ binary.
 
 from __future__ import annotations
 
+import glob
 import json
 from dataclasses import dataclass
 
@@ -15,11 +16,18 @@ from pants.core.util_rules.config_files import ConfigFilesRequest, find_config_f
 from pants.core.util_rules.external_tool import (
     download_external_tool,
 )
-from pants.engine.fs import CreateDigest, Directory, MergeDigests, Snapshot
-from pants.engine.intrinsics import create_digest, execute_process, merge_digests
+from pants.engine.fs import CreateDigest, Digest, DigestSubset, Directory, FileContent, MergeDigests, PathGlobs, Snapshot
+from pants.engine.intrinsics import (
+    create_digest,
+    digest_subset_to_digest,
+    digest_to_snapshot,
+    execute_process,
+    get_digest_contents,
+    merge_digests,
+)
 from pants.engine.platform import Platform
-from pants.engine.process import Process
-from pants.engine.rules import collect_rules, implicitly, rule
+from pants.engine.process import FallibleProcessResult, Process
+from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
@@ -45,7 +53,56 @@ def _excerpt(output: bytes, limit: int = 2000) -> str:
     text = output.decode(errors="replace").strip()
     if not text:
         return "(empty)"
-    return text if len(text) <= limit else f"{text[:limit]}\n... ({len(text) - limit} more characters)"
+    if len(text) <= limit:
+        return text
+    # Both ends: warnings come first and can be many, and what stopped clj-kondo comes last.
+    half = limit // 2
+    return f"{text[:half]}\n... ({len(text) - 2 * half} more characters) ...\n{text[-half:]}"
+
+
+# Keywords that make clj-kondo do what an analysis must not, each with one of the same length that
+# means nothing to it.
+_IGNORE_HINT = {b":clj-kondo/ignore": b":clj-kondo/ignorE"}
+_CONFIG_ABOUT_LINTING = {
+    b":linters": b":linterS",
+    b":hooks": b":hookS",
+    b":skip-comments": b":skip-commentS",
+}
+
+
+def _silenced(path: str, content: bytes) -> bytes:
+    """A source or config file with the parts that are about linting made meaningless to clj-kondo.
+
+    - `#_{:clj-kondo/ignore [...]}`: clj-kondo copies such a hint into its account of a Java class
+      used right after it, and then cannot write the list of linters as JSON: it stops with
+      "Cannot JSON encode object of class: class clojure.core$vec" and prints no analysis (seen
+      with 2026.01.19 and 2026.10.20).
+    - Linters, hooks and `:skip-comments` in configuration. Set for one namespace, call or tag
+      (`:config-in-ns`, `:config-in-call`, `:config-in-tag`, or `:clj-kondo/config` on an `ns`
+      form), they are merged over the config that the process gives clj-kondo. So they could turn
+      a linter on, name a hook that is not in the sandbox, or have comment blocks read. The first
+      two make clj-kondo exit 2 or 3, which Pants does not cache.
+
+    The rest of the configuration stays, wherever it is set: `:lint-as` says which macros import
+    classes or require namespaces, and so has a say in what a file depends on.
+    """
+    keywords = dict(_IGNORE_HINT)
+    # A source file can hold configuration only by naming clj-kondo. In others these are keywords
+    # of the program, and no concern of this.
+    if path.endswith(".edn") or b"clj-kondo" in content:
+        keywords.update(_CONFIG_ABOUT_LINTING)
+    for keyword, nothing in keywords.items():
+        content = content.replace(keyword, nothing)
+    return content
+
+
+# Awaited by the rule below, and so defined above it.
+async def _without_what_is_about_linting(digest: Digest) -> Digest:
+    contents = await get_digest_contents(digest)
+    silenced = [FileContent(file.path, _silenced(file.path, file.content), is_executable=file.is_executable) for file in contents]
+    if all(new.content == file.content for new, file in zip(silenced, contents, strict=True)):
+        return digest
+    return await create_digest(CreateDigest(silenced))
 
 
 @dataclass(frozen=True)
@@ -53,8 +110,9 @@ class ClojureNamespaceAnalysisRequest:
     """Request to analyze Clojure source files for namespace metadata.
 
     Uses Snapshot instead of just Digest to preserve file paths in the analysis result.
-    clj-kondo is run once on all the files of the snapshot. A caller that wants each file's
-    analysis cached on its own, as dependency inference does, makes one request per file.
+    clj-kondo is run once on all the files of the snapshot, and has to be run on all of them
+    again when one changes. For the files of a whole resolve there is
+    `analyze_first_party_clojure_files`, which makes a request for every few of them.
     """
 
     snapshot: Snapshot  # Source files to analyze (includes paths and digest)
@@ -129,6 +187,11 @@ async def clojure_namespace_analysis_process(
         ),
     )
 
+    sources, config = await concurrently(
+        _without_what_is_about_linting(request.snapshot.digest),
+        _without_what_is_about_linting(config_files.snapshot.digest),
+    )
+
     # clj-kondo looks for a `.clj-kondo` directory where it runs, and failing that in every
     # directory above. One that it finds above, it takes its configuration from and keeps its
     # cache in, and above the directory this process runs in there is only the machine. So the
@@ -139,10 +202,10 @@ async def clojure_namespace_analysis_process(
     input_digest = await merge_digests(
         MergeDigests(
             [
-                request.snapshot.digest,
+                sources,
                 downloaded.digest,
                 own_config_directory,
-                config_files.snapshot.digest,
+                config,
             ]
         ),
     )
@@ -154,12 +217,19 @@ async def clojure_namespace_analysis_process(
     # would be subject to platform-dependent PATH resolution and could fail to start
     # the binary under local execution.
     #
-    # The inline config turns every linter off (`^:replace`, so that the user's config file
-    # cannot turn one back on; config scoped to a namespace still can, see
-    # `analyze_clojure_namespaces`). clj-kondo exits 2 or 3 when it has lint findings, which most real
-    # code does, and Pants only caches a process that exits 0: with the linters on, the analysis
-    # of most files would be recomputed after every pantsd restart and on every CI run. The
-    # analysis does not depend on the linters.
+    # The inline config turns every linter off (`^:replace`, so that the user's config file cannot
+    # turn one back on). clj-kondo exits 2 or 3 when it has lint findings, which most real code
+    # does, and Pants only caches a process that exits 0: with the linters on, the analysis of
+    # most files would be recomputed after every pantsd restart and on every CI run. The analysis
+    # does not depend on the linters. Config that is scoped to a namespace, call or tag is merged
+    # after this one and would outrank it: see `_silenced` for what is done about that.
+    #
+    # `:hooks ^:replace {}` drops the hooks that the user's config names. Their code is not in the
+    # sandbox, and clj-kondo would complain of that for every form that has a hook, which for
+    # hooks on `ns` or `defn` is every file. Newer versions (2026.10.20) also exit 3 for it,
+    # linters or no linters.
+    #
+    # The analysis of vars is left out because nothing here reads it, and it is most of the output.
     #
     # `:cljc {:features [:clj]}` has clj-kondo read `.cljc` files as Clojure only. By default it
     # reads them as ClojureScript too, and the user's config can make it read them as
@@ -174,12 +244,8 @@ async def clojure_namespace_analysis_process(
     #
     # It is set under `:config-in-comment`, not at the top level. clj-kondo decides whether to
     # skip a comment block from the config in force inside it, which is the config so far with
-    # `:config-in-comment` merged over it. So set there, it beats `:skip-comments false` at the
-    # top of the user's file, under their `:config-in-comment`, and scoped to a namespace
-    # (`:config-in-ns`, or metadata on the `ns` form). Set at the top level it would lose to
-    # the last two. What can still bring comment blocks back is config scoped to a namespace
-    # that itself sets `:config-in-comment {:skip-comments false}`: it is merged after this
-    # config, and nothing here can outrank it.
+    # `:config-in-comment` merged over it. So set there, it beats both `:skip-comments false` at
+    # the top of the user's file and the same under their own `:config-in-comment`.
     return ClojureNamespaceAnalysisProcess(
         Process(
             argv=[
@@ -187,9 +253,9 @@ async def clojure_namespace_analysis_process(
                 "--lint",
                 *request.snapshot.files,
                 "--config",
-                "{:linters ^:replace {} :cljc {:features ^:replace [:clj]}"
+                "{:linters ^:replace {} :hooks ^:replace {} :cljc {:features ^:replace [:clj]}"
                 " :config-in-comment {:skip-comments true}"
-                " :output {:analysis {:java-class-usages true} :format :json}}",
+                " :output {:analysis {:java-class-usages true :var-usages false :var-definitions false} :format :json}}",
             ],
             input_digest=input_digest,
             # Without this a config in the user's home directory could change what is inferred.
@@ -198,6 +264,41 @@ async def clojure_namespace_analysis_process(
             level=LogLevel.DEBUG,
         )
     )
+
+
+def _analysis_in(result: FallibleProcessResult) -> tuple[dict, str | None]:
+    """The analysis that clj-kondo printed, or else what went wrong."""
+    # Exit code 0 is the normal case. 2 and 3 mean lint findings, with the analysis printed all the
+    # same. The linters are off and nothing is known to cause a finding, but if something does, the
+    # analysis is as good, though Pants will not cache it. Any other exit code means clj-kondo
+    # itself failed.
+    #
+    # clj-kondo prints a JSON object with an "analysis" key even for an empty file. Its usage
+    # text, printed with exit code 0 when the arguments are wrong, is one example of output that
+    # is not that.
+    if result.exit_code not in _CLJ_KONDO_ANALYSED_EXIT_CODES:
+        return {}, "failed"
+    try:
+        parsed = json.loads(result.stdout.decode())
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        parsed = None
+    # clj-kondo nests the analysis data under an "analysis" key
+    if isinstance(parsed, dict) and isinstance(parsed.get("analysis"), dict):
+        return parsed["analysis"], None
+    return {}, "printed no analysis"
+
+
+# Awaited by the rule below, and so defined above it.
+async def _run_on_each_file(snapshot: Snapshot) -> list[tuple[str, FallibleProcessResult]]:
+    digests = await concurrently(
+        digest_subset_to_digest(DigestSubset(snapshot.digest, PathGlobs([glob.escape(f)]))) for f in snapshot.files
+    )
+    snapshots = await concurrently(digest_to_snapshot(digest) for digest in digests)
+    processes = await concurrently(
+        clojure_namespace_analysis_process(ClojureNamespaceAnalysisRequest(one), **implicitly()) for one in snapshots
+    )
+    results = await concurrently(execute_process(process.process, **implicitly()) for process in processes)
+    return list(zip(snapshot.files, results, strict=True))
 
 
 @rule(desc="Analyze Clojure namespaces with clj-kondo", level=LogLevel.DEBUG)
@@ -226,33 +327,19 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
 
     # An empty analysis would surface far from here, as missing dependencies or a main namespace
     # that cannot be found, so anything short of a usable analysis is an error.
-    #
-    # Exit code 0 is the normal case. 2 and 3 mean lint findings, with the analysis printed all the
-    # same. The linters are off, but config scoped to a namespace (`:config-in-ns`, or metadata on
-    # the `ns` form) can still turn one on; such a file is analysed, though Pants will not cache
-    # the result. Any other exit code means clj-kondo itself failed.
-    #
-    # clj-kondo prints a JSON object with an "analysis" key even for an empty file. Its usage
-    # text, printed with exit code 0 when the arguments are wrong, is one example of output that
-    # is not that.
-    problem: str | None = None
-    analysis: dict = {}
-    if result.exit_code not in _CLJ_KONDO_ANALYSED_EXIT_CODES:
-        problem = "failed"
-    else:
-        try:
-            parsed = json.loads(result.stdout.decode())
-        except (json.JSONDecodeError, UnicodeDecodeError):
-            parsed = None
-        # clj-kondo nests the analysis data under an "analysis" key
-        if isinstance(parsed, dict) and isinstance(parsed.get("analysis"), dict):
-            analysis = parsed["analysis"]
-        else:
-            problem = "printed no analysis"
+    analysis, problem = _analysis_in(result)
+    files = request.snapshot.files
+    if problem and len(files) > 1:
+        # One file is enough to stop clj-kondo, and it does not say which. Ask about each.
+        for file, result_for_file in await _run_on_each_file(request.snapshot):
+            _, problem_with_file = _analysis_in(result_for_file)
+            if problem_with_file:
+                files, result, problem = (file,), result_for_file, problem_with_file
+                break
     if problem:
         raise ClojureNamespaceAnalysisError(
             f"clj-kondo {problem} (exit code {result.exit_code}) while analysing namespaces in "
-            f"{_summarise(request.snapshot.files)}. If Pants can see `.clj-kondo/config.edn` (it is "
+            f"{_summarise(files)}. If Pants can see `.clj-kondo/config.edn` (it is "
             "ignored by default), the run reads it, so check that file if the output below does not "
             "explain the failure.\n\n"
             f"stderr:\n{_excerpt(result.stderr)}\n\n"

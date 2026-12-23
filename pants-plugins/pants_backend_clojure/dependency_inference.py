@@ -22,13 +22,17 @@ from pants.engine.addresses import Address
 from pants.engine.internals.graph import (
     determine_explicitly_provided_dependencies,
     resolve_target,
+    resolve_unexpanded_targets,
 )
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import (
+    Dependencies,
+    DependenciesRequest,
     ExplicitlyProvidedDependenciesRequest,
     FieldSet,
     InferDependenciesRequest,
     InferredDependencies,
+    Target,
     WrappedTargetRequest,
 )
 from pants.engine.unions import UnionRule
@@ -47,11 +51,8 @@ from pants_backend_clojure import clojure_symbol_mapping, first_party_namespaces
 from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceProvidersRequest, map_third_party_clojure_namespaces
 from pants_backend_clojure.first_party_namespaces import (
     FirstPartyClojureNamespacesRequest,
+    analyze_first_party_clojure_files,
     map_first_party_clojure_namespaces,
-)
-from pants_backend_clojure.namespace_analysis import (
-    ClojureNamespaceAnalysisRequest,
-    analyze_clojure_namespaces,
 )
 from pants_backend_clojure.target_types import ClojureSourceField
 
@@ -109,12 +110,10 @@ async def infer_clojure_source_dependencies(
     if not source_files.files:
         return InferredDependencies([])
 
-    # Analyze source file using clj-kondo to extract requires and Java classes
-    # Pants will memoize this by Snapshot digest for incremental builds
-    namespace_analysis = await analyze_clojure_namespaces(
-        ClojureNamespaceAnalysisRequest(source_files.snapshot),
-        **implicitly(),
-    )
+    # What clj-kondo found in the file is part of what it found in all files of the resolve, which
+    # the map of first-party namespaces was made from.
+    first_party_analysis = await analyze_first_party_clojure_files(FirstPartyClojureNamespacesRequest(my_resolve), **implicitly())
+    namespace_analysis = first_party_analysis.analysis
 
     # Get the file path to look up in analysis results
     file_path = source_files.files[0]
@@ -155,6 +154,8 @@ async def infer_clojure_source_dependencies(
         if maybe_disambiguated:
             dependencies.add(maybe_disambiguated)
 
+    namespaces_of_file = required_namespaces.union(namespace_analysis.namespace_definitions.get(file_path, ()))
+
     # Handle Java classes using SymbolMapping
     for class_name in sorted(java_classes):
         # Query symbol mapping for this class
@@ -166,17 +167,36 @@ async def infer_clojure_source_dependencies(
         # `javax.` is also home to third-party artifacts (servlet, inject, annotation, ...).
         symbol_matches = symbol_mapping.addresses_for_symbol(class_name, my_resolve)
 
-        # Flatten matches from all namespaces and add to dependencies
-        for matches in symbol_matches.values():
+        # Pants knows an artifact by its `packages`, or else takes it for the provider of what is
+        # under its Maven group. Where that finds nothing, or only artifacts whose JARs lack the
+        # class, the JARs of the others may have it: `org.quartz.Job` is in an artifact of the
+        # group `org.quartz-scheduler`.
+        for matches in symbol_matches.values() or [()]:
+            candidates = third_party.without_those_that_lack_class(class_name, matches) or third_party.addresses_with_class(class_name)
+            perhaps_first_party = False
+            if not candidates:
+                if first_party.may_define_class(class_name, used_in=namespaces_of_file):
+                    # A record or type of first-party Clojure code, and not of the artifact whose
+                    # group happens to be the start of its name. The file requires its namespace.
+                    continue
+                # In no JAR of a declared artifact, it is perhaps in one that a match brings along.
+                # There is no telling which, so this is as if nothing were known of the JARs.
+                candidates = tuple(matches)
+                perhaps_first_party = first_party.may_define_class(class_name)
+            if not candidates:
+                continue
             nested = sorted(java_classes[class_name] - {class_name})
             as_written = f" (as {', '.join(f'`{name}`' for name in nested)})" if nested else ""
-            explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
-                matches,
-                field_set.address,
-                import_reference="class",
-                context=f"The target {field_set.address} uses the class `{class_name}`{as_written}",
-            )
-            maybe_disambiguated = explicitly_provided_deps.disambiguated(matches)
+            # A file can name a first-party type and leave it to other code to load its namespace.
+            # That is likelier than a class from who knows where, so there is nothing to ask.
+            if not perhaps_first_party:
+                explicitly_provided_deps.maybe_warn_of_ambiguous_dependency_inference(
+                    candidates,
+                    field_set.address,
+                    import_reference="class",
+                    context=f"The target {field_set.address} uses the class `{class_name}`{as_written}",
+                )
+            maybe_disambiguated = explicitly_provided_deps.disambiguated(candidates)
             if maybe_disambiguated:
                 dependencies.add(maybe_disambiguated)
 
@@ -280,9 +300,11 @@ async def infer_clojure_resource_dependency(
 
     That is, `[<dir>/]src:lib` and `[<dir>/]test:tests` depend on `[<dir>/]resources:resources`,
     when such a target exists and holds resources or files (`resources`, `resource`, `files` or
-    `file`), or is a generic `target` grouping them. This mirrors deps.edn's `{:paths ["src" "resources"]}`, at the root of the repo or
-    in each brick of a Polylith-style layout. Resources go on the classpath; files do not, but
-    the test goal copies them into the sandbox for tests that read them by path.
+    `file`). If it is a generic `target`, they depend on the resources and files that it groups,
+    and not on it: Pants has no way to put a generic target on a JVM classpath, and fails. This
+    mirrors deps.edn's `{:paths ["src" "resources"]}`, at the root of the repo or in each brick of
+    a Polylith-style layout. Resources go on the classpath; files do not, but the test goal copies
+    them into the sandbox for tests that read them by path.
     """
     parent_dir, dir_name = os.path.split(request.field_set.address.spec_path)
     if dir_name not in ("src", "test"):
@@ -304,12 +326,28 @@ async def infer_clojure_resource_dependency(
         # of that name. Anything else, such as a BUILD file that does not parse, is a real error.
         return InferredDependencies([])
 
-    # A target of another kind that merely happens to be named "resources" is not a dependency.
-    # A generic `target` is accepted: it has no sources of its own and can only group others.
-    target = wrapped_target.target
-    if not (isinstance(target, GenericTarget) or any(target.has_field(field) for field in _SIBLING_RESOURCES_FIELDS)):
-        return InferredDependencies([])
-    return InferredDependencies([resources_address])
+    # A target of another kind that merely happens to be named "resources" is not a dependency,
+    # and nor is one that a generic `target` groups with resources. One that is ignored in the
+    # `dependencies` of the Clojure target is left out with all that it groups. Pants would leave
+    # out only the very address that is named.
+    ignored = (
+        await determine_explicitly_provided_dependencies(
+            ExplicitlyProvidedDependenciesRequest(request.field_set.dependencies), **implicitly()
+        )
+    ).ignores
+    found: set[Address] = set()
+    seen: set[Address] = set()
+    pending: list[Target] = [wrapped_target.target]
+    while pending:
+        target = pending.pop()
+        if target.address in seen or target.address in ignored:
+            continue
+        seen.add(target.address)
+        if isinstance(target, GenericTarget):
+            pending.extend(await resolve_unexpanded_targets(**implicitly(DependenciesRequest(target[Dependencies]))))
+        elif any(target.has_field(field) for field in _SIBLING_RESOURCES_FIELDS):
+            found.add(target.address)
+    return InferredDependencies(sorted(found))
 
 
 def rules():

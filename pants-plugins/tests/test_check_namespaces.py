@@ -7,8 +7,12 @@ under a source root, since that is where a path taken at face value goes wrong.
 
 from __future__ import annotations
 
+from textwrap import dedent
+
 import pytest
 from pants.core.goals.check import CheckResult, CheckResults
+from pants.core.target_types import FilesGeneratorTarget, FileTarget, RelocatedFiles
+from pants.core.target_types import rules as target_types_rules
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.jvm.target_types import JvmArtifactTarget
@@ -25,12 +29,13 @@ def rule_runner() -> RuleRunner:
     return RuleRunner(
         rules=[
             *JVM_BASE_RULES,
+            *target_types_rules(),
             *external_tool.rules(),
             *namespace_analysis_rules(),
             *check_goal.rules(),
             QueryRule(CheckResults, [ClojureCheckRequest]),
         ],
-        target_types=[ClojureSourceTarget, JvmArtifactTarget],
+        target_types=[ClojureSourceTarget, FilesGeneratorTarget, FileTarget, JvmArtifactTarget, RelocatedFiles],
     )
 
 
@@ -63,6 +68,43 @@ def check(
 def test_file_with_an_ns_form_under_a_source_root(rule_runner: RuleRunner) -> None:
     """A control: the ordinary case, under the same source root as the tests below."""
     result = check(rule_runner, "my/app.clj", "(ns my.app)\n\n(def answer 42)\n")
+
+    assert result.exit_code == 0, result.stdout
+    assert "Loaded: my.app" in result.stdout
+
+
+def test_files_that_the_code_depends_on_are_there_as_it_is_loaded(rule_runner: RuleRunner) -> None:
+    """As they are in `test`: at their path in the repository, and where `relocated_files` puts them on the classpath."""
+    code = """\
+        (ns my.app (:require [clojure.java.io :as io] [my.lib]))
+        (assert (= "by path" (slurp "data/my/by_path.txt")))
+        (assert (= "relocated" (slurp (io/resource "my/relocated.txt"))))
+        """
+    dependencies = ["3rdparty/jvm:org.clojure_clojure"]
+    result = check(
+        rule_runner,
+        "my/app.clj",
+        dedent(code),
+        more_files={
+            "src/my/lib.clj": "(ns my.lib)\n",
+            "src/BUILD": dedent(
+                f"""\
+                clojure_source(name="it", source="my/app.clj", dependencies={[*dependencies, ":lib"]!r})
+                # What a dependency depends on is there as well.
+                clojure_source(name="lib", source="my/lib.clj", dependencies={[*dependencies, "data:files", "data:relocated"]!r})
+                """
+            ),
+            "data/BUILD": dedent(
+                """\
+                files(name="files", sources=["my/by_path.txt"])
+                files(name="to-relocate", sources=["my/relocated.txt"])
+                relocated_files(name="relocated", files_targets=[":to-relocate"], src="data", dest="")
+                """
+            ),
+            "data/my/by_path.txt": "by path",
+            "data/my/relocated.txt": "relocated",
+        },
+    )
 
     assert result.exit_code == 0, result.stdout
     assert "Loaded: my.app" in result.stdout
