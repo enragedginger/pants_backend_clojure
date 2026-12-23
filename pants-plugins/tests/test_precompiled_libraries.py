@@ -223,6 +223,21 @@ def test_library_that_cannot_be_precompiled_is_loaded_from_source_and_named(rule
     assert "squares" not in warning
 
 
+def test_warning_names_what_fails_and_not_what_requires_it(rule_runner: RuleRunner, caplog) -> None:
+    """Clojure says of a namespace that failed to load, when it is required once more, that it is "not found"."""
+    library = {
+        "lib/broken.clj": '(ns lib.broken)\n(throw (Exception. "of its own"))\n',
+        **{f"lib/a{i}.clj": f"(ns lib.a{i} (:require [lib.broken :as broken]))\n" for i in range(3)},
+        "lib/z.clj": "(ns lib.z (:require [lib.a0 :as a0] [lib.a1 :as a1]))\n",
+        "lib/fine.clj": "(ns lib.fine)\n(defn f [] 1)\n",
+    }
+    _write(rule_runner, {"lib": library}, {"lib_test.clj": "(ns lib-test (:require [lib.a2] [lib.broken] [lib.fine] [lib.z]))\n"})
+    assert _names(_precompile(rule_runner)) == {"lib"}
+    [warning] = set(_warnings(caplog))
+    assert "1 library namespace of the resolve `jvm-default` cannot be precompiled" in warning
+    assert "  lib.broken: java.lang.Exception: of its own" in warning
+
+
 def test_library_that_ends_the_jvm_leaves_all_of_them_as_source(rule_runner: RuleRunner, caplog) -> None:
     exits = {"exits/core.clj": "(ns exits.core)\n(when *compile-files* (System/exit 3))\n(defn f [] 1)\n"}
     exits_test = "(ns exits-test (:require [clojure.test :refer [deftest is]] [exits.core :as e]))\n(deftest works (is (= 1 (e/f))))\n"
@@ -436,6 +451,22 @@ def test_objects_have_their_own_identity_as_libraries_are_compiled(rule_runner: 
         """
     _write(rule_runner, {"ids": {"ids/core.clj": dedent(core)}}, {"ids_test.clj": dedent(test)})
     _run(rule_runner, "ids_test")
+
+
+def test_calls_of_protocols_are_not_slow_as_libraries_are_compiled(rule_runner: RuleRunner) -> None:
+    """Clojure caches what a protocol does for a class by one of these, and looks for it by the other."""
+    core = """\
+        (ns hashes.core (:import [clojure.lang Util]))
+        (defmacro same [] (= (Util/hash String) (Util/hasheq String)))
+        (defn same? [] (same))
+        """
+    test = f"""\
+        (ns hashes-test (:require [clojure.test :refer [deftest is]] [hashes.core :as hashes]))
+        {_LOADED_FROM.replace(chr(10), " ")}
+        (deftest works (is (= [:classes true] [(loaded-from hashes/same?) (hashes/same?)])))
+        """
+    _write(rule_runner, {"hashes": {"hashes/core.clj": dedent(core)}}, {"hashes_test.clj": dedent(test)})
+    _run(rule_runner, "hashes_test")
 
 
 def test_library_that_is_loaded_again_as_another_is_loaded(rule_runner: RuleRunner, caplog) -> None:

@@ -85,7 +85,9 @@ _AGENTS = ("-agentlib:", "-agentpath:", "-javaagent:", "-Xrun")
 # 1. What a function closes over is put in the order of the hash codes of `LocalBinding` objects.
 #    Each now has the number of its local.
 # 2. `gen-class` puts methods and fields in the order of maps with classes in their keys. In
-#    Clojure's own maps a class now has the hash code of its name.
+#    Clojure's own maps a class now has the hash code of its name. `Util` has two functions for
+#    hash codes, and both have to say the same: Clojure fills the cache of a protocol by one and
+#    looks in it by the other, and a call that never finds its class there takes 150 times as long.
 # 3. Classes are given to the function `precompile/write-class`, and not written to files. The name
 #    of a function has the names of all those around it, so that of one within many can be too long
 #    for a file, though not for a JAR.
@@ -119,7 +121,7 @@ _COMPILER_SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io])
           (proxy [ClassVisitor] [Opcodes/ASM4 writer]
             (visitMethod [access method descriptor signature exceptions]
               (let [^MethodVisitor code (.visitMethod writer access method descriptor signature exceptions)]
-                (if (= [method descriptor] ["hasheq" "(Ljava/lang/Object;)I"])
+                (if (and (#{"hash" "hasheq"} method) (= descriptor "(Ljava/lang/Object;)I"))
                   (proxy [MethodVisitor] [Opcodes/ASM4 code]
                     (visitCode []
                       (let [not-a-class (Label.)]
@@ -182,8 +184,9 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
       source-of (fn [n] (resource-of n [".clj" ".cljc"]))
       class-of (fn [n] (resource-of n ["__init.class"]))
       jar-of (fn [^URL url] (second (re-find #"([^/]+\.jar)!/" (str url))))
+      root-cause (fn [^Throwable thrown] (last (take-while some? (iterate #(.getCause ^Throwable %) thrown))))
       root-message (fn [^Throwable thrown]
-                     (let [cause (last (take-while some? (iterate #(.getCause ^Throwable %) thrown)))
+                     (let [cause (root-cause thrown)
                            text (str/replace (str cause) #"\p{Cntrl}+" " ")]
                        (subs text 0 (min 300 (count text)))))
 
@@ -318,6 +321,14 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
           load-file-of clojure.core/load
           ;; How often one failed, and not which: where many require one that fails, each has to see it.
           failures (atom 0)
+          last-cause (atom nil)
+          ;; Whether what was thrown is the fault of another namespace, one that failed before. When
+          ;; that is required once more, Clojure does not load it again, and says it is "not found".
+          fault-of-another? (fn [thrown]
+                              (let [cause (root-cause thrown)
+                                    [_ other] (re-matches #"namespace '(.+)' not found" (str (.getMessage ^Throwable cause)))]
+                                (or (identical? cause @last-cause)
+                                    (boolean (and other (:source (@known (munged other))))))))
           load-one
           (fn [^String path n]
             (let [by (.get ^ThreadLocal current)
@@ -357,7 +368,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                       (catch Throwable thrown
                         (swap! known assoc-in [n :source] (root-message thrown))
                         ;; What needs a namespace that loads in no way does not load either.
-                        (when (< failures-before @failures) (throw thrown))
+                        (when (or (< failures-before @failures) (fault-of-another? thrown)) (throw thrown))
                         (when fresh? (remove-ns (symbol (str/replace n "_" "-"))))
                         (loading false)))))
                 (catch Throwable thrown
@@ -365,7 +376,9 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                   (swap! known update-in [n :source] #(or % (root-message thrown)))
                   ;; Not a library that cannot be compiled, but one that lacks another: one that the
                   ;; resolve leaves out, or a namespace that first-party code has.
-                  (when (lacks-another? thrown) (swap! known assoc-in [n :set-aside] true))
+                  ;; Nor one that is well but for another that failed: that one is to be named.
+                  (when (or (lacks-another? thrown) (fault-of-another? thrown)) (swap! known assoc-in [n :set-aside] true))
+                  (reset! last-cause (root-cause thrown))
                   (throw thrown))
                 (finally
                   (.set ^ThreadLocal current by)
