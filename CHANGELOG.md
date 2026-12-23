@@ -42,6 +42,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
 - `[clojure-test-runner].precompile_libraries` and `precompile_exclude`: see "Changed".
+- `[nrepl].extra_artifacts` and `[nrepl].middleware`: put an editor's nREPL middleware, such
+  as CIDER's `cider-nrepl`, in the server that `pants repl --shell=nrepl` starts, without
+  making it a dependency of your code. The artifacts are fetched without a lockfile and
+  resolved together with nREPL. Both are meant to be set per developer, by an editor or in
+  `~/.pants.rc`. See "Editor middleware" in `docs/repl-usage.md`.
 
 ### Changed
 
