@@ -238,6 +238,33 @@ def test_warning_names_what_fails_and_not_what_requires_it(rule_runner: RuleRunn
     assert "  lib.broken: java.lang.Exception: of its own" in warning
 
 
+def test_warning_names_all_that_are_at_fault_and_no_others(rule_runner: RuleRunner, caplog) -> None:
+    library = {
+        # Each is at fault, and what needs them is not.
+        "circle/a.clj": "(ns circle.a (:require [circle.b :as b]))\n",
+        "circle/b.clj": "(ns circle.b (:require [circle.a :as a]))\n",
+        "circle/outside.clj": "(ns circle.outside (:require [circle.a :as a]))\n",
+        # Clojure has other words for each way to miss `broken.core`.
+        "broken/core.clj": '(ns broken.core)\n(throw (Exception. "of its own"))\n',
+        "broken/refers0.clj": "(ns broken.refers0 (:require [broken.core :refer [f]]))\n",
+        "broken/refers1.clj": "(ns broken.refers1 (:require [broken.core :refer [f]]))\n",
+        "broken/aliases.clj": "(ns broken.aliases (:require [broken.core]))\n(alias 'core 'broken.core)\n",
+        # A `delay` throws the same exception each time, here to two that do not need each other.
+        "late/config.clj": '(ns late.config)\n(def config (delay (throw (Exception. "no config"))))\n',
+        "late/x.clj": "(ns late.x (:require [late.config :as c]))\n@c/config\n",
+        "late/y.clj": "(ns late.y (:require [late.config :as c]))\n@c/config\n",
+        # Loads, though what it requires requires it.
+        "optional/a.clj": "(ns optional.a (:require [optional.b :as b]))\n",
+        "optional/b.clj": "(ns optional.b)\n(try (require 'optional.a) (catch Exception _))\n",
+    }
+    names = [path.removesuffix(".clj").replace("/", ".") for path in library]
+    test = f"(ns lib-test (:require {' '.join(f'[{name}]' for name in names)}))\n"
+    _write(rule_runner, {"lib": library}, {"lib_test.clj": test})
+    assert _names(_precompile(rule_runner)) == {"lib"}
+    [warning] = set(_warnings(caplog))
+    assert re.findall(r"^  ([\w.]+): ", warning, re.M) == ["broken.core", "circle.a", "circle.b", "late.x", "late.y"]
+
+
 def test_library_that_ends_the_jvm_leaves_all_of_them_as_source(rule_runner: RuleRunner, caplog) -> None:
     exits = {"exits/core.clj": "(ns exits.core)\n(when *compile-files* (System/exit 3))\n(defn f [] 1)\n"}
     exits_test = "(ns exits-test (:require [clojure.test :refer [deftest is]] [exits.core :as e]))\n(deftest works (is (= 1 (e/f))))\n"
