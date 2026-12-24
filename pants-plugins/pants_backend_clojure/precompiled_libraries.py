@@ -85,7 +85,9 @@ _AGENTS = ("-agentlib:", "-agentpath:", "-javaagent:", "-Xrun")
 # 1. What a function closes over is put in the order of the hash codes of `LocalBinding` objects.
 #    Each now has the number of its local.
 # 2. `gen-class` puts methods and fields in the order of maps with classes in their keys. In
-#    Clojure's own maps a class now has the hash code of its name.
+#    Clojure's own maps a class now has the hash code of its name. `Util` has two functions for
+#    hash codes, and both have to say the same: Clojure fills the cache of a protocol by one and
+#    looks in it by the other, and a call that never finds its class there takes 150 times as long.
 # 3. Classes are given to the function `precompile/write-class`, and not written to files. The name
 #    of a function has the names of all those around it, so that of one within many can be too long
 #    for a file, though not for a JAR.
@@ -119,7 +121,7 @@ _COMPILER_SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io])
           (proxy [ClassVisitor] [Opcodes/ASM4 writer]
             (visitMethod [access method descriptor signature exceptions]
               (let [^MethodVisitor code (.visitMethod writer access method descriptor signature exceptions)]
-                (if (= [method descriptor] ["hasheq" "(Ljava/lang/Object;)I"])
+                (if (and (#{"hash" "hasheq"} method) (= descriptor "(Ljava/lang/Object;)I"))
                   (proxy [MethodVisitor] [Opcodes/ASM4 code]
                     (visitCode []
                       (let [not-a-class (Label.)]
@@ -182,8 +184,9 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
       source-of (fn [n] (resource-of n [".clj" ".cljc"]))
       class-of (fn [n] (resource-of n ["__init.class"]))
       jar-of (fn [^URL url] (second (re-find #"([^/]+\.jar)!/" (str url))))
+      root-cause (fn [^Throwable thrown] (last (take-while some? (iterate #(.getCause ^Throwable %) thrown))))
       root-message (fn [^Throwable thrown]
-                     (let [cause (last (take-while some? (iterate #(.getCause ^Throwable %) thrown)))
+                     (let [cause (root-cause thrown)
                            text (str/replace (str cause) #"\p{Cntrl}+" " ")]
                        (subs text 0 (min 300 (count text)))))
 
@@ -318,6 +321,27 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
           load-file-of clojure.core/load
           ;; How often one failed, and not which: where many require one that fails, each has to see it.
           failures (atom 0)
+          ;; What was thrown -> the namespaces that it kept from loading.
+          kept-from-loading (atom {})
+          ;; Whether what was thrown says that there is no such namespace as one that failed before. When
+          ;; that is required once more, Clojure may not load it again, and what comes next misses it.
+          lacks-failed? (fn [^Throwable cause]
+                          (let [[_ quoted plain] (re-matches #"namespace '(.+)' not found|No (?:such )?namespace: (\S+)(?: found)?"
+                                                             (str (.getMessage cause)))
+                                other (or quoted plain)]
+                            (boolean (and other (:cause (@known (munged other)))))))
+          ;; Whether a namespace failed only for one that it needs, which what was thrown had kept from
+          ;; loading before. Those that need each other in a circle are all at fault.
+          fault-of-another? (fn [known n]
+                              (let [threw (get @kept-from-loading (:cause (known n)) #{})
+                                    needed (fn [n] (filter threw (:needs (known n))))
+                                    leads-to-n? (fn [other]
+                                                  (loop [[at & more] [other], seen #{}]
+                                                    (cond (nil? at) false
+                                                          (= at n) true
+                                                          (seen at) (recur more seen)
+                                                          :else (recur (concat (needed at) more) (conj seen at)))))]
+                                (boolean (some (complement leads-to-n?) (needed n)))))
           load-one
           (fn [^String path n]
             (let [by (.get ^ThreadLocal current)
@@ -357,15 +381,18 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                       (catch Throwable thrown
                         (swap! known assoc-in [n :source] (root-message thrown))
                         ;; What needs a namespace that loads in no way does not load either.
-                        (when (< failures-before @failures) (throw thrown))
+                        (when (or (< failures-before @failures) (lacks-failed? (root-cause thrown))) (throw thrown))
                         (when fresh? (remove-ns (symbol (str/replace n "_" "-"))))
                         (loading false)))))
                 (catch Throwable thrown
                   (swap! failures inc)
-                  (swap! known update-in [n :source] #(or % (root-message thrown)))
-                  ;; Not a library that cannot be compiled, but one that lacks another: one that the
-                  ;; resolve leaves out, or a namespace that first-party code has.
-                  (when (lacks-another? thrown) (swap! known assoc-in [n :set-aside] true))
+                  (let [cause (root-cause thrown)]
+                    (swap! known update n #(assoc % :source (or (:source %) (root-message thrown)) :cause cause))
+                    (swap! kept-from-loading update cause (fnil conj #{}) n)
+                    ;; Not a library that cannot be compiled, but one that lacks another: one that the
+                    ;; resolve leaves out, a namespace that first-party code has, or one that failed, which
+                    ;; is then the one to name.
+                    (when (or (lacks-another? thrown) (lacks-failed? cause)) (swap! known assoc-in [n :set-aside] true)))
                   (throw thrown))
                 (finally
                   (.set ^ThreadLocal current by)
@@ -378,8 +405,10 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                             (let [here (#'clojure.core/root-directory (ns-name *ns*))
                                   full (subs (if (str/starts-with? path "/") path (str here "/" path)) 1)
                                   n (str/replace full "/" ".")
-                                  source (source-of n)]
-                              (if (if source (declares-ns? source) (class-of n))
+                                  source (source-of n)
+                                  ;; Required by what it requires. Clojure throws, or does nothing if by itself.
+                                  loading? (some #{(str "/" full)} @#'clojure.core/*pending-paths*)]
+                              (if (and (not loading?) (if source (declares-ns? source) (class-of n)))
                                 (load-one path n)
                                 (load-file-of path)))))))
       ;; A namespace that is loaded already is not loaded again for the next that requires it.
@@ -438,7 +467,9 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                                              :jars (disj (into (sorted-set) (remove nil?) (concat jars (map jar-of-ns needs))) jar)
                                              :classes (vec (keys files))}]))
                        :failed (into (sorted-map)
-                                     (for [[n {:keys [source set-aside]}] known :when (and source (not set-aside))] [n source]))
+                                     (for [[n {:keys [source set-aside]}] known
+                                           :when (and source (not set-aside) (not (fault-of-another? known n)))]
+                                       [n source]))
                        ;; Every one that was not compiled, those that are not at fault as well.
                        :not-compiled (into (sorted-map)
                                            (for [n (into (set (keys known)) (mapcat :needs) (vals known))
