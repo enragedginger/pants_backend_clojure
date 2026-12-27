@@ -39,7 +39,8 @@ _DECLARES_NAMESPACE = re.compile(rb"\((?:clojure\.core/)?(?:in-)?ns\s+'?((?:#?\^
 
 # Strings and comments, and characters, of which one is `\\"`.
 _NOT_CODE = re.compile(rb"\"(?:[^\"\\]|\\.)*\"|;[^\n]*|\\.", re.DOTALL)
-_METADATA = re.compile(rb"(?:#?\^|#_)\s*")
+_METADATA = re.compile(rb"#?\^|#_")
+_BLANKS = re.compile(rb"\s*")
 # What a hook can put into the code it makes: a symbol that is quoted, by itself or in a list, or
 # that is written in a string. (A `'` at the end of a symbol is a part of it.)
 _QUOTE = re.compile(rb"(?<![^" + _NOT_IN_SYMBOL + rb"])['`]\s*|\(\s*(?:clojure\.core/)?quote\s+")
@@ -47,6 +48,8 @@ _CALLED = re.compile(rb"\(\s*([^" + _NOT_IN_SYMBOL + rb"]+)")
 _SYMBOL_IN_STRING = re.compile(rb"\"\s*[`']?([^\s\"\\()\[\]{}]+)\s*\"")
 _CODE_IN_STRING = re.compile(rb"\"\s*[`'\[]*\(")
 _READS_CODE = (b"parse-string", b"parse-string-all", b"read-string")
+# In a list that is quoted, not only what is called: `'[def defn]` can be put together to calls later.
+_LIKE_A_DEFINITION = re.compile(rb"def(?!ault)|declare|intern|import-")
 # Of these it is known that they define nothing for other files to see. Anything else might.
 _DEFINES_NOTHING = frozenset(
     b"_ & % . .. -> ->> = and apply assoc binding case comment comp concat cond cond-> cond->> condp conj constantly deref do doall "
@@ -163,13 +166,16 @@ class _Form:
     may_make_definitions: bool
 
 
-def _without_metadata(code: bytes) -> bytes:
-    """The code with blanks for metadata (`^:private`, `^{...}`) and what `#_` discards."""
+def _without_metadata(source: bytes) -> bytes:
+    """The code of a file with blanks for metadata (`^:private`, `^{...}`) and what `#_` discards, too."""
+    code = _code_of(source)
     parts, position = [], 0
     for match in _METADATA.finditer(code):
         if match.start() < position:
             continue
-        end = match.end()
+        # In the source, as `code` has blanks for a string, and then what follows is not metadata.
+        blanks = _BLANKS.match(source, match.end())
+        end = blanks.end() if blanks else match.end()
         if code[end : end + 1] in (b"{", b"[", b"("):
             end = _end_of_form(code, end)
         elif symbol := _SYMBOL.match(code, end):
@@ -192,8 +198,11 @@ def _may_make_definitions(form: bytes, with_strings: bytes) -> bool:
 
     for quote in _QUOTE.finditer(form):
         start = quote.end()
-        if form[start : start + 1] in (b"(", b"["):
-            if any(may_define(called) for called in _CALLED.findall(form[start : _end_of_form(form, start)])):
+        if form[start : start + 1] in (b"(", b"[", b"{", b"#"):
+            quoted = form[start : _end_of_form(form, start)]
+            if any(may_define(called) for called in _CALLED.findall(quoted)):
+                return True
+            if any(_LIKE_A_DEFINITION.match(symbol.rpartition(b"/")[2]) for symbol in _SYMBOL.findall(quoted)):
                 return True
         elif (symbol := _SYMBOL.match(form, start)) and may_define(symbol[0]):
             return True
@@ -203,7 +212,7 @@ def _may_make_definitions(form: bytes, with_strings: bytes) -> bool:
 
 
 def _forms_of(file: str, source: bytes) -> Iterator[_Form]:
-    code = _without_metadata(_code_of(source))
+    code = _without_metadata(source)
     position = 0
     while (opening := _BRACKET.search(code, position)) is not None:
         start, position = opening.start(), _end_of_form(code, opening.start())

@@ -145,6 +145,12 @@ _ASKS_AND_DEFINES = """(ns hooks.my-exports (:require [clj-kondo.hooks-api :as a
         "(ns hooks.my-exports)\n(defn export-all [n]\n  (map #(list (quote def) %) (keys (api/ns-analysis n))))\n",
         '(ns hooks.my-exports)\n(defn export-all [n]\n  (map #(list (symbol "def") %) (keys (api/ns-analysis n))))\n',
         "(ns hooks.my-exports)\n(defn export-all [n]\n  (map #(list 'exported %) (keys (api/ns-analysis n))))\n",
+        "(ns hooks.my-exports)\n(defn export-all [n]\n  (map #(map api/token-node (concat '[def] [%])) (keys (api/ns-analysis n))))\n",
+        "(ns hooks.my-exports)\n(defn export-all [n]\n  (map #(list (get '{:public def} :public) %) (keys (api/ns-analysis n))))\n",
+        "(ns hooks.my-exports)\n(defn export-all [n]\n  (map #(list (second '(do def)) %) (keys (api/ns-analysis n))))\n",
+        '(ns hooks.my-exports)\n(defn export-all [n]\n  (map #(list #_"the name" (do \'def) %) (keys (api/ns-analysis n))))\n',
+        '(ns hooks.my-exports)\n(defn ^"[Ljava.lang.Object;" names-of [n] (keys (api/ns-analysis n)))\n'
+        "(defn export-all [n]\n  (map #(list 'def %) (names-of n)))\n",
         # A map that holds a vector comes before the name.
         "(ns hooks.my-exports)\n(defn ^{:clj-kondo/ignore [:unused-binding]} names-of [n] (keys (api/ns-analysis n)))\n"
         "(defn export-all [n]\n  (map #(list 'def %) (names-of n)))\n",
