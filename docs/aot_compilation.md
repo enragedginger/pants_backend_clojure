@@ -6,7 +6,7 @@ This document explains how AOT (Ahead-of-Time) compilation works in the `clojure
 
 When you create a `clojure_deploy_jar`, the plugin delegates AOT compilation and uberjar packaging to **tools.build**, the official Clojure build tool. This provides reliable, battle-tested handling of all AOT compilation complexities.
 
-The main namespace is AOT compiled along with all namespaces it transitively requires, producing an executable JAR that starts quickly without runtime compilation.
+The main namespace is AOT compiled along with all namespaces it transitively requires, and with those you name in [`aot_namespaces`](#compiling-more-than-main-requires), producing an executable JAR that starts quickly without runtime compilation.
 
 ## Basic Usage
 
@@ -168,6 +168,51 @@ for newer JVMs under `META-INF/versions` are kept and the manifest is marked `Mu
 described next is the same in both. The manifest has `Main-Class: clojure.main` and
 `X-Source-Only: true`.
 
+## Compiling More Than `main` Requires
+
+A compiled JAR has classes for the main namespace and all that it requires. What the application
+looks up as it runs (`requiring-resolve`, a system put together from configuration) works too, but
+is compiled from source each time the application starts. `aot_namespaces` has it compiled ahead:
+
+```python
+clojure_deploy_jar(
+    name="app",
+    main="my-app.core",
+    dependencies=[":lib", "src/my_app/handlers"],
+    aot_namespaces=["my-app.handlers.**", "!my-app.handlers.dev", "some-library.jdbc"],
+)
+```
+
+- `my-app.handlers` is that namespace alone, and `my-app.handlers.**` is `my-app.handlers` and every
+  namespace under it. A pattern is about the namespaces of your repository that the JAR contains. A
+  library's namespace has to be named in full.
+- `!` takes out of what the other entries name, wherever it is in the list. A namespace that a
+  compiled one requires is compiled all the same.
+- The JAR has to contain the namespaces. Pants infers no dependency from this field, so put what
+  `main` does not lead to in `dependencies`. The build stops when a namespace is not there, or when
+  `provided` leaves it out.
+
+The namespaces are loaded in order to compile them, after `main`. A large list takes time:
+`[clojure-tools-build].timeout` is 600 seconds unless you change it, and
+`[clojure-tools-build].compile_jvm_options` is where to give the compiler more memory.
+
+## Manifest Attributes
+
+`manifest` adds attributes to the JAR's manifest, compiled or source-only:
+
+```python
+clojure_deploy_jar(
+    name="app",
+    main="my-app.core",
+    dependencies=[":lib"],
+    manifest={"Add-Opens": "java.base/java.nio", "Implementation-Version": "1.4.2"},
+)
+```
+
+Java goes by `Add-Opens`, `Add-Exports` and `Enable-Native-Access` in the JAR that it is started
+with (`java -jar app.jar`), and ignores them in one that is on a classpath. `Main-Class` cannot be
+set: it comes from the `:gen-class` of the main namespace.
+
 ## When Several Things Ship the Same File
 
 A deploy JAR is one classpath root made out of many. When your code and a library, or two
@@ -202,6 +247,8 @@ Some files are not chosen between but merged, in the same order:
   tag, the first one's reader is kept, so yours beats a library's. (On a classpath of separate
   JARs, Clojure refuses to start when two files give a tag different readers; in a deploy JAR
   there is only the one merged file.)
+- Lists of Log4j 2 plugins (`Log4j2Plugins.dat`) are merged, so that Log4j finds the layouts and
+  appenders of every library. A plugin that two of them list is the first one's.
 - `NOTICE`, `COPYRIGHT` and `LICENSE` files, at the root or under `META-INF`, named with no
   extension or with `.txt` or `.md`, are appended to one another unless the text is the same
   apart from case. With any other extension the first copy is kept, like any other file.
@@ -250,7 +297,7 @@ The plugin uses Clojure's official **tools.build** library to handle AOT compila
 ### The Process
 
 1. **Pants resolves dependencies** using Coursier
-2. **tools.build compiles** your main namespace (Clojure transitively compiles required namespaces)
+2. **tools.build compiles** your main namespace, and those of `aot_namespaces` (Clojure transitively compiles required namespaces)
 3. **tools.build packages** the uberjar with compiled classes and dependency JARs
 
 ```
@@ -385,8 +432,8 @@ If you were using the old `aot` field, here's how to migrate:
 |----------|----------------|-------|
 | `aot=()` (default) | Just specify `main` | Unchanged behavior |
 | `aot=[":none"]` | `main="clojure.main"` | Run with `java -jar app.jar -m namespace` |
-| `aot=[":all"]` | Just specify `main` | Transitive compilation covers needed namespaces |
-| `aot=["ns1", "ns2"]` | Just specify `main` | If ns1/ns2 are required by main, they'll be compiled |
+| `aot=[":all"]` | Just specify `main` | Compiles what `main` requires. For more, `aot_namespaces=["my-app.**"]` |
+| `aot=["ns1", "ns2"]` | `aot_namespaces=["ns1", "ns2"]` | Only needed for namespaces that `main` does not require |
 
 ## References
 

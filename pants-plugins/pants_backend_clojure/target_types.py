@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import re
+from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pants.core.environments.target_types import EnvironmentField
@@ -8,16 +10,20 @@ from pants.core.goals.test import (
     TestFieldSet,
     TestTimeoutField,
 )
+from pants.engine.addresses import Address
 from pants.engine.rules import collect_rules
 from pants.engine.target import (
     COMMON_TARGET_FIELDS,
     BoolField,
+    DictStringToStringField,
     FieldSet,
+    InvalidFieldException,
     MultipleSourcesField,
     OverridesField,
     SingleSourceField,
     SpecialCasedDependencies,
     StringField,
+    StringSequenceField,
     Target,
     TargetFilesGenerator,
     generate_file_based_overrides_field_help_message,
@@ -29,6 +35,7 @@ from pants.jvm.target_types import (
     JvmResolveField,
     OutputPathField,
 )
+from pants.util.frozendict import FrozenDict
 
 
 class ClojureSourceField(SingleSourceField):
@@ -300,7 +307,7 @@ class ClojureMainNamespaceField(StringField):
     required = True
     help = (
         "Main namespace for the executable JAR. This namespace will be AOT compiled "
-        "along with all namespaces it transitively requires.\n\n"
+        "along with all namespaces it transitively requires. For others, see `aot_namespaces`.\n\n"
         "The namespace must have (:gen-class) in its ns declaration and, to be started "
         "with `java -jar`, define a -main function.\n\n"
         "Example:\n"
@@ -360,6 +367,92 @@ class ClojureDirectLinkingField(BoolField):
     )
 
 
+class ClojureAotNamespacesField(StringSequenceField):
+    alias = "aot_namespaces"
+    help = (
+        "Namespaces to compile into the JAR besides `main` and all that it requires.\n\n"
+        "Name here what the application loads at run time (`requiring-resolve`, a system that is put together from "
+        "configuration). It works without being named, and is then compiled each time the application starts.\n\n"
+        "`my-app.plugins` is that namespace alone. `my-app.plugins.**` is `my-app.plugins` and every namespace under it, of "
+        "the code of this repository that the JAR contains. An entry that begins with `!` takes out what the others "
+        "name; a namespace that something else requires is compiled all the same.\n\n"
+        "The JAR has to contain the namespaces. Pants does not infer a dependency from this field: put what `main` does not "
+        "lead to in `dependencies`.\n\n"
+        "Example:\n"
+        '  aot_namespaces=["my-app.handlers.**", "!my-app.handlers.dev", "some-library.jdbc"]'
+    )
+
+    @classmethod
+    def compute_value(cls, raw_value: Iterable[str] | None, address: Address) -> tuple[str, ...] | None:
+        entries = super().compute_value(raw_value, address)
+        for entry in entries or ():
+            if not _AOT_NAMESPACES_ENTRY.fullmatch(entry):
+                raise InvalidFieldException(
+                    f"The `{cls.alias}` field of the target {address} has the entry {entry!r}. An entry is a namespace, as "
+                    "`my-app.core`, or a namespace and all under it, as `my-app.**`, with a `!` before it to take it out."
+                )
+        if entries and all(entry.startswith("!") for entry in entries):
+            raise InvalidFieldException(
+                f"The `{cls.alias}` field of the target {address} only takes namespaces out. Name those to compile as well."
+            )
+        return entries
+
+
+_AOT_NAMESPACES_ENTRY = re.compile(r"!?[^\s!*/\[\](){}\"'`~@^,;\\:#]+?(\.\*\*)?")
+
+
+# Attributes that the build decides, by their names in lower case, each with the reason.
+_MANIFEST_NAMES_OF_THE_BUILD = {
+    "main-class": "The class that starts the JAR comes from the `:gen-class` of the `main` namespace.",
+    "manifest-version": "It is always 1.0.",
+    "x-source-only": 'A JAR with `main="clojure.main"` has it.',
+}
+# Attributes that the build gives a value which this field can replace. A manifest does not go by
+# the case of its names, but what puts it together does: these have to be written the same way.
+_MANIFEST_NAMES_WITH_DEFAULTS = {name.lower(): name for name in ("Build-Jdk-Spec", "Created-By", "Multi-Release")}
+
+
+class ClojureManifestField(DictStringToStringField):
+    alias = "manifest"
+    value: FrozenDict[str, str] | None
+    help = (
+        "Attributes to add to the main section of the JAR's manifest (`META-INF/MANIFEST.MF`).\n\n"
+        "Example, for a library that needs `--add-opens java.base/java.nio=ALL-UNNAMED`:\n"
+        '  manifest={"Add-Opens": "java.base/java.nio"}\n\n'
+        "Java goes by `Add-Opens`, `Add-Exports` and `Enable-Native-Access` in the manifest of the JAR that it is "
+        "started with, as in `java -jar app.jar` and `pants run`. It ignores them in a JAR that is on a classpath.\n\n"
+        "`Main-Class` cannot be set here: it comes from the `:gen-class` of the `main` namespace."
+    )
+
+    @classmethod
+    def compute_value(cls, raw_value: dict[str, str] | None, address: Address) -> FrozenDict[str, str] | None:
+        attributes = super().compute_value(raw_value, address)
+        if attributes is None:
+            return None
+
+        def invalid(problem: str) -> InvalidFieldException:
+            return InvalidFieldException(f"The `{cls.alias}` field of the target {address} {problem}")
+
+        result: dict[str, str] = {}
+        seen: dict[str, str] = {}
+        for name, value in attributes.items():
+            lowercase = name.lower()
+            if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,69}", name):
+                raise invalid(
+                    f"has the name {name!r}. The name of a manifest attribute is up to 70 letters, digits, `-` and `_`, "
+                    "and starts with a letter or a digit."
+                )
+            if lowercase in _MANIFEST_NAMES_OF_THE_BUILD:
+                raise invalid(f"cannot set `{name}`. {_MANIFEST_NAMES_OF_THE_BUILD[lowercase]}")
+            if lowercase in seen:
+                raise invalid(f"has both `{seen[lowercase]}` and `{name}`. A manifest takes them for the same name.")
+            if not value.strip() or re.search(r"[\r\n\0]", value):
+                raise invalid(f"has the value {value!r} for `{name}`. A value is one line of text, and not empty.")
+            seen[lowercase] = name
+            result[_MANIFEST_NAMES_WITH_DEFAULTS.get(lowercase, name)] = value
+        return FrozenDict(result)
+
+
 class ClojureDeployJarTarget(Target):
     alias = "clojure_deploy_jar"
     core_fields = (
@@ -367,8 +460,10 @@ class ClojureDeployJarTarget(Target):
         EnvironmentField,
         JvmDependenciesField,
         ClojureMainNamespaceField,
+        ClojureAotNamespacesField,
         ClojureProvidedDependenciesField,
         ClojureDirectLinkingField,
+        ClojureManifestField,
         JvmResolveField,
         JvmJdkField,
         OutputPathField,

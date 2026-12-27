@@ -382,6 +382,14 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
   (println "Hello, World!"))
 ```
 
+Two more fields are there for applications that need them:
+
+- `aot_namespaces=["my-app.handlers.**"]` compiles namespaces that `main` does not require, such as
+  those the application loads as it runs. See
+  [Compiling More Than `main` Requires](docs/aot_compilation.md#compiling-more-than-main-requires).
+- `manifest={"Add-Opens": "java.base/java.nio"}` adds attributes to the JAR's manifest. See
+  [Manifest Attributes](docs/aot_compilation.md#manifest-attributes).
+
 The JAR is compiled without direct linking. Set `direct_linking=True` on the target to compile
 with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what that changes.
 
