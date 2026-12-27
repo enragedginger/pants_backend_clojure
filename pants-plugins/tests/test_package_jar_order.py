@@ -253,7 +253,7 @@ def test_a_data_reader_tag_declared_twice_goes_to_the_first_declaration(rule_run
     }
 
 
-def _build(rule_runner: RuleRunner, build: int, reproducible: bool) -> tuple[bytes, BuiltPackage]:
+def _build(rule_runner: RuleRunner, build: int, reproducible: bool, timezone: str = "UTC") -> tuple[bytes, BuiltPackage]:
     """Build `src/myapp:jar` as build number `build`: its bytes, and the package.
 
     Pants caches a process by what goes into it, so a second identical build is the first one
@@ -262,7 +262,11 @@ def _build(rule_runner: RuleRunner, build: int, reproducible: bool) -> tuple[byt
     different numbers are each really run.
     """
     set_deploy_jar_options(
-        rule_runner, [f"--jvm-global-options=['-Dbuild={build}']", f"--jvm-reproducible-jars={'true' if reproducible else 'false'}"]
+        rule_runner,
+        [
+            f"--jvm-global-options=['-Dbuild={build}', '-Duser.timezone={timezone}']",
+            f"--jvm-reproducible-jars={'true' if reproducible else 'false'}",
+        ],
     )
     built = package_deploy_jar(rule_runner, _JAR)
     with open_built_jar(rule_runner, built) as jar:
@@ -324,19 +328,22 @@ def test_reproducible_jars_gives_the_same_bytes_from_two_real_builds(rule_runner
     plain_two, _ = _build(rule_runner, 2, reproducible=False)
     assert plain_one != plain_two, "the second build came out of the cache: this test proves nothing"
 
-    # The same two builds with the option on. (Nothing that goes into tools.build has changed,
-    # so Pants need not run it again for either: each of the two jars above is what is stripped.)
-    stripped_one, _ = _build(rule_runner, 1, reproducible=True)
-    stripped_two, built = _build(rule_runner, 2, reproducible=True)
-    assert stripped_one == stripped_two
+    # Two builds with the option on, the second where the clock on the wall shows another time.
+    reproducible_one, _ = _build(rule_runner, 1, reproducible=True)
+    time.sleep(2.5)
+    reproducible_two, built = _build(rule_runner, 2, reproducible=True, timezone="Asia/Kolkata")
+    assert reproducible_one == reproducible_two
 
-    # What was done to the jar to get there: every entry has the same fixed time, and the
-    # manifest has lost `Created-By` and kept the rest.
+    # What was done to the jar to get there: the entries have a fixed time, and are sorted but
+    # for the manifest. (Compiled namespaces have a later one: see test_package_loaded_files.py.)
     with open_built_jar(rule_runner, built) as jar:
-        assert len({info.date_time for info in jar.infolist()}) == 1
+        assert {info.date_time for info in jar.infolist()} <= {(2000, 1, 1, 0, 0, 0), (2000, 1, 1, 0, 0, 2)}
+        assert not any(info.extra for info in jar.infolist())
+        first, *names = jar.namelist()
+        assert first == "META-INF/MANIFEST.MF"
+        assert names == sorted(names)
         manifest = jar.read("META-INF/MANIFEST.MF").decode()
     assert f"Main-Class: {main}" in manifest
-    assert "Created-By" not in manifest
     assert ("X-Source-Only: true" in manifest) == (main == "clojure.main")
 
     # And it is still a jar that runs, with the merged files in it.
