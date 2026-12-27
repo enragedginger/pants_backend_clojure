@@ -64,9 +64,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   nothing is cached.
 - `pants lint` analyses all first-party files once, and no longer twice, where macros carry
   clj-kondo configuration in their metadata (`:clj-kondo/lint-as` and the like). The few files
-  that may have such macros are analysed first. The findings are the same. It still takes two
-  runs where one would miss definitions: with `:refer :all` or `:use` of first-party namespaces,
-  and with hooks that make definitions from the `ns-analysis` of another namespace.
+  that may have such macros are analysed first. It still takes two runs where one would miss
+  definitions: with `:refer :all` or `:use` of first-party namespaces, and with hooks that make
+  definitions from the `ns-analysis` of another namespace. Findings can differ in rare cases,
+  where the two runs were not enough or left something outdated behind: where one macro with such
+  configuration defines another one, or makes clj-kondo ignore a definition.
 
 ## [0.4.0] - 2026-12-09
 

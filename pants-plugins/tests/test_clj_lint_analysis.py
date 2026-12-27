@@ -424,7 +424,13 @@ def test_configuration_in_macros_that_is_not_seen_at_first(rule_runner: RuleRunn
 
 
 @pytest.mark.parametrize(
-    "clause", ["(:require [clojure.test :refer :all] [app.macros :refer :all])", "(:use [clojure.test]) (:use [app.macros])"]
+    "clause",
+    [
+        "(:require [clojure.test :refer :all] [app.macros :refer :all])",
+        "(:require [clojure.test :refer :all] [app.macros :exclude [other] :refer :all])",
+        "(:use [clojure.test]) (:use [app.macros])",
+        "(:use [clojure.test] (app [macros :exclude (other)]))",
+    ],
 )
 def test_macro_that_is_referred_to_with_all_the_others(rule_runner: RuleRunner, analyses: list[int], clause: str) -> None:
     """Which names `:refer :all` brings, clj-kondo knows only from an earlier run, and so analyses all files twice."""
@@ -436,6 +442,23 @@ def test_macro_that_is_referred_to_with_all_the_others(rule_runner: RuleRunner, 
     # In the file itself there is only the advice not to refer to everything.
     assert [finding for finding in found if not finding.startswith("src/app/uses.clj:2:")] == [_MACRO_FILES_FINDING]
     assert analyses == [3, 3]
+
+
+def test_macro_that_defines_another_macro(rule_runner: RuleRunner, analyses: list[int]) -> None:
+    """How `defthing` is to be read is known when `defmac` is understood, which takes a run, and is applied in the next."""
+    files = _write_macro_files(
+        rule_runner,
+        {
+            "src/app/makes.clj": "(ns app.makes)\n\n(defmacro defmac\n  {:clj-kondo/lint-as 'clojure.core/defmacro}\n"
+            "  [& body]\n  `(defmacro ~@body))\n",
+            "src/app/macros.clj": _MACRO_FILES["src/app/macros.clj"]
+            .replace("(ns app.macros)", "(ns app.macros\n  (:require [app.makes :as makes]))")
+            .replace("(defmacro defthing", "(makes/defmac defthing"),
+        },
+    )
+
+    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
+    assert analyses == [2, 4, 4]
 
 
 def test_hook_that_defines_what_another_namespace_defines(rule_runner_that_sees_clj_kondo_config: RuleRunner, analyses: list[int]) -> None:
