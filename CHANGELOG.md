@@ -62,6 +62,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependency inference has clj-kondo analyse first-party files about 32 at a time, where it
   used to start it once for each file. Inference is much faster in a large repository when
   nothing is cached.
+- `pants lint` analyses all first-party files once, and no longer twice, where macros carry
+  clj-kondo configuration in their metadata (`:clj-kondo/lint-as` and the like). The few files
+  that may have such macros are analysed first. The findings are the same. It still takes two
+  runs where one would miss definitions: with `:refer :all` or `:use` of first-party namespaces,
+  and with hooks that make definitions from the `ns-analysis` of another namespace.
 
 ## [0.4.0] - 2026-12-09
 

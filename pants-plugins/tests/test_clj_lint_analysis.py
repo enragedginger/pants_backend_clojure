@@ -8,6 +8,7 @@ resolve (from its JARs, then from its first-party sources) before any file is li
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from textwrap import dedent
 
 import pytest
@@ -15,7 +16,8 @@ from pants.core.goals.lint import LintResult
 from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.partitions import Partitions
 from pants.engine.addresses import Address
-from pants.engine.fs import EMPTY_DIGEST
+from pants.engine.fs import EMPTY_DIGEST, Digest
+from pants.engine.process import Process
 from pants.engine.rules import QueryRule
 from pants.jvm import classpath, jvm_common, non_jvm_dependencies
 from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
@@ -23,6 +25,7 @@ from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure.goals import lint as lint_goal
 from pants_backend_clojure.goals.lint import CljKondoRequest, clj_kondo_process, libraries_configured_in
 from pants_backend_clojure.goals.lint import rules as lint_rules
 from pants_backend_clojure.target_types import (
@@ -375,18 +378,97 @@ _MACRO_FILES = {
 }
 
 
-def test_configuration_in_a_macros_metadata_reaches_the_files_that_use_the_macro(rule_runner: RuleRunner) -> None:
+@pytest.fixture
+def analyses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
+    """How many files each analysis of first-party files was given, in the order in which they ran."""
+    counts = []
+
+    def recorded(argv: Iterable[str], input_digest: Digest, description: str, output_directories: tuple[str, ...] = ()) -> Process:
+        argv = tuple(argv)
+        if "--dependencies" in argv:
+            counts.append(len(argv) - argv.index("--lint") - 1)
+        return clj_kondo_process(argv, input_digest, description, output_directories)
+
+    monkeypatch.setattr(lint_goal, "clj_kondo_process", recorded)
+    return counts
+
+
+def _write_macro_files(rule_runner: RuleRunner, extra: dict[str, str] | None = None) -> list[str]:
+    files = {**_MACRO_FILES, **(extra or {})}
+    rule_runner.write_files({"3rdparty/jvm/default.lock": EMPTY_LOCKFILE, "src/app/BUILD": _SOURCES_BUILD, **files})
+    return [file for file in files if not file.startswith(".")]
+
+
+_MACRO_FILES_FINDING = "src/app/third.clj:6:17: warning: Unresolved var: u/nothing"
+
+
+def test_configuration_in_a_macros_metadata_reaches_the_files_that_use_the_macro(rule_runner: RuleRunner, analyses: list[int]) -> None:
     """clj-kondo notes such configuration down when it analyses the macro, and applies it from its next run on.
 
-    So the first-party files are analysed a second time when a macro has some. Each file here
-    is then linted in a process of its own: `answer` is known to be defined, in the file that
-    defines it and in the one that uses it, and the var that does not exist is found.
+    So the file with the macro is analysed first, by itself, and then all three are, once. Each
+    file here is then linted in a process of its own: `answer` is known to be defined, in the file
+    that defines it and in the one that uses it, and the var that does not exist is found.
     """
-    rule_runner.write_files({"3rdparty/jvm/default.lock": EMPTY_LOCKFILE, "src/app/BUILD": _SOURCES_BUILD, **_MACRO_FILES})
+    files = _write_macro_files(rule_runner)
 
-    output = lint(rule_runner, list(_MACRO_FILES), one_batch_per_file=True)
+    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
+    assert analyses == [1, 3]
 
-    assert findings(output) == ["src/app/third.clj:6:17: warning: Unresolved var: u/nothing"]
+
+def test_configuration_in_macros_that_is_not_seen_at_first(rule_runner: RuleRunner, analyses: list[int]) -> None:
+    """The macro looks like a part of the `ns` form, and the analysis of all files is what finds its configuration."""
+    files = _write_macro_files(rule_runner, {"src/app/macros.clj": _MACRO_FILES["src/app/macros.clj"].replace("\n(def", "\n (def")})
+
+    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
+    assert analyses == [3, 3]
+
+
+@pytest.mark.parametrize(
+    "clause", ["(:require [clojure.test :refer :all] [app.macros :refer :all])", "(:use [clojure.test]) (:use [app.macros])"]
+)
+def test_macro_that_is_referred_to_with_all_the_others(rule_runner: RuleRunner, analyses: list[int], clause: str) -> None:
+    """Which names `:refer :all` brings, clj-kondo knows only from an earlier run, and so analyses all files twice."""
+    uses = f"(ns app.uses\n  {clause})\n\n(defthing answer 42)\n\n(defn f [] answer)\n"
+    files = _write_macro_files(rule_runner, {"src/app/uses.clj": uses})
+
+    found = findings(lint(rule_runner, files, one_batch_per_file=True))
+
+    # In the file itself there is only the advice not to refer to everything.
+    assert [finding for finding in found if not finding.startswith("src/app/uses.clj:2:")] == [_MACRO_FILES_FINDING]
+    assert analyses == [3, 3]
+
+
+def test_hook_that_defines_what_another_namespace_defines(rule_runner_that_sees_clj_kondo_config: RuleRunner, analyses: list[int]) -> None:
+    """The hook learns from an earlier run what the other namespace defines, and so all files are analysed twice."""
+    hook = dedent(
+        """\
+        (ns hooks.exports
+          (:require [clj-kondo.hooks-api :as api]))
+
+        (defn export-all [{:keys [node]}]
+          (let [exported (api/sexpr (second (:children node)))]
+            {:node (api/list-node
+                    (list* (api/token-node 'do)
+                           (for [name (filter symbol? (keys (:clj (api/ns-analysis exported))))]
+                             (api/list-node [(api/token-node 'def) (api/token-node name) (api/token-node nil)]))))}))
+        """
+    )
+    files = _write_macro_files(
+        rule_runner_that_sees_clj_kondo_config,
+        {
+            ".clj-kondo/config.edn": "{:hooks {:analyze-call {app.exports/export-all hooks.exports/export-all}}}\n",
+            ".clj-kondo/hooks/exports.clj": hook,
+            "src/app/exports.clj": "(ns app.exports)\n\n(defmacro export-all [_exported] nil)\n",
+            "src/app/one.clj": "(ns app.one)\n\n(defn f [] 1)\n",
+            "src/app/all.clj": "(ns app.all\n  (:require [app.exports :as e]))\n\n(e/export-all app.one)\n",
+            "src/app/last.clj": "(ns app.last\n  (:require [app.all :as a]))\n\n(defn g [] [a/f a/missing])\n",
+        },
+    )
+
+    found = findings(lint(rule_runner_that_sees_clj_kondo_config, files, one_batch_per_file=True))
+
+    assert found == ["src/app/last.clj:4:17: warning: Unresolved var: a/missing", _MACRO_FILES_FINDING]
+    assert analyses == [7, 7]
 
 
 _USES_THE_LIBRARYS_VAR = dedent(
