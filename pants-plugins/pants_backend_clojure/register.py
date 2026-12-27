@@ -18,6 +18,7 @@ from pants_backend_clojure.goals import (
     lint,
     package,
     repl,
+    run,
     test,
 )
 from pants_backend_clojure.subsystems import tools_build
@@ -58,6 +59,7 @@ def rules():
         *lint.rules(),
         *test.rules(),
         *repl.rules(),
+        *run.rules(),
         *dependency_inference.rules(),
         *generate_deps.rules(),
         *check.rules(),

@@ -23,7 +23,6 @@ from pants_backend_clojure.goals.repl import (
     ClojureRepl,
     _jdk_requests_for,
     _newest_jdk,
-    _repl_env,
 )
 from pants_backend_clojure.goals.repl import rules as repl_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
@@ -33,6 +32,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
+from pants_backend_clojure.workspace_jvm import java_env
 from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
 
 
@@ -530,7 +530,7 @@ def test_repl_env_only_prefixes_coursier_cache_paths() -> None:
     # Only these attributes of JdkEnvironment are read; the values mirror Pants's ClassVars.
     jdk = SimpleNamespace(env=env, coursier=SimpleNamespace(cache_dir=".cache"))
 
-    prefixed_env = _repl_env(jdk)  # type: ignore[arg-type]
+    prefixed_env = java_env(jdk)  # type: ignore[arg-type]
 
     assert prefixed_env["COURSIER_CACHE"] == "{chroot}/.cache/0f3a9c/jdk"
     assert prefixed_env["COURSIER_ARCHIVE_CACHE"] == "{chroot}/.cache/arc"

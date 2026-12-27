@@ -12,6 +12,7 @@ from pants.core.goals.package import (
     OutputPathField,
     PackageFieldSet,
 )
+from pants.core.goals.run import RunFieldSet, RunInSandboxBehavior
 from pants.core.target_types import (
     FilesGeneratingSourcesField,
     FileSourceField,
@@ -73,8 +74,10 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
-class ClojureDeployJarFieldSet(PackageFieldSet):
-    """FieldSet for packaging a clojure_deploy_jar target."""
+class ClojureDeployJarFieldSet(PackageFieldSet, RunFieldSet):
+    """FieldSet for packaging a clojure_deploy_jar target, and for running it (see goals/run.py)."""
+
+    run_in_sandbox_behavior = RunInSandboxBehavior.RUN_REQUEST_HERMETIC
 
     required_fields = (
         ClojureMainNamespaceField,

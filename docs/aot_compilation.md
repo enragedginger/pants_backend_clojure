@@ -28,10 +28,32 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
   (println "Hello, World!"))
 ```
 
-**Running the JAR:**
+### Running the JAR
+
 ```bash
 java -jar my-app.jar
 ```
+
+`pants run` packages the JAR if anything has changed, and then runs it that way with the JDK that
+Pants manages, the one of the target's `jdk` field:
+
+```bash
+pants run path/to:my-app -- --port 8080
+```
+
+- What follows `--` is the application's arguments.
+- The application runs in the build root, with your environment variables, and its exit code is
+  that of `pants run`.
+- The JVM gets the options of `[jvm].global_options`, which cannot hold `-Xmx`. Pants sets no
+  limit to its heap. To set one, or for options of a single run, use the variable that the JVM
+  itself reads: `JAVA_TOOL_OPTIONS="-Xmx4g" pants run path/to:my-app`.
+- With `restartable=True` on the target, `pants run` stops the application and starts it again
+  when its code changes. Without it the application is left to run; `pants --loop run` then runs
+  it again after it has ended.
+- What the target leaves out of the JAR with `provided` is not there when it is run like this
+  either. An application that needs it to start fails with a `ClassNotFoundException` or a
+  `NoClassDefFoundError`, or for a Clojure namespace with "Could not locate".
+- The JAR is built and run on your machine, whatever `environment` the target has.
 
 ## Using Custom Class Names with gen-class
 
@@ -149,6 +171,9 @@ clojure_deploy_jar(
 Then run your app by specifying the namespace at runtime:
 ```bash
 java -jar my-app-source-only.jar -m my.actual.namespace
+
+# or
+pants run path/to:my-app-source-only -- -m my.actual.namespace
 ```
 
 **When to use source-only mode:**
