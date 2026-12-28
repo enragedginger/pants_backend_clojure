@@ -130,7 +130,7 @@ def generate_build_script(
             namespace the compile reaches, not the main one alone.
         compile_jvm_options: JVM options for the JVM that tools.build starts to compile in. That
             JVM is not this script's, and inherits none of its options.
-        reproducible: Whether to write the jar so that the same inputs give the same bytes.
+        reproducible: Whether to write the jar with sorted entries and fixed times.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
 
@@ -938,7 +938,7 @@ class ToolsBuildUberjarRequest:
     jar_order: tuple[str, ...] = ()
     # The file names of the JARs on the runtime classpath that `provided` leaves out of the jar.
     left_out_jars: frozenset[str] = frozenset()
-    reproducible: bool = False  # Whether the same inputs have to give the same bytes
+    reproducible: bool = False  # Whether the entries have to be sorted and to have fixed times
 
 
 @dataclass(frozen=True)

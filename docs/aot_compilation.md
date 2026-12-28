@@ -231,11 +231,16 @@ Set `[jvm].reproducible_jars`, as for Pants' own `deploy_jar`, and the JAR is wr
 reproducible_jars = true
 ```
 
-Two builds of the same inputs with the same JDK are then the same byte for byte. After the manifest,
-the entries are sorted, and they have one fixed time (1 January 2000, midnight). Only the class of a
+Two builds of the same inputs then have the same entries in the same order, with the same times. After
+the manifest, the entries are sorted, and they have one fixed time (1 January 2000, midnight). Only the class of a
 namespace is two seconds later where it is the one to load. Clojure goes by these times: it loads the
 class if that is newer than the source beside it, and otherwise compiles the source. The extra pass
 over the JAR takes a little time, and Pants leaves the option off by default.
+
+A source-only JAR is then the same byte for byte. A compiled one can still differ in the content of some
+classes, also with the same JDK: Clojure's compiler does not always write the fields and methods of a
+class in the same order, for example for a function that uses more than eight locals from around it. The
+classes do the same all the same.
 
 The build then runs with UTC as its time zone, whatever the machine's is and also if one of your JVM
 options sets `-Duser.timezone`. Macros and other code that runs during the compile see UTC too.
