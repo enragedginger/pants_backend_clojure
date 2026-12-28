@@ -240,9 +240,10 @@ def test_taking_out_what_nothing_names_is_warned_about(rule_runner: RuleRunner, 
     assert "`!my-app.handler.dev-tools` in the `aot_namespaces` field of src/my_app:jar takes nothing out" in warning
 
 
-def test_pattern_and_a_file_that_is_not_at_the_path_of_its_namespace(rule_runner: RuleRunner) -> None:
-    """`require` would not find it."""
-    _write(rule_runner, 'main="my-app.core", aot_namespaces=["my-app.**"]', files={"src/my_app/script.clj": "(ns my-app.other-name)\n"})
+@pytest.mark.parametrize("file", ["src/my_app/script.clj", "src/my_app/templates/my_app/other_name.clj"])
+def test_pattern_and_a_file_that_is_not_at_the_path_of_its_namespace(rule_runner: RuleRunner, file: str) -> None:
+    """`require` would not find it. In the second case the path does end like the namespace, but not from the source root."""
+    _write(rule_runner, 'main="my-app.core", aot_namespaces=["my-app.**"]', files={file: "(ns my-app.other-name)\n"})
 
     assert "my_app/other_name" not in _compiled(built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _ADDRESS)))
 

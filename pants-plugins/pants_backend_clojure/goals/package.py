@@ -68,7 +68,7 @@ from pants_backend_clojure.tools_build_uberjar import (
     build_uberjar_with_tools_build,
 )
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
-from pants_backend_clojure.utils.namespace_parser import munge_namespace, provides_namespace
+from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -556,6 +556,8 @@ async def package_clojure_deploy_jar(
 
     # Get both sets of stripped sources
     kept_files: frozenset[str] = frozenset()
+    loadable_kept_files: frozenset[str] = frozenset()
+    loadable_provided_files: frozenset[str] = frozenset()
     if runtime_source_fields:
         runtime_sources = await determine_source_files(
             SourceFilesRequest(
@@ -566,6 +568,7 @@ async def package_clojure_deploy_jar(
         stripped_runtime_sources = await strip_source_roots(runtime_sources)
         runtime_source_digest = stripped_runtime_sources.snapshot.digest
         kept_files = frozenset(runtime_sources.snapshot.files)
+        loadable_kept_files = frozenset(stripped_runtime_sources.snapshot.files)
     else:
         runtime_source_digest = EMPTY_DIGEST
 
@@ -580,6 +583,7 @@ async def package_clojure_deploy_jar(
         )
         stripped_provided_sources = await strip_source_roots(provided_sources)
         provided_source_digest = stripped_provided_sources.snapshot.digest
+        loadable_provided_files = frozenset(stripped_provided_sources.snapshot.files)
 
         # Analyze provided sources to get their namespace names (for exclusion patterns)
         provided_source_files = await determine_source_files(
@@ -592,12 +596,21 @@ async def package_clojure_deploy_jar(
     else:
         provided_source_digest = EMPTY_DIGEST
 
-    # Of the files that `require` finds by their namespace; no other can be asked for.
-    loadable = [(file, namespace) for file, namespace in namespace_analysis.namespaces.items() if provides_namespace(file, namespace)]
+    # Only namespaces that `require` finds: their file has to be at the namespace's path below a
+    # source root. A template in `src/templates/my_app/core.clj` does not provide `my-app.core`.
+    declared = [(file, namespace) for file, namespace in namespace_analysis.namespaces.items() if provides_namespace(file, namespace)]
+
+    def loadable(files: frozenset[str], *, kept: bool) -> set[str]:
+        return {
+            namespace
+            for file, namespace in declared
+            if (file in kept_files) == kept and not files.isdisjoint(namespace_to_paths(namespace))
+        }
+
     aot_namespaces = _namespaces_to_compile(
         field_set,
-        kept={namespace for file, namespace in loadable if file in kept_files},
-        provided={namespace for file, namespace in loadable if file not in kept_files},
+        kept=loadable(loadable_kept_files, kept=True),
+        provided=loadable(loadable_provided_files, kept=False),
     )
 
     # A provided library that ships source is compiled along with the application: every
