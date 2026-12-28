@@ -138,6 +138,20 @@ def _precompile(rule_runner: RuleRunner, *, exclude: tuple[str, ...] = (), jvm_o
     return rule_runner.request(PrecompiledLibraries, [PrecompiledLibrariesRequest(key, JdkRequest.SOURCE_DEFAULT, jvm_options, exclude)])
 
 
+def _with_classes(rule_runner: RuleRunner, name: str, sources: Mapping[str, str]) -> bytes:
+    """A JAR that ships the classes of `sources` as well, taken from the library `name` as it is precompiled now."""
+    classes = _precompile(rule_runner).libraries[f"com.example_{name}_1.0.jar"].digest
+    [jar_of_classes] = rule_runner.request(DigestContents, [classes])
+    # Dated as a library's are: its classes later than its source, and both before the project's own files.
+    jar = io.BytesIO()
+    with zipfile.ZipFile(io.BytesIO(jar_of_classes.content)) as classes_only, zipfile.ZipFile(jar, "w") as shipped:
+        for path, source in sources.items():
+            shipped.writestr(zipfile.ZipInfo(path, (2019, 1, 1, 0, 0, 0)), source)
+        for path in classes_only.namelist():
+            shipped.writestr(zipfile.ZipInfo(path, (2020, 1, 1, 0, 0, 0)), classes_only.read(path))
+    return jar.getvalue()
+
+
 def _names(precompiled: PrecompiledLibraries) -> set[str]:
     return {jar.removeprefix("com.example_").removesuffix("_1.0.jar") for jar in precompiled.libraries}
 
@@ -290,17 +304,9 @@ def test_library_namespace_with_classes_in_its_jar_that_first_party_code_replace
     """The classes that `shapes` ships are not those of the project's `shapes.core`, which `squares` has to work with."""
     test = _shapes_test("[:source :source]").replace('(= "9"', '(= "replaced 9"')
     _write(rule_runner, _SHAPES, {"shapes_test.clj": test})
-    classes = _precompile(rule_runner).libraries["com.example_shapes_1.0.jar"].digest
-    [jar_of_classes] = rule_runner.request(DigestContents, [classes])
-    # Dated as a library's are: its classes later than its source, and both before the project's own file.
-    jar = io.BytesIO()
-    with zipfile.ZipFile(io.BytesIO(jar_of_classes.content)) as classes_only, zipfile.ZipFile(jar, "w") as shipped:
-        shipped.writestr(zipfile.ZipInfo("shapes/core.clj", (2019, 1, 1, 0, 0, 0)), _SHAPES["shapes"]["shapes/core.clj"])
-        for name in classes_only.namelist():
-            shipped.writestr(zipfile.ZipInfo(name, (2020, 1, 1, 0, 0, 0)), classes_only.read(name))
-
+    jar = _with_classes(rule_runner, "shapes", _SHAPES["shapes"])
     replacement = '(ns shapes.core)\n(defprotocol Shape (area [this]))\n(defn describe [s] (str "replaced " (area s)))\n'
-    _write(rule_runner, {**_SHAPES, "shapes": jar.getvalue()}, {"shapes/core.clj": replacement, "shapes_test.clj": test})
+    _write(rule_runner, {**_SHAPES, "shapes": jar}, {"shapes/core.clj": replacement, "shapes_test.clj": test})
     _run(rule_runner, "shapes_test")
 
 
@@ -550,6 +556,115 @@ def test_no_two_namespaces_make_the_same_name(rule_runner: RuleRunner, names: tu
         """
     _write(rule_runner, {"names": library}, {"names_test.clj": dedent(test)})
     _run(rule_runner, "names_test")
+
+
+# Clojure names the class of a `defn` by its namespace and its name alone, so that a second one takes the place of the first.
+_ORIGINAL = """\
+(ns orig.core)
+(defprotocol Named (named [this]))
+(defmacro m [] :original)
+(defn f [] :original)
+(defn g [] (f))
+"""
+_PATCH = """\
+(ns patch.core (:require [orig.core]))
+(in-ns 'orig.core)
+(defprotocol Named (named [this]) (other [this]))
+(defmacro m [] :patched)
+(defn f [] :patched)
+"""
+# Compiled after both, and does not ask for the patch.
+_USER = """\
+(ns user.of.orig (:require [orig.core :as orig]))
+(defrecord Thing [] orig/Named (named [_] :named))
+(defn all [] [(orig/f) (orig/g) (orig/m) (orig/named (->Thing))])
+"""
+
+
+def _write_patched(rule_runner: RuleRunner, libraries: Mapping[str, Mapping[str, str] | bytes], patch: str = "patch.core") -> None:
+    ns = "(:require [clojure.test :refer [deftest is]]"
+    tests = {
+        "orig_test.clj": f"(ns orig-test {ns} [user.of.orig :as user]))\n"
+        "(deftest works (is (= [:original :original :original :named] (user/all))))\n",
+        "patch_test.clj": f"(ns patch-test {ns} [{patch}] [user.of.orig :as user]))\n"
+        "(deftest works (is (= [:patched :patched :patched :named] (user/all))))\n",
+    }
+    _write(rule_runner, libraries, tests)
+
+
+@pytest.mark.parametrize("patch", ["patch.core", "orig", "orig.core.more"])
+@pytest.mark.parametrize("jars", [("both", "both"), ("a", "b"), ("b", "a")])
+def test_library_that_changes_another(rule_runner: RuleRunner, caplog, patch: str, jars: tuple[str, str]) -> None:
+    libraries: dict[str, dict[str, str]] = {"user": {"user/of/orig.clj": _USER}, **{jar: {} for jar in jars}}
+    libraries[jars[0]]["orig/core.clj"] = _ORIGINAL
+    libraries[jars[1]][f"{patch.replace('.', '/')}.clj"] = _PATCH.replace("patch.core", patch)
+    _write_patched(rule_runner, libraries, patch)
+    _run(rule_runner, "orig_test")
+    _run(rule_runner, "patch_test")
+    assert not _warnings(caplog)
+
+
+@pytest.mark.parametrize("same_jar", [True, False])
+def test_library_that_changes_another_with_classes_in_its_jar(rule_runner: RuleRunner, caplog, same_jar: bool) -> None:
+    orig = {"orig/core.clj": _ORIGINAL}
+    _write(rule_runner, {"orig": orig}, {"a_test.clj": "(ns a-test (:require [orig.core]))\n"})
+    patch = {"patch/core.clj": _PATCH}
+    jar = _with_classes(rule_runner, "orig", {**orig, **(patch if same_jar else {})})
+    _write_patched(rule_runner, {"orig": jar, "user": {"user/of/orig.clj": _USER}, **({} if same_jar else {"patch": patch})})
+    _run(rule_runner, "orig_test")
+    _run(rule_runner, "patch_test")
+    assert not _warnings(caplog)
+
+
+def test_library_that_two_others_change_and_that_cannot_be_compiled(rule_runner: RuleRunner, caplog) -> None:
+    """It stays as source for both reasons, and the warning is still there."""
+    libraries = {
+        "orig": {"orig/core.clj": _THROWS_WHEN_COMPILED.join(["(ns orig.core)\n", "(defn f [] :original)\n"])},
+        **{
+            name: {f"{name}/core.clj": f"(ns {name}.core (:require [orig.core]))\n(in-ns 'orig.core)\n(defn f [] :{name})\n"}
+            for name in "ab"
+        },
+    }
+    _write(rule_runner, libraries, {"ab_test.clj": "(ns ab-test (:require [a.core] [b.core] [orig.core]))\n"})
+    assert _names(_precompile(rule_runner)) == set()
+    [warning] = set(_warnings(caplog))
+    assert "orig.core: java.lang.Exception: not ahead of time" in warning
+
+
+def test_library_that_defines_a_function_twice(rule_runner: RuleRunner, caplog) -> None:
+    library = "(ns twice.core)\n(defn f [] 1)\n(def first-f f)\n(def before (f))\n(defn f [] 2)\n"
+    test = """\
+        (ns twice-test (:require [clojure.test :refer [deftest is]] [twice.core :as twice]))
+        (deftest works (is (= [1 1 2] [twice/before (twice/first-f) (twice/f)])))
+        """
+    _write(rule_runner, {"twice": {"twice/core.clj": library}}, {"twice_test.clj": dedent(test)})
+    _run(rule_runner, "twice_test")
+    assert not _warnings(caplog)
+
+
+def test_library_that_turns_assertions_off(rule_runner: RuleRunner, caplog) -> None:
+    """Clojure does not turn them on again at the end of the file, but what is compiled next is not what a test loads next."""
+    f = "(defn f [x] {:pre [x]} x)\n"
+    libraries = {
+        "aa": {
+            "aa/core.clj": f"(ns aa.core)\n(set! *assert* false)\n(require 'aa.impl)\n{f}",
+            "aa/impl.clj": f"(ns aa.impl)\n{f}",
+        },
+        "bb": {"bb/core.clj": f"(ns bb.core)\n{f}"},
+    }
+    aa = """\
+        (ns aa-test (:require [clojure.test :refer [deftest is]] [aa.core :as aa] [aa.impl :as impl]))
+        (deftest works (is (= [nil nil] [(aa/f nil) (impl/f nil)])))
+        """
+    bb = f"""\
+        (ns bb-test (:require [clojure.test :refer [deftest is]] [bb.core :as bb]))
+        {_LOADED_FROM.replace(chr(10), " ")}
+        (deftest works (is (= :classes (loaded-from bb/f))) (is (thrown? AssertionError (bb/f nil))))
+        """
+    _write(rule_runner, libraries, {"aa_test.clj": dedent(aa), "bb_test.clj": dedent(bb)})
+    _run(rule_runner, "aa_test")
+    _run(rule_runner, "bb_test")
+    assert not _warnings(caplog)
 
 
 def test_clojure_under_another_name(rule_runner: RuleRunner, caplog, monkeypatch) -> None:

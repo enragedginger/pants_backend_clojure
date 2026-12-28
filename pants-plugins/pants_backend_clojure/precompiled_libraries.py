@@ -16,6 +16,8 @@ What stays as source:
 - one that the user excludes, and one that first-party code has a file for;
 - one that needs a namespace or a class that no library of the resolve has;
 - one that several JARs have, with files that differ;
+- one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
+- one that turns assertions off, and what it loads after that;
 - every namespace that needs one of these. Classes are loaded by the JVM's class loader, and what
   Clojure compiles as it runs by a child of that one: compiled code cannot see a protocol, record
   or type that is still source (https://clojure.atlassian.net/browse/CLJ-1544).
@@ -248,8 +250,14 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
           scratch (io/file out-dir "scratch")
           ;; By the directory that each would have been written to, and then by file name.
           written (atom {})
+          ;; The directories that got two different classes of one name.
+          overwritten (atom #{})
           _ (intern (create-ns 'precompile) 'write-class
-                    (fn [class-name content] (swap! written assoc-in [*compile-path* (str class-name ".class")] content)))
+                    (fn [class-name ^bytes content]
+                      (let [entry (str class-name ".class")
+                            ^bytes before (get-in @written [*compile-path* entry])]
+                        (when (and before (not (java.util.Arrays/equals before content))) (swap! overwritten conj *compile-path*))
+                        (swap! written assoc-in [*compile-path* entry] content))))
           left-as-source? (fn [n] (or (exactly n) (some #(or (= n %) (str/starts-with? n (str % "."))) under)))
 
           ;; What is known of each namespace that was loaded: the :dir of its classes,
@@ -319,6 +327,9 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                              free?)))
 
           load-file-of clojure.core/load
+          ;; A file can turn assertions off, and Clojure then leaves them off for whatever is loaded next.
+          ;; What that is depends on the test, so neither that file nor those are compiled.
+          assertions? *assert*
           ;; How often one failed, and not which: where many require one that fails, each has to see it.
           failures (atom 0)
           ;; What was thrown -> the namespaces that it kept from loading.
@@ -348,7 +359,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                   number (when counter (.get counter))
                   why (cond (left-as-source? n) "excluded"
                             (nil? (some-> (source-of n) jar-of)) "it is not in a JAR"
-                            (unlike? n) "several JARs of the resolve have it, and they differ")
+                            (unlike? n) "several JARs of the resolve have it, and they differ"
+                            (not= *assert* assertions?) "what was loaded before it turned assertions off")
                   ;; Loaded once more, with `:reload`. Its code can be other code the second time, and classes are
                   ;; loaded only once, so that no classes do what the source does.
                   again? (some? (:dir (@known n)))
@@ -378,6 +390,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                     (try
                       (loading true)
                       (swap! known assoc-in [n :dir] dir)
+                      (when (not= *assert* assertions?) (swap! known update n assoc :source "it turns assertions off" :set-aside true))
                       (catch Throwable thrown
                         (swap! known assoc-in [n :source] (root-message thrown))
                         ;; What needs a namespace that loads in no way does not load either.
@@ -420,7 +433,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
       (let [printed (java.io.StringWriter.)]
         (binding [*out* printed *err* printed]
           (doseq [n wanted :when (or (source-of (munged n)) (class-of (munged n)))]
-            (try (require n) (catch Throwable _)))))
+            (binding [*assert* assertions?] (try (require n) (catch Throwable _))))))
 
       ;; What a namespace refers to without having asked for it: names it was given by a macro,
       ;; and the JARs of the Java classes it imports.
@@ -433,6 +446,32 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                       jar (when from (second (re-find #"([^/]+\.jar)(?:!/)?$" from)))]
                 :when jar]
           (note n :jars jar)))
+
+      ;; The class of a `defn` is named by its namespace and its name alone. So there are two of one name where a file
+      ;; defines a function a second time, or changes one of another namespace, and only one of them can be in a JAR.
+      ;; Both namespaces then stay as source, with all that needs them: some of that may have been compiled with what
+      ;; was changed, and a test need not have what changed it.
+      (let [namespace? (memoize (fn [n] (or (@known n) (source-of n) (class-of n))))
+            ;; `a/b$f.class` is of the namespace `a.b`, or else of a type `b` in the namespace `a`.
+            owner-of (fn [entry]
+                       (let [named (str/replace (re-find #"^[^$]*?(?=\$|__init\.class$|\.class$)" entry) "/" ".")]
+                         (if (namespace? named) named (str/replace named #"\.[^.]*$" ""))))
+            made-by (reduce (fn [made-by [n entry]] (update made-by entry (fnil conj #{}) n))
+                            {}
+                            (for [[n {:keys [dir]}] @known :when dir, entry (keys (@written (str dir)))] [n entry]))
+            ;; Whether a JAR has the class already, other than that of the one namespace that made it here.
+            there? (fn [entry owner by]
+                     (when-let [there (io/resource entry)]
+                       (or (:shipped (@known owner)) (not= (jar-of there) (:jar (@known (first by)))))))
+            twice (concat (for [[n {:keys [dir]}] @known :when (and dir (@overwritten (str dir)))] n)
+                          (for [[entry by] made-by
+                                :let [owner (owner-of entry)]
+                                :when (and (some #(not= owner %) by) (or (next by) (there? entry owner by)))
+                                n (conj by owner) :when (@known n)]
+                            n))]
+        ;; Not one that stays for another reason: that may be one to warn of.
+        (doseq [n twice :when (not (:source (@known n)))]
+          (swap! known update n assoc :source "it has something that is defined twice" :set-aside true)))
 
       (let [known @known
             loaded (into #{} (map munged) (loaded-libs))
