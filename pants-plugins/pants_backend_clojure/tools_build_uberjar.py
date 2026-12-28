@@ -697,7 +697,8 @@ def generate_build_script(
 ;; ---------------------------------------------------------------------------
 
 (defn namespace-files
-  "The sources and loader classes in JARs, by the path of the namespace, in the order of the JARs."
+  "The sources and loader classes in JARs, by the path of the namespace, in the order of the JARs.
+  Paths and names have no leading slash, which uber leaves out too."
   [jars]
   (reduce
     (fn [found jar]
@@ -706,9 +707,9 @@ def generate_build_script(
         (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
           (reduce
             (fn [found entry]
-              (if-let [[name path] (re-matches #"(.+?)(?:\\.cljc?|__init\\.class)" (.getName entry))]
+              (if-let [[_ name path] (re-matches #"/?((.+?)(?:\\.cljc?|__init\\.class))" (.getName entry))]
                 (update found path (fnil conj [])
-                        {{:jar jar :name name :time (.getTime entry) :class? (str/ends-with? name ".class")}})
+                        {{:jar jar :entry (.getName entry) :name name :time (.getTime entry) :class? (str/ends-with? name ".class")}})
                 found))
             found
             (enumeration-seq (.entries zip))))
@@ -729,11 +730,11 @@ def generate_build_script(
                      (some :class? of-others)
                      (not-any? #(.exists (io/file dir (str path %))) [".clj" ".cljc"]))
           ;; Of a .clj and a .cljc, Clojure loads the first.
-          :let [name (first (sort (map :name of-first-jar)))
+          :let [{{:keys [name entry]}} (first (sort-by :name of-first-jar))
                 target (io/file dir name)]]
     (io/make-parents target)
     (with-open [zip (java.util.zip.ZipFile. (io/file jar))
-                in (.getInputStream zip (.getEntry zip name))]
+                in (.getInputStream zip (.getEntry zip entry))]
       (io/copy in target))))
 
 (defn set-times!
@@ -994,8 +995,12 @@ async def build_uberjar_with_tools_build(
     #
     # The temporary directory comes last in both, where no other setting of it can undo it.
     temporary_directory_option = f"-Djava.io.tmpdir={_TEMPORARY_DIRECTORY}"
-    tools_jvm_options = (*tools_build.jvm_options, temporary_directory_option)
-    compile_jvm_options = (*jdk.global_jvm_options, *tools_build.compile_jvm_options, temporary_directory_option)
+    # Most times in a JAR are those of a clock on the wall, without a time zone, and some have one.
+    # Which of two is later must not depend on where the jar is built. Both JVMs need the option:
+    # the first sets times of files that the second compares with those in the JARs.
+    time_zone_option = ("-Duser.timezone=UTC",) if request.reproducible else ()
+    tools_jvm_options = (*tools_build.jvm_options, *time_zone_option, temporary_directory_option)
+    compile_jvm_options = (*jdk.global_jvm_options, *tools_build.compile_jvm_options, *time_zone_option, temporary_directory_option)
     timeout = tools_build.timeout
 
     # 2. Generate build script

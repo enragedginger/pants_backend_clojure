@@ -7,8 +7,9 @@ it is newer than the source. Whatever sets the times in a jar decides that too.
 from __future__ import annotations
 
 import io
+import struct
 import zipfile
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from textwrap import dedent
 
 import pytest
@@ -61,7 +62,13 @@ def rule_runner() -> RuleRunner:
 
 
 def _package(
-    rule_runner: RuleRunner, main: str, *, reproducible: bool, library: bytes | dict[str, bytes], files: dict[str, str] | None = None
+    rule_runner: RuleRunner,
+    main: str,
+    *,
+    reproducible: bool,
+    library: bytes | dict[str, bytes],
+    files: dict[str, str] | None = None,
+    options: tuple[str, ...] = (),
 ) -> BuiltPackage:
     libraries = {"lib": library} if isinstance(library, bytes) else library
     others = ["src/lib"] if "src/lib/BUILD" in (files or {}) else []
@@ -86,7 +93,7 @@ def _package(
             **(files or {}),
         }
     )
-    set_deploy_jar_options(rule_runner, [f"--jvm-reproducible-jars={reproducible}"])
+    set_deploy_jar_options(rule_runner, [f"--jvm-reproducible-jars={reproducible}", *options])
     return package_deploy_jar(rule_runner, _JAR)
 
 
@@ -159,15 +166,17 @@ def test_time_of_a_class_that_a_library_ships_is_kept_in_order(rule_runner: Rule
 
 @pytest.mark.parametrize("class_time", [_NEW, _FUTURE], ids=["old_class", "class_from_the_future"])
 @pytest.mark.parametrize("target", ["clojure_sources", "resources"])
+@pytest.mark.parametrize("slash", ["", "/"], ids=["", "names_with_slash"])
 @pytest.mark.parametrize("main", ["clojure.main", "myapp.core"], ids=["source_only", "compiled"])
 @pytest.mark.parametrize("reproducible", [False, True])
 def test_your_namespace_beats_the_class_of_a_librarys(
-    rule_runner: RuleRunner, reproducible: bool, main: str, target: str, class_time: tuple[int, int, int, int, int, int]
+    rule_runner: RuleRunner, reproducible: bool, main: str, slash: str, target: str, class_time: tuple[int, int, int, int, int, int]
 ) -> None:
+    """Also where the names in the library's JAR start with a slash, as they do in a few."""
     library = _jar(
         {
-            "lib/source.clj": (_OLD, '(ns lib.source)\n\n(defn who [] "library")\n'),
-            "lib/source__init.class": (class_time, "Clojure would fail to load this."),
+            f"{slash}lib/source.clj": (_OLD, '(ns lib.source)\n\n(defn who [] "library")\n'),
+            f"{slash}lib/source__init.class": (class_time, "Clojure would fail to load this."),
         }
     )
     files = {
@@ -199,3 +208,28 @@ def test_class_that_one_library_has_of_anothers_namespace_is_loaded(rule_runner:
     with open_built_jar(rule_runner, built) as jar:
         assert jar.read("lib/source.clj").decode() == source
     assert _loads_class(rule_runner, built)["lib/source"]
+
+
+def test_reproducible_jar_does_not_depend_on_the_time_zone(rule_runner: RuleRunner) -> None:
+    """One library has the source, with a time as on the clock, and another the class, with an exact time.
+
+    The class is an hour newer if the clock showed UTC, and three hours older if it was in New York,
+    which is the time zone that the build is told to be in.
+    """
+    source = _jar({"lib/other.clj": ((2020, 6, 1, 12, 0, 0), "(ns lib.other)\n")})
+    out = io.BytesIO()
+    with zipfile.ZipFile(out, "w") as jar:
+        entry = zipfile.ZipInfo("lib/other__init.class", (2020, 6, 1, 12, 0, 0))
+        exact_time = int(datetime(2020, 6, 1, 13, tzinfo=timezone.utc).timestamp())
+        entry.extra = struct.pack("<HHBl", 0x5455, 5, 1, exact_time)
+        jar.writestr(entry, "not a class")
+
+    built = _package(
+        rule_runner,
+        "clojure.main",
+        reproducible=True,
+        library={"lib": _SOURCE_LIBRARY, "one": source, "two": out.getvalue()},
+        options=("--jvm-global-options=-Duser.timezone=America/New_York",),
+    )
+
+    assert _loads_class(rule_runner, built)["lib/other"]
