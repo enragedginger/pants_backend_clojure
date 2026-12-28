@@ -176,7 +176,8 @@ def _git_coordinate(target: Target) -> str | None:
     return (
         f"{{:git/url {edn_string(target[GitUrlField].value)} :git/sha {edn_string(target[GitShaField].value)}"
         + (f" :deps/root {edn_string(root)}" if root else "")
-        + "}"
+        # tools.deps refuses a library without a deps.edn if it is not told to treat it like one that has it.
+        + " :deps/manifest :deps}"
     )
 
 

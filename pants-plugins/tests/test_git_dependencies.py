@@ -12,7 +12,7 @@ import pytest
 from pants.core.goals.generate_lockfiles import GenerateLockfilesGoal
 from pants.core.goals.generate_lockfiles import rules as generate_lockfiles_rules
 from pants.engine.addresses import Address, Addresses
-from pants.engine.fs import FileDigest, PathGlobs, Paths
+from pants.engine.fs import EMPTY_FILE_DIGEST, FileDigest, FileEntry, PathGlobs, Paths, SymlinkEntry
 from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
@@ -25,6 +25,7 @@ from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, GoalRuleResult, Rul
 from pants_backend_clojure.git_dependencies import (
     ClojureGitDepTarget,
     GitDepsRootField,
+    GitLibraryError,
     GitLibraryNeeds,
     GitLibraryNeedsRequest,
     GitPathsField,
@@ -32,7 +33,16 @@ from pants_backend_clojure.git_dependencies import (
     GitUrlField,
     needs_of_git_libraries,
 )
-from pants_backend_clojure.goals.fetch_git_deps import FetchGitDeps, LibraryDepsEdn, make_jar, missing_dependencies, read_library_deps_edn
+from pants_backend_clojure.goals.fetch_git_deps import (
+    _FETCH,
+    Checkout,
+    FetchGitDeps,
+    LibraryDepsEdn,
+    files_of_commit,
+    make_jar,
+    missing_dependencies,
+    read_library_deps_edn,
+)
 from pants_backend_clojure.goals.fetch_git_deps import rules as fetch_git_deps_rules
 from pants_backend_clojure.goals.generate_deps import GenerateDepsEdn
 from pants_backend_clojure.goals.generate_deps import rules as generate_deps_rules
@@ -105,7 +115,7 @@ def _jars(rule_runner: RuleRunner, directory: str = "3rdparty/jvm/git") -> dict[
     result = {}
     for path in sorted(Path(rule_runner.build_root, directory).glob("*.jar")):
         with zipfile.ZipFile(io.BytesIO(path.read_bytes())) as jar:
-            result[path.name] = {name: jar.read(name).decode() for name in jar.namelist()}
+            result[path.name] = {name: jar.read(name).decode() for name in jar.namelist() if not name.endswith("/")}
     return result
 
 
@@ -336,6 +346,31 @@ def test_paths_and_root(rule_runner: RuleRunner, tmp_path: Path) -> None:
     assert sorted(map(str, _jars(rule_runner).values())) == ["{'a.clj': '1'}", "{'a.clj': '2'}", "{'b.clj': '3'}"]
 
 
+def test_library_with_the_directories_of_maven(rule_runner: RuleRunner, tmp_path: Path) -> None:
+    """In a JAR of `src`, its namespaces would be in the wrong place."""
+    repository = tmp_path / "lib"
+    sha = _commit(repository, {"pom.xml": "<project/>", "src/main/clojure/a.clj": "1", "src/test/clojure/b.clj": "2"})
+    rule_runner.write_files(
+        {"3rdparty/jvm/BUILD": _target(repository, sha), "x/BUILD": _target(repository, sha, paths=["src/main/clojure"])}
+    )
+
+    with pytest.raises(ExecutionError, match=r"Set `paths`, for example to \['src/main/clojure'\]"):
+        _run(rule_runner, FetchGitDeps, "3rdparty/jvm::")
+    assert _run(rule_runner, FetchGitDeps, "x::").exit_code == 0
+
+    assert list(_jars(rule_runner, "x/git").values()) == [{"a.clj": "1"}]
+
+
+def test_file_and_directory_of_one_name(rule_runner: RuleRunner, tmp_path: Path) -> None:
+    repository = tmp_path / "lib"
+    sha = _commit(repository, {"src/a": "1", "res/a/b": "2"})
+    rule_runner.write_files({"3rdparty/jvm/BUILD": _target(repository, sha, paths=["src", "res"])})
+
+    assert _run(rule_runner, FetchGitDeps, "::").exit_code == 0
+
+    assert list(_jars(rule_runner).values()) == [{"a": "1", "a/b": "2"}]
+
+
 def test_symbolic_links(rule_runner: RuleRunner, tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
     """They are followed, as they are for the Clojure CLI, but not out of the repository."""
     repository = tmp_path / "lib"
@@ -444,8 +479,9 @@ def test_deps_edn(rule_runner: RuleRunner, tmp_path: Path) -> None:
     assert _run(rule_runner, GenerateDepsEdn).exit_code == 0
 
     deps_edn = Path(rule_runner.build_root, "deps.edn").read_text()
-    assert f'acme/plain {{:git/url "file://{repository}" :git/sha "{sha}"}}' in deps_edn
-    assert f'acme/root {{:git/url "file://{repository}" :git/sha "{sha}" :deps/root "x"}}' in deps_edn
+    # Without `:deps/manifest`, the CLI refuses a library that has no deps.edn, like this one.
+    assert f'acme/plain {{:git/url "file://{repository}" :git/sha "{sha}" :deps/manifest :deps}}' in deps_edn
+    assert f'acme/root {{:git/url "file://{repository}" :git/sha "{sha}" :deps/root "x" :deps/manifest :deps}}' in deps_edn
     assert 'acme/paths {:local/root "3rdparty/jvm/git/acme_paths-' in deps_edn
 
 
@@ -488,6 +524,45 @@ def test_jar_has_the_same_bytes_every_time() -> None:
     assert make_jar({"b": b"1", "a": b"2"}) == make_jar({"a": b"2", "b": b"1"})
 
 
+def test_jar_has_directories() -> None:
+    """`(io/resource "a/b")` needs their entries."""
+    with zipfile.ZipFile(io.BytesIO(make_jar({"a/b/c.edn": b"1", "d": b"2"}))) as jar:
+        assert jar.namelist() == ["a/", "a/b/", "a/b/c.edn", "d"]
+        assert jar.getinfo("a/").is_dir()
+
+
+def test_checkout_that_git_could_not_finish(tmp_path: Path) -> None:
+    """`git checkout` succeeds even so. The limit on the size of files stands for a full disk. Without `trap`, it would stop git."""
+    sha = _commit(tmp_path / "lib", {"src/big.clj": "x" * 300_000, "src/a.clj": "1"})
+    for limit, works in (("unlimited", True), ("100", False)):
+        work = tmp_path / limit
+        work.mkdir()
+        argv = ["bash", "-c", f"trap '' XFSZ; ulimit -f {limit}\n{_FETCH}", "fetch", "git", f"file://{tmp_path}/lib", sha]
+        done = subprocess.run(argv, cwd=work, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}, capture_output=True, text=True)
+        assert (done.returncode == 0) == works, done.stderr
+    assert files_of_commit((tmp_path / "unlimited/committed").read_bytes()) == ["src/a.clj", "src/big.clj"]
+
+
+def test_file_that_the_disk_cannot_have() -> None:
+    """A Mac has one file for `Foo.clj` and `foo.clj`. That matters where the library's files are, and not elsewhere."""
+    entries = [FileEntry(path, EMPTY_FILE_DIGEST) for path in ("src/foo.clj", "test/bar.clj")]
+    checkout = Checkout(entries, ["src/foo.clj", "test/bar.clj", "test/Bar.clj"])
+    assert list(checkout.files_in("src")[0]) == ["foo.clj"]
+    with pytest.raises(GitLibraryError, match="`test/Bar.clj` of the commit is not in the checkout"):
+        checkout.files_in("test")
+
+
+def test_links_that_multiply() -> None:
+    links = [SymlinkEntry(f"d{level}/{name}", f"../d{level + 1}") for level in range(40) for name in "ab"]
+    with pytest.raises(GitLibraryError, match="more than 100000 files"):
+        Checkout([*links, FileEntry("d40/f", EMPTY_FILE_DIGEST)]).files_in("d0")
+
+
+def test_files_of_commit() -> None:
+    listing = b"100644 blob 11\ta b.clj\x00120000 blob 22\tlink\x00160000 commit 33\tsubmodule\x00"
+    assert files_of_commit(listing) == ["a b.clj", "link"]
+
+
 _ADDRESS = Address("a")
 
 
@@ -498,6 +573,7 @@ _ADDRESS = Address("a")
         (GitShaField, "A" * 40),
         (GitUrlField, "https://token@github.com/a/b"),
         (GitUrlField, "ssh://me:secret@example.com/a"),
+        (GitUrlField, "https://:secret@github.com/a/b"),
         (GitUrlField, "--upload-pack=x"),
         (GitDepsRootField, "../x"),
         (GitPathsField, ["src", "/etc"]),

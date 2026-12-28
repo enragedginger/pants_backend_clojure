@@ -400,8 +400,8 @@ pants generate-lockfiles
   password, and a helper does not see all environment variables: `GH_TOKEN`, for one, is not passed on.
   The commit is to be fetched on your machine: with remote execution, turn that off for this goal.
 
-Not supported: a library that has to be built first (`:deps/prep-lib`), files in Git LFS, and
-short commit ids.
+Not supported: a library that has to be built first (`:deps/prep-lib`), files in Git LFS or in
+submodules, two libraries that need each other, and short commit ids.
 
 ### `clojure_deploy_jar`
 

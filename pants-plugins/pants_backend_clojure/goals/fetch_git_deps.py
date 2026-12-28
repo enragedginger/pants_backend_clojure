@@ -21,10 +21,12 @@ from pants.engine.console import Console
 from pants.engine.env_vars import EnvironmentVarsRequest
 from pants.engine.fs import (
     CreateDigest,
+    DigestSubset,
     Directory,
     FileContent,
     FileEntry,
     MergeDigests,
+    PathGlobs,
     RemovePrefix,
     SymlinkEntry,
     Workspace,
@@ -33,6 +35,7 @@ from pants.engine.goal import Goal, GoalSubsystem
 from pants.engine.internals.graph import resolve_targets
 from pants.engine.intrinsics import (
     create_digest,
+    digest_subset_to_digest,
     execute_process,
     get_digest_contents,
     get_digest_entries,
@@ -144,30 +147,43 @@ def read_library_deps_edn(text: str) -> LibraryDepsEdn:
 
 
 def make_jar(files: Mapping[str, bytes]) -> bytes:
-    """A JAR that only depends on `files`: no times, and no compression, which differs between versions of zlib."""
+    """A JAR that only depends on `files`: no times, and no compression, which differs between versions of zlib.
+
+    It has entries for the directories too. Without them, `(io/resource "some/directory")` finds nothing.
+    """
+    directories = {f"{parent}/": b"" for name in files for parent in PurePath(name).parents if parent != PurePath(".")}
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_STORED) as jar:
-        for name in sorted(files):
+        for name, content in sorted({**files, **directories}.items()):
             entry = zipfile.ZipInfo(name, date_time=(1980, 1, 1, 0, 0, 0))
             entry.create_system = 3  # Unix, wherever this runs.
-            entry.external_attr = 0o644 << 16
-            jar.writestr(entry, files[name])
+            entry.external_attr = (0o40755 << 16) | 0x10 if name.endswith("/") else 0o644 << 16
+            jar.writestr(entry, content)
     return buffer.getvalue()
 
 
 class Checkout:
-    """The files of a repository. Symbolic links are followed, as far as they stay in the repository."""
+    """The files of a repository. Symbolic links are followed, as far as they stay in the repository.
 
-    def __init__(self, entries: Iterable[FileEntry | SymlinkEntry | Directory]) -> None:
+    `committed` are the paths in the commit. The disk can lack some of them: that of a Mac has one file for `a.clj` and `A.clj`.
+    """
+
+    # Links to directories with links to directories can stand for any number of files.
+    MOST_FILES = 100_000
+
+    def __init__(self, entries: Iterable[FileEntry | SymlinkEntry | Directory], committed: Iterable[str] = ()) -> None:
         self._files: dict[str, FileEntry] = {}
         self._links: dict[str, str] = {}
         self._children: defaultdict[str, set[str]] = defaultdict(set)
+        paths = []
         for entry in entries:
             if isinstance(entry, FileEntry):
                 self._files[entry.path] = entry
             elif isinstance(entry, SymlinkEntry):
                 self._links[entry.path] = entry.target
-            path = entry.path
+            paths.append(entry.path)
+        self._lost = set(committed) - self._files.keys() - self._links.keys()
+        for path in (*paths, *self._lost):
             while path and path not in self._children[posixpath.dirname(path)]:
                 self._children[posixpath.dirname(path)].add(path)
                 path = posixpath.dirname(path)
@@ -191,9 +207,19 @@ class Checkout:
         """The files by their path in the directory, and the links in it that lead nowhere."""
         found: dict[str, FileEntry] = {}
         dead: list[str] = []
+        steps = 0
 
         def walk(path: str, name: str, above: tuple[str, ...]) -> None:
+            nonlocal steps
+            steps += 1
+            if steps > self.MOST_FILES:
+                raise GitLibraryError(f"`{directory}` has more than {self.MOST_FILES} files and directories, counting those behind links.")
             real = self._real_path(path)
+            if real in self._lost:
+                raise GitLibraryError(
+                    f"The file `{real}` of the commit is not in the checkout. Perhaps this disk cannot have it "
+                    "together with another file, whose name only differs in upper and lower case."
+                )
             if real in self._files:
                 found[name] = self._files[real]
             elif real is not None and (children := self._children.get("" if real == "." else real)):
@@ -245,6 +271,9 @@ _FETCH = dedent(
       { cat first_error >&2; exit 1; }
     "$git" -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.eol=lf -c core.symlinks=true checkout -q --detach "$sha"
     test "$("$git" rev-parse HEAD)" = "$sha" || { echo "$sha is not the id of a commit" >&2; exit 1; }
+    # When a file cannot be written, `checkout` says so and still succeeds. This tries again, and then fails.
+    "$git" -c core.hooksPath=/dev/null -c core.autocrlf=false -c core.eol=lf -c core.symlinks=true reset -q --hard "$sha"
+    "$git" ls-tree -r -z "$sha" >committed
     """
 )
 _ENVIRONMENT = (
@@ -256,6 +285,12 @@ _ENVIRONMENT = (
 _LFS_POINTER = b"version https://git-lfs.github.com/spec/"
 
 
+def files_of_commit(listing: bytes) -> list[str]:
+    """The paths in the output of `git ls-tree -r -z`, without those of submodules, which are not fetched."""
+    entries = [entry.partition(b"\t") for entry in listing.split(b"\0") if entry]
+    return [path.decode(errors="replace") for about, _, path in entries if about.split()[1] != b"commit"]
+
+
 @rule(desc="Make the JAR of a git library", level=LogLevel.DEBUG)
 async def make_git_jar(request: GitJarRequest, bash: BashBinary, git: GitBinary) -> GitJar:
     environment = await environment_vars_subset(EnvironmentVarsRequest(_ENVIRONMENT), **implicitly())
@@ -264,6 +299,7 @@ async def make_git_jar(request: GitJarRequest, bash: BashBinary, git: GitBinary)
             argv=(bash.path, "-c", _FETCH, "fetch", git.path, request.url, request.sha),
             env={**environment, "GIT_TERMINAL_PROMPT": "0", "GIT_LFS_SKIP_SMUDGE": "1"},
             output_directories=("checkout",),
+            output_files=("committed",),
             description=f"Fetch {request.description} from {request.url}",
             timeout_seconds=900,
             # The environment can have a token in it, which must not get into a remote cache.
@@ -277,7 +313,12 @@ async def make_git_jar(request: GitJarRequest, bash: BashBinary, git: GitBinary)
             f"{result.stderr.decode(errors='replace')}"
         )
 
-    checkout = Checkout(await get_digest_entries(await remove_prefix(RemovePrefix(result.output_digest, "checkout"))))
+    committed = await get_digest_contents(await digest_subset_to_digest(DigestSubset(result.output_digest, PathGlobs(["committed"]))))
+    only_checkout = await digest_subset_to_digest(DigestSubset(result.output_digest, PathGlobs(["checkout/**"])))
+    checkout = Checkout(
+        await get_digest_entries(await remove_prefix(RemovePrefix(only_checkout, "checkout"))),
+        files_of_commit(committed[0].content),
+    )
     root = request.deps_root or "."
     deps_edn = None
     if found := checkout.file(posixpath.join(root, "deps.edn")):
@@ -285,6 +326,14 @@ async def make_git_jar(request: GitJarRequest, bash: BashBinary, git: GitBinary)
         deps_edn = read_library_deps_edn(contents[0].content.decode(errors="replace"))
     if request.paths is None and deps_edn and deps_edn.problem:
         raise GitLibraryError(f"The deps.edn of {request.description} does not say where its files are: {deps_edn.problem}. Set `paths`.")
+    if request.paths is None and deps_edn is None:
+        maven = [
+            path for path in ("src/main/clojure", "src/main/java", "src/main/resources") if checkout.files_in(posixpath.join(root, path))[0]
+        ]
+        if maven:
+            raise GitLibraryError(
+                f"{request.description} has no deps.edn, and its files seem not to be in `src` itself. Set `paths`, for example to {maven}."
+            )
     paths = request.paths or (deps_edn and deps_edn.paths) or ("src",)
 
     # As on a classpath, the first directory that has a file wins.
@@ -305,14 +354,17 @@ async def make_git_jar(request: GitJarRequest, bash: BashBinary, git: GitBinary)
         warnings.append(f"No files found in these paths: {', '.join(without_files)}.")
     if links:
         warnings.append(f"These symbolic links lead out of the repository, or nowhere, and are left out: {', '.join(sorted(set(links)))}.")
-    contents = await get_digest_contents(
-        await create_digest(CreateDigest(FileEntry(name, entry.file_digest) for name, entry in files.items()))
+    # Under numbers, because one path can have a file where another has a directory. A JAR can have both.
+    names = {str(number): name for number, name in enumerate(files)}
+    numbered = await get_digest_contents(
+        await create_digest(CreateDigest(FileEntry(number, files[name].file_digest) for number, name in names.items()))
     )
-    if pointers := [file.path for file in contents if file.content.startswith(_LFS_POINTER)]:
+    content_of = {names[file.path]: file.content for file in numbered}
+    if pointers := sorted(name for name, content in content_of.items() if content.startswith(_LFS_POINTER)):
         warnings.append(
             f"These files are in Git LFS, which is not supported. The JAR only has the pointers to them: {', '.join(pointers)}."
         )
-    return GitJar(make_jar({file.path: file.content for file in contents}), len(files), deps_edn, tuple(warnings))
+    return GitJar(make_jar(content_of), len(files), deps_edn, tuple(warnings))
 
 
 # ---------------------------------------------------------------------------------------------

@@ -85,7 +85,7 @@ class GitUrlField(StringField):
         if url.startswith("-"):
             raise InvalidFieldException(f"The `git_url` of {address} is not a URL.")
         # A user without a password is common with SSH, and is no secret there. With HTTP, it can be a token.
-        if "://" in url and (parts := urlsplit(url)).username and (parts.password or parts.scheme.startswith("http")):
+        if "://" in url and ((parts := urlsplit(url)).password or (parts.username and parts.scheme.startswith("http"))):
             raise InvalidFieldException(
                 f"The `git_url` of {address} has credentials in it. They would end up in logs and in generated files. "
                 "Remove them, and set up an SSH agent or a git credential helper."
