@@ -200,8 +200,17 @@ class Checkout:
             path = posixpath.normpath(posixpath.join(posixpath.dirname(link), self._links[link], path[len(link) + 1 :]))
         return None
 
+    def _check_not_lost(self, path: str | None) -> None:
+        if path in self._lost:
+            raise GitLibraryError(
+                f"The file `{path}` of the commit is not in the checkout. Perhaps this disk cannot have it "
+                "together with another file, whose name only differs in upper and lower case."
+            )
+
     def file(self, path: str) -> FileEntry | None:
-        return self._files.get(self._real_path(path) or "")
+        real = self._real_path(path)
+        self._check_not_lost(real)
+        return self._files.get(real or "")
 
     def files_in(self, directory: str) -> tuple[dict[str, FileEntry], list[str]]:
         """The files by their path in the directory, and the links in it that lead nowhere."""
@@ -215,11 +224,7 @@ class Checkout:
             if steps > self.MOST_FILES:
                 raise GitLibraryError(f"`{directory}` has more than {self.MOST_FILES} files and directories, counting those behind links.")
             real = self._real_path(path)
-            if real in self._lost:
-                raise GitLibraryError(
-                    f"The file `{real}` of the commit is not in the checkout. Perhaps this disk cannot have it "
-                    "together with another file, whose name only differs in upper and lower case."
-                )
+            self._check_not_lost(real)
             if real in self._files:
                 found[name] = self._files[real]
             elif real is not None and (children := self._children.get("" if real == "." else real)):

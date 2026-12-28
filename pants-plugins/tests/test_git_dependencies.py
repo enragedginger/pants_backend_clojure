@@ -550,6 +550,8 @@ def test_file_that_the_disk_cannot_have() -> None:
     assert list(checkout.files_in("src")[0]) == ["foo.clj"]
     with pytest.raises(GitLibraryError, match="`test/Bar.clj` of the commit is not in the checkout"):
         checkout.files_in("test")
+    with pytest.raises(GitLibraryError, match="`deps.edn` of the commit is not in the checkout"):
+        Checkout([FileEntry("DEPS.edn", EMPTY_FILE_DIGEST)], ["DEPS.edn", "deps.edn"]).file("deps.edn")
 
 
 def test_links_that_multiply() -> None:
