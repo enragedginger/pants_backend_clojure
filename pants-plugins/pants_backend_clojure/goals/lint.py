@@ -179,8 +179,12 @@ async def _subset(digest: Digest, globs: Iterable[str]) -> Digest:
     return await digest_subset_to_digest(DigestSubset(digest, PathGlobs(globs)))
 
 
+async def _file_names(digest: Digest) -> set[str]:
+    return set((await digest_to_snapshot(digest)).files)
+
+
 async def _has_files(digest: Digest) -> bool:
-    return bool((await digest_to_snapshot(digest)).files)
+    return bool(await _file_names(digest))
 
 
 @dataclass(frozen=True)
@@ -362,6 +366,7 @@ async def _analysis_for_resolve(
     # Macros can carry clj-kondo configuration in their metadata. It has to be known before all files
     # are analysed, so the few files that may contain such macros are analysed first. Editing any
     # other file does not run this step again.
+    of_libraries = analysis
     contents = await get_digest_contents(sources.snapshot.digest)
     with_macros = tuple(sorted(file.path for file in contents if may_configure_macros(file.content)))
     if with_macros:
@@ -388,6 +393,13 @@ async def _analysis_for_resolve(
     with_sources = await merge_digests(MergeDigests([with_config, sources.snapshot.digest]))
     macro_configs_before = await _subset(analysis, [f"{_INLINE_CONFIGS}/**"])
     analysis = await _analysis_of(description, analyse_files, await merge_digests(MergeDigests([with_sources, analysis])), _ANALYSIS)
+    macro_configs = await _subset(analysis, [f"{_INLINE_CONFIGS}/**"])
+    if with_macros and await _file_names(macro_configs_before) - await _file_names(macro_configs):
+        # Two files have the same namespace, and clj-kondo only keeps the configuration of the last one.
+        # This analysis used that of the other one, so do it again as if that had not been found.
+        macro_configs_before = await _subset(of_libraries, [f"{_INLINE_CONFIGS}/**"])
+        with_libraries = await merge_digests(MergeDigests([with_sources, of_libraries]))
+        analysis = await _analysis_of(description, analyse_files, with_libraries, _ANALYSIS)
     if await _subset(analysis, [f"{_INLINE_CONFIGS}/**"]) != macro_configs_before:
         # A first-party macro says how it is to be read, and that was not known. The files that
         # use it were analysed without it.
