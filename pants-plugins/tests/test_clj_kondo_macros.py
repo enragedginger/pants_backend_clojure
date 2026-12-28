@@ -69,6 +69,7 @@ def _needs(source: str, config: dict[str, str] | None = None, more: dict[str, st
         "(:require [app.some-macros :refer #_'[a] :all])",
         "(:require [app.some-macros :refer #_#{a} :all])",
         "(:require [app.some-macros :refer #_^:x y :all])",
+        "(:require [app.some-macros :refer #_\\newline :all])",
         "(:require [^:ours app.some-macros :refer :all])",
         "(:require #?(:clj [app.some-macros :refer :all]))",
         "(:require [app.some-macros :refer #?(:clj :all)])",
@@ -126,6 +127,8 @@ def test_first_party_namespace_that_is_named_like_one_of_clojure() -> None:
     assert not _needs(source)
     assert _needs(source, more={"src/clojure/my_test.clj": ""})
     assert _needs(source, more={"src/extras.clj": "(ns clojure.my-test)\n"})
+    assert _needs(source, more={"src/extras.clj": '(ns ^{:doc "d"} clojure.my-test)\n'})
+    assert _needs(source, more={"src/extras.clj": "(ns ; ours\n  clojure.my-test)\n"})
 
 
 @pytest.mark.parametrize("start", ['(ns ^{:doc "x" :a {:b 1}} macros)', "(ns ; ours\n  macros)"])

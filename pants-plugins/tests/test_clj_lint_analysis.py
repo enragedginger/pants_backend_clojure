@@ -424,6 +424,17 @@ def test_configuration_in_macros_that_is_not_seen_at_first(rule_runner: RuleRunn
     assert analyses == [3, 3]
 
 
+def test_namespace_of_two_files(rule_runner: RuleRunner, analyses: list[int]) -> None:
+    """clj-kondo goes by the last of them, which has no macro, so nothing says that `answer` is defined."""
+    files = _write_macro_files(rule_runner, {"test/app/macros.clj": "(ns app.macros)\n", "test/app/BUILD": _SOURCES_BUILD})
+
+    found = findings(lint(rule_runner, [file for file in files if file.endswith(".clj")], one_batch_per_file=True))
+
+    assert "src/app/uses.clj:4:13: error: Unresolved symbol: answer" in found
+    # The macro by itself, all files with what that found, and all files without it.
+    assert analyses == [1, 4, 4]
+
+
 @pytest.mark.parametrize(
     "clause",
     [

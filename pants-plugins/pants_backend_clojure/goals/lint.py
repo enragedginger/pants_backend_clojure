@@ -260,18 +260,30 @@ async def _subset(digest: Digest, globs: Iterable[str]) -> Digest:
     return await digest_subset_to_digest(DigestSubset(digest, PathGlobs(globs)))
 
 
+async def _file_names(digest: Digest) -> set[str]:
+    return set((await digest_to_snapshot(digest)).files)
+
+
 async def _has_files(digest: Digest) -> bool:
-    return bool((await digest_to_snapshot(digest)).files)
+    return bool(await _file_names(digest))
 
 
 async def _settled_analysis_of(
-    description: str, argv: tuple[str, ...], input_digest: Digest, analysis: Digest, config_dir: str = _CONFIG_DIR
+    description: str,
+    argv: tuple[str, ...],
+    input_digest: Digest,
+    analysis: Digest,
+    config_dir: str = _CONFIG_DIR,
+    *,
+    or_else: Digest | None = None,
 ) -> Digest:
     """Analyse the same files until what clj-kondo knows about macros no longer changes.
 
     `analysis` is what is known before. clj-kondo applies what a macro says about itself only from
     the next run on. Usually a second run is enough. It takes more if a macro defines another
     macro that has such configuration: clj-kondo only sees the second one once it understands the first.
+
+    `or_else` is what to begin with instead if `analysis` turns out to have configuration that does not count.
     """
     macro_configs = _macro_configs(config_dir)
     known = await _subset(analysis, _files_in(macro_configs))
@@ -284,6 +296,12 @@ async def _settled_analysis_of(
             _extra_config_dir(config_dir),
         )
         found = await _subset(analysis, _files_in(macro_configs))
+        if or_else is not None and not run and await _file_names(known) - await _file_names(found):
+            # Two files have the same namespace, and clj-kondo only keeps the configuration of the last one.
+            # This analysis used that of the other one, so do it again as if that had not been found.
+            # (Not by a call of this function: Pants would never finish loading a rule helper that calls itself.)
+            analysis, known = or_else, await _subset(or_else, _files_in(macro_configs))
+            continue
         if found == known:
             break
         known = found
@@ -654,6 +672,7 @@ async def _analysis_for_resolve(
     # Macros can carry clj-kondo configuration in their metadata. It has to be known before all files
     # are analysed, so the few files that may contain such macros are analysed first. Editing any
     # other file does not run this step again.
+    of_libraries = analysis
     contents = await get_digest_contents(sources.snapshot.digest)
     with_macros = tuple(sorted(file.path for file in contents if may_configure_macros(file.content)))
     if with_macros:
@@ -682,7 +701,7 @@ async def _analysis_for_resolve(
             analysis = await merge_digests(MergeDigests([libraries_analysis, macro_configs]))
 
     with_sources = await merge_digests(MergeDigests([with_config, sources.snapshot.digest]))
-    analysis = await _settled_analysis_of(description, analyse_files, with_sources, analysis, config_dir)
+    analysis = await _settled_analysis_of(description, analyse_files, with_sources, analysis, config_dir, or_else=of_libraries)
 
     return ResolveAnalysis(
         cache=await merge_digests(MergeDigests([scaffold, await _subset(analysis, cache_files)])),
