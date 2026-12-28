@@ -550,6 +550,20 @@ what linting after `clj-kondo --copy-configs --skip-lint` gives you outside Pant
 library_configs_only = true
 ```
 
+In a large repository whose macros carry clj-kondo configuration in their metadata
+(`:clj-kondo/lint-as` and the like), linting after an edit can be made faster. Pants has clj-kondo
+analyse all of your files twice if a hook calls `ns-analysis`, because such a hook may generate
+definitions from what it finds. If all of your hooks, and those that your libraries ship, only use
+it to report findings, one pass is enough:
+
+```toml
+[clj-kondo]
+two_passes_for_hooks = false
+```
+
+This makes no difference if one of your `.clj` files has a `:refer :all` or a `use` of a namespace
+other than Clojure's own, such as `clojure.test`. Two passes are always needed then.
+
 ### Formatting with cljfmt
 
 `pants fmt` and `pants lint` run cljfmt with the configuration file at the root of the

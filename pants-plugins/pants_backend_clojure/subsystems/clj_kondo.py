@@ -96,6 +96,25 @@ class CljKondo(ExternalTool):
         ),
     )
 
+    two_passes_for_hooks = BoolOption(
+        default=True,
+        advanced=True,
+        help=(
+            "If true, all first-party files are analysed twice before linting if a clj-kondo hook may "
+            "need that: one that calls `ns-analysis`, or that may generate a `:refer :all` or a `use`. "
+            "The second pass matters for a hook that generates definitions from what `ns-analysis` "
+            "returns.\n\n"
+            "Set this to false if your hooks, and those that your libraries ship, only use "
+            "`ns-analysis` to report findings. Linting after an edit is then faster in a large "
+            "repository. If a hook does generate definitions, turning this off can cause wrong "
+            "findings or hide real ones.\n\n"
+            "Has no effect unless a macro has clj-kondo configuration in its metadata "
+            "(`:clj-kondo/lint-as` and the like). Without that, Pants always makes one pass. It also has "
+            "no effect if a `.clj` file has a `:refer :all` or a `use` of a namespace that is not one of "
+            "Clojure's own (`clojure.*`). There are always two passes then."
+        ),
+    )
+
     def generate_url(self, plat: Platform) -> str:
         """Generate download URL for clj-kondo binary."""
         platform_mapping = {

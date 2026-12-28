@@ -462,7 +462,7 @@ def test_macro_that_defines_another_macro(rule_runner: RuleRunner, analyses: lis
 
 
 def test_hook_that_defines_what_another_namespace_defines(rule_runner_that_sees_clj_kondo_config: RuleRunner, analyses: list[int]) -> None:
-    """The hook learns from an earlier run what the other namespace defines, and so all files are analysed twice."""
+    """The hook asks an earlier run what the other namespace defines, so all files are analysed twice."""
     hook = dedent(
         """\
         (ns hooks.exports
@@ -492,6 +492,42 @@ def test_hook_that_defines_what_another_namespace_defines(rule_runner_that_sees_
 
     assert found == ["src/app/last.clj:4:17: warning: Unresolved var: a/missing", _MACRO_FILES_FINDING]
     assert analyses == [7, 7]
+
+
+def test_hook_that_only_reports(rule_runner_that_sees_clj_kondo_config: RuleRunner, analyses: list[int]) -> None:
+    """With `two_passes_for_hooks` off, one pass is done, and the hook reports what it finds all the same."""
+    hook = dedent(
+        """\
+        (ns hooks.known
+          (:require [clj-kondo.hooks-api :as api]))
+
+        (defn known [{:keys [node]}]
+          (let [name-node (second (:children node))]
+            (when-not (:clj (api/ns-analysis (symbol (api/sexpr name-node))))
+              (api/reg-finding! (assoc (meta name-node) :message "no such namespace" :type :app/known)))
+            {:node node}))
+        """
+    )
+    files = _write_macro_files(
+        rule_runner_that_sees_clj_kondo_config,
+        {
+            ".clj-kondo/config.edn": "{:linters {:app/known {:level :warning}}\n"
+            " :hooks {:analyze-call {app.known/known hooks.known/known}}}\n",
+            ".clj-kondo/hooks/known.clj": hook,
+            "src/app/known.clj": "(ns app.known)\n\n(defmacro known [n] n)\n",
+            "src/app/asks.clj": '(ns app.asks\n  (:require [app.known :as k]))\n\n[(k/known "app.uses") (k/known "app.gone")]\n',
+        },
+    )
+    expected = ["src/app/asks.clj:4:32: warning: no such namespace", _MACRO_FILES_FINDING]
+
+    twice = lint(rule_runner_that_sees_clj_kondo_config, files, one_batch_per_file=True)
+    assert findings(twice) == expected
+    assert analyses == [5, 5]
+
+    analyses.clear()
+    once = lint(rule_runner_that_sees_clj_kondo_config, files, options=("--no-clj-kondo-two-passes-for-hooks",), one_batch_per_file=True)
+    assert findings(once) == expected
+    assert analyses == [1, 5]
 
 
 _USES_THE_LIBRARYS_VAR = dedent(

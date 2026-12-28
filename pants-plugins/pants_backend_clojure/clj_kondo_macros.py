@@ -1,98 +1,79 @@
-"""What the text of first-party code and of clj-kondo's configuration says about how often to analyse.
+"""Decides whether first-party code can be analysed by clj-kondo once, or needs two passes.
 
-A macro can say in its metadata how clj-kondo is to read it (`:clj-kondo/lint-as` and the like).
-clj-kondo writes that down as it analyses the macro, and applies it from its next run on. To
-analyse everything twice for that is slow, and the files that hold such macros are few. So they
-are analysed first, by themselves, and then everything is, once.
+Background: a macro can carry clj-kondo configuration in its metadata, such as
+`:clj-kondo/lint-as`. clj-kondo finds that configuration while it analyses the macro's file, but
+only applies it from its next run on. The simple solution is to analyse all files twice.
 
-Both functions here go by the text, and are quick rather than exact:
+The faster solution is to analyse only the files that may contain such macros first, and then
+analyse all files once, with the configuration that the first step found. This module answers the
+two questions that this raises, by searching the text of the files:
 
-- A file that `may_configure_macros` misses costs time, and changes no finding: the analysis of
-  everything comes upon the configuration, which is then seen to be new, and is run again.
-- `needs_the_analysis_of_others` has to notice, for a no that should be a yes makes for wrong
-  findings. A yes too many costs time. So wherever the text leaves it open, it says yes.
+- `may_configure_macros`: does this file have to be part of the first step? A wrong "no" only
+  costs time. The configuration then turns up in the pass over all files, and that is repeated.
+- `needs_two_passes`: could a second pass over all files change the result for another reason? A
+  wrong "no" leads to wrong lint findings, and nothing would show it. So the answer is "no" only
+  for code that is clearly safe, and "yes" for everything else.
 """
 
 from __future__ import annotations
 
 import re
-from collections import defaultdict
-from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass
+from collections.abc import Iterable, Mapping
 
-# `#_:clj-kondo/ignore` and `#_{:clj-kondo/ignore [...]}` are about the form that comes next, and
-# what an `ns` form has is about the namespace. Neither is about a macro, and they are what most
-# files that name clj-kondo name it for.
+# `#_:clj-kondo/ignore` and `#_{:clj-kondo/ignore [...]}` apply to the next form, and configuration
+# in an `ns` form applies to that namespace. Neither configures a macro, and most files that
+# mention clj-kondo do so for one of these.
 _IGNORE_HINT = re.compile(rb"#_\s*(?::clj-kondo/ignore|\{\s*:clj-kondo/ignore[^{}]*\})")
 _NS_FORM = re.compile(rb"^\(ns\s.*?(?=^\(|\Z)", re.MULTILINE | re.DOTALL)
 
 _NOT_IN_SYMBOL = rb"\s\[\](){}\"'`~@^,;"
 _SYMBOL = re.compile(rb"[^" + _NOT_IN_SYMBOL + rb"]+")
-# `:refer :all`, and `use` as a function that is called or as a clause of `ns`.
-_REFERS_TO_ALL = re.compile(rb"(?:(:all|:use)|\(\s*+(?:clojure\.core/)?use)(?![^" + _NOT_IN_SYMBOL + rb"])")
-# What most tests have, and needs no closer look.
-_REFERS_TO_ALL_OF_CLOJURE_TEST = re.compile(rb"\[clojure\.test\s+:refer\s+:all\]")
-_REFER = re.compile(rb":refer(?![^" + _NOT_IN_SYMBOL + rb"])")
-_OPENING, _CLOSING = b"([{", b")]}"
+_SYMBOL_STARTS = rb"(?<![^" + _NOT_IN_SYMBOL + rb"])"
+_SYMBOL_ENDS = rb"(?![^" + _NOT_IN_SYMBOL + rb"])"
 _BRACKET = re.compile(rb"[()\[\]{}]")
-_DECLARES_NAMESPACE = re.compile(rb"\((?:clojure\.core/)?(?:in-)?ns\s+'?((?:#?\^(?:\{[^}]*\}|\S+)\s*)*)([^" + _NOT_IN_SYMBOL + rb"]+)")
+_OPENING = (b"(", b"[", b"{")
 
-# Strings and comments, and characters, of which one is `\\"`.
-_NOT_CODE = re.compile(rb"\"(?:[^\"\\]|\\.)*\"|;[^\n]*|\\.", re.DOTALL)
+# Strings, characters (one of which is `\\"`) and comments, and what is left of each: `""`, `\\` or a blank.
+_NOT_CODE = re.compile(rb"(\")[^\"\\]*+(?:\\.[^\"\\]*+)*+\"|(\\).|(?:;|#!)[^\n]*+", re.DOTALL)
+_IN_ITS_PLACE = rb"\1\1\2 "
 _METADATA = re.compile(rb"#?\^|#_")
-_BLANKS = re.compile(rb"\s*")
-# What a hook can put into the code it makes: a symbol that is quoted, by itself or in a list, or
-# that is written in a string. (A `'` at the end of a symbol is a part of it.)
-_QUOTE = re.compile(rb"(?<![^" + _NOT_IN_SYMBOL + rb"])['`]\s*|\(\s*(?:clojure\.core/)?quote\s+")
-_CALLED = re.compile(rb"\(\s*([^" + _NOT_IN_SYMBOL + rb"]+)")
-_SYMBOL_IN_STRING = re.compile(rb"\"\s*[`']?([^\s\"\\()\[\]{}]+)\s*\"")
-_CODE_IN_STRING = re.compile(rb"\"\s*[`'\[]*\(")
-_READS_CODE = (b"parse-string", b"parse-string-all", b"read-string")
-# In a list that is quoted, not only what is called: `'[def defn]` can be put together to calls later.
-_LIKE_A_DEFINITION = re.compile(rb"def(?!ault)|declare|intern|import-")
-# Of these it is known that they define nothing for other files to see. Anything else might.
-_DEFINES_NOTHING = frozenset(
-    b"_ & % . .. -> ->> = and apply assoc binding case comment comp concat cond cond-> cond->> condp conj constantly deref do doall "
-    b"doseq dosync dotimes doto fn fn* for future hash-map identity if if-let if-not if-some lazy-seq let let* letfn list locking "
-    b"loop map merge new nil not or partial quote recur reify set some-> some->> str throw true try catch finally false update var "
-    b"vec vector when when-first when-let when-not when-some while with-meta with-open with-redefs".split()
+_BLANKS = re.compile(rb"[\s,]*")
+
+# The symbol `use`, with or without a namespace alias. To search for the end of it first is much faster.
+_USE = _SYMBOL_STARTS + rb"(?:[^" + _NOT_IN_SYMBOL + rb"/:]+/)?use" + _SYMBOL_ENDS
+_END_OF_USE = re.compile(rb"use" + _SYMBOL_ENDS)
+_BRACKET_OR_END_OF_USE = re.compile(rb"[()\[\]{}]|use" + _SYMBOL_ENDS)
+_BEFORE_USE = re.compile(rb"(?:\A|[" + _NOT_IN_SYMBOL + rb"])((?:[^" + _NOT_IN_SYMBOL + rb"/:]+/)?)\Z")
+# What refers to all names of a namespace, other than `use` as a function.
+_REFERS_TO_ALL = re.compile(
+    rb":(?:refer|refer-macros|only)[\s,]+(?::all" + _SYMBOL_ENDS + rb"|#\?)"  # `:refer :all`, `:refer #?(:clj :all)`
+    rb"|[(\[][\s,]*:use" + _SYMBOL_ENDS
 )
-# What defines one name, the first symbol after it that is not metadata.
-_DEFINES_ONE = frozenset((b"def", b"defn", b"defn-", b"defmacro", b"defmulti", b"defmethod", b"defonce"))
-# `some.namespace/macro hook.namespace/function`, as under `:hooks`. In a lookahead, so that
-# every two symbols that follow one another are found.
-_HOOK = re.compile(rb"(?<![^\s{,])(?=([^\s{}\[\]()\",:/]+)/[^\s{}\[\]()\",]+[\s,]+([^\s{}\[\]()\",:/]+)/([^\s{}\[\]()\",]+))")
-# `{:pattern "..." :name some-group}`, as under `:ns-groups`. A hook can be on a macro of a group.
-_NAME_OF_GROUP = re.compile(rb":name\s+([^" + _NOT_IN_SYMBOL + rb"]+)")
+_MAX_ALIAS = 200  # characters before `use` to look for an alias in
+# clj-kondo expands these before it looks for calls: `(-> 'some.namespace use)`.
+_THREADS = (b"->", b"->>", b"doto")
+# The few ways to refer to all names that are known to be safe, unless the namespace is a first-party
+# one: `[clojure.test :refer :all]`, `[clojure.test :as t :refer :all]`, `(:use clojure.test)`.
+_CLOJURE_NAMESPACE = rb"(clojure\.[^" + _NOT_IN_SYMBOL + rb"/]+)"
+_REFERS_TO_ALL_OF_CLOJURE = re.compile(
+    rb"\[\s*" + _CLOJURE_NAMESPACE + rb"(?:\s+:as\s+[^" + _NOT_IN_SYMBOL + rb"]+)?\s+:refer\s+:all\s*\]"
+    rb"|\(\s*:use\s+(?:" + _CLOJURE_NAMESPACE + rb"|\[\s*" + _CLOJURE_NAMESPACE + rb"\s*\])\s*\)"
+)
+_DECLARES_CLOJURE_NAMESPACE = re.compile(rb"\(ns\s+" + _CLOJURE_NAMESPACE)
+_PATH_OF_CLOJURE_NAMESPACE = re.compile(r"(?:^|/)(?=(clojure/.*)\.[^./]+$)")
+# To skip most files quickly: a file without one of these cannot refer to all names of a namespace.
+# They begin with plain text, and not with a lookbehind, which Python searches for much faster.
+_MAY_REFER_TO_ALL = (re.compile(rb":all" + _SYMBOL_ENDS), _END_OF_USE, re.compile(rb"#\?"))
+
+# The code of a hook can build such a form out of parts, and can have them in strings.
+_PART_OF_REFERRING_TO_ALL = re.compile(_SYMBOL_STARTS + rb":(?:all|use)" + _SYMBOL_ENDS + rb"|" + _USE)
+_PART_IN_STRING = re.compile(rb":(?:all|use)" + _SYMBOL_ENDS + rb"|(?:\A\"|\()[\s,]*(?:[^" + _NOT_IN_SYMBOL + rb"/:]+/)?use" + _SYMBOL_ENDS)
+_HOOK_EXTENSIONS = (".clj_kondo", ".clj", ".cljc")
 
 
 def may_configure_macros(source: bytes) -> bool:
     """Whether a source file may have a macro, or a function, with configuration in its metadata."""
     return b"clj-kondo" in source and b"clj-kondo" in _NS_FORM.sub(b"", _IGNORE_HINT.sub(b"", source), count=1)
-
-
-def _code_of(source: bytes) -> bytes:
-    """A file with blanks for its strings, comments and characters: every position stays the same."""
-    return _NOT_CODE.sub(lambda match: b" " * len(match[0]), source)
-
-
-def _path_of(namespace: bytes) -> str:
-    return namespace.decode(errors="replace").replace("-", "_").replace(".", "/")
-
-
-def _with_enclosing_forms(code: bytes, matches: Iterable[re.Match[bytes]]) -> Iterator[tuple[re.Match[bytes], list[int]]]:
-    """Each match with where the forms around its end begin, the outermost first."""
-    around: list[int] = []
-    brackets = _BRACKET.finditer(code)
-    bracket = next(brackets, None)
-    for match in matches:
-        while bracket is not None and bracket.start() < match.end():
-            if bracket[0] in _OPENING:
-                around.append(bracket.start())
-            elif around:
-                around.pop()
-            bracket = next(brackets, None)
-        yield match, around
 
 
 def _end_of_form(code: bytes, start: int) -> int:
@@ -104,217 +85,139 @@ def _end_of_form(code: bytes, start: int) -> int:
     return len(code)
 
 
-def _first_symbol(code: bytes, start: int) -> bytes:
-    """The first symbol, keyword or the like in the form that begins here."""
-    first = _SYMBOL.search(code, start)
-    return first[0] if first else b""
+def _without_text(source: bytes) -> bytes:
+    """The source without comments, and without the content of strings and characters."""
+    return _NOT_CODE.sub(_IN_ITS_PLACE, source)
 
 
-def _namespaces_referred_to(source: bytes, prefixes: frozenset[bytes]) -> set[bytes]:
-    """The symbols of a file that may be a namespace of which it refers to all.
-
-    That is, everything in the forms that `:refer :all` and `use` are in: whatever else these
-    say, and however it is written. In a prefix list, `(app [macros :refer :all])`, the first part
-    of the name is in another form; `prefixes` are the first parts that are of interest.
-    """
-    source = _REFERS_TO_ALL_OF_CLOJURE_TEST.sub(b"", source)
-    if not _REFERS_TO_ALL.search(source):
-        return set()
-    code = _code_of(source)
-    found: set[bytes] = set()
-    seen: set[int] = set()
-    for match, around in _with_enclosing_forms(code, _REFERS_TO_ALL.finditer(code)):
-        inner = len(around) - 1
-        if match[1] == b":all":
-            # Out of `#?(:clj :all)` and `#?@(:clj [:refer :all])`, to the form that names a namespace.
-            while inner >= 0 and _first_symbol(code, around[inner]).startswith(b":"):
-                inner -= 1
-        if inner < 0 or around[inner] in seen:
-            continue
-        start = around[inner]
-        seen.add(start)
-        form = code[start : _end_of_form(code, start)]
-        if match[1] == b":all" and not _REFER.search(form):
-            continue
-        symbols = set(_SYMBOL.findall(form))
-        first_parts = {_first_symbol(code, outer) for outer in around[:inner]}
-        first_parts.update(_first_symbol(form, bracket.start()) for bracket in _BRACKET.finditer(form) if bracket[0] in _OPENING)
-        found |= symbols
-        found.update(b"%b.%b" % (first, symbol) for first in first_parts & prefixes for symbol in symbols)
-    return found
+def _end_of_next_form(code: bytes, position: int) -> int:
+    """Where the next form ends, in code that `_without_text` returned. It can have a prefix, as in `'x` or `#{x}`."""
+    forms = 1
+    while forms and position < len(code):
+        if blanks := _BLANKS.match(code, position):
+            position = blanks.end()
+        if prefix := _METADATA.match(code, position):
+            position = prefix.end()
+            forms += 1  # What the prefix applies to, and then the form itself.
+        elif code[position : position + 1] in _OPENING:
+            position = _end_of_form(code, position)
+            forms -= 1
+        elif code[position : position + 2] == b'""':
+            position += 2
+            forms -= 1
+        elif symbol := _SYMBOL.match(code, position):
+            position = symbol.end()
+            if not symbol[0].startswith(b"#") or symbol[0].startswith(b"##"):
+                forms -= 1  # Otherwise it is a part of what follows: `#{x}`, `#inst "2020"`.
+        elif code[position : position + 1] in (b"'", b"`", b"~", b"@"):
+            position += 1
+        else:
+            break  # A closing bracket: there is no form.
+    return position
 
 
-def _refers_to_all_of_first_party(sources: Mapping[str, bytes]) -> bool:
-    # clj-kondo does this for `.clj` files alone: those that refer, and those that are referred to.
-    clj_files = {path: source for path, source in sources.items() if path.endswith(".clj")}
-    # By what they declare, and by every end of their path: the root it starts from is not known here.
-    namespaces = {match[2] for source in clj_files.values() for match in _DECLARES_NAMESPACE.finditer(source)}
-    for path in clj_files:
-        parts = path.removesuffix(".clj").replace("_", "-").split("/")
-        namespaces.update(".".join(parts[start:]).encode() for start in range(max(1, len(parts) - 1)))
-    prefixes = frozenset(namespace[:dot] for namespace in namespaces for dot in range(len(namespace)) if namespace[dot : dot + 1] == b".")
-    return any(not namespaces.isdisjoint(_namespaces_referred_to(source, prefixes)) for source in clj_files.values())
-
-
-@dataclass(frozen=True)
-class _Form:
-    """A top-level form of a file with hooks."""
-
-    file: str  # Without extension
-    names: frozenset[bytes]  # What it may define, and more
-    symbols: frozenset[bytes]  # What it mentions, without namespace or alias
-    may_make_definitions: bool
-
-
-def _without_metadata(source: bytes) -> bytes:
-    """The code of a file with blanks for metadata (`^:private`, `^{...}`) and what `#_` discards, too."""
-    code = _code_of(source)
+def _without_metadata(code: bytes) -> bytes:
+    """Code that `_without_text` returned, without metadata and `#_` forms."""
     parts, position = [], 0
     for match in _METADATA.finditer(code):
-        if match.start() < position:
-            continue
-        # In the source, as `code` has blanks for a string, and then what follows is not metadata.
-        blanks = _BLANKS.match(source, match.end())
-        end = blanks.end() if blanks else match.end()
-        if code[end : end + 1] in (b"{", b"[", b"("):
-            end = _end_of_form(code, end)
-        elif symbol := _SYMBOL.match(code, end):
-            end = symbol.end()
-        parts += [code[position : match.start()], b" " * (end - match.start())]
-        position = end
+        if match.start() >= position:
+            parts += [code[position : match.start()], b" "]
+            position = _end_of_next_form(code, match.end())
     return b"".join((*parts, code[position:]))
 
 
-def _may_make_definitions(form: bytes, with_strings: bytes) -> bool:
-    """Whether the code that a function of a hook makes may define something."""
+def _without_safe_references(source: bytes, first_party: frozenset[bytes]) -> bytes:
+    """The source without the forms that refer to all of a namespace of Clojure, or of a Clojure library."""
 
-    def may_define(symbol: bytes) -> bool:
-        namespace, _, name = symbol.rpartition(b"/")
-        if symbol.startswith((b":", b"#", b"~")) or (not namespace and b"." in name.strip(b".")):
-            return False  # A keyword, a number and the like, or the name of a namespace or class.
-        if namespace.rpartition(b".")[2][:1].isupper():
-            return False  # A static method or field of a Java class.
-        return name not in _DEFINES_NOTHING or namespace not in (b"", b"clojure.core")
+    def replacement(match: re.Match[bytes]) -> bytes:
+        namespace = next(group for group in match.groups() if group)
+        # An empty form, so that a `#_` before it does not apply to the next one.
+        return match[0] if namespace in first_party else b"[]"
 
-    for quote in _QUOTE.finditer(form):
-        start = quote.end()
-        if form[start : start + 1] in (b"(", b"[", b"{", b"#"):
-            quoted = form[start : _end_of_form(form, start)]
-            if any(may_define(called) for called in _CALLED.findall(quoted)):
+    return _REFERS_TO_ALL_OF_CLOJURE.sub(replacement, source)
+
+
+def _calls_use(code: bytes) -> bool:
+    """Whether code calls `use`: as `(use ...)`, or by way of `(-> ... use)`."""
+    around: list[int] = []  # Where the forms begin that the current position is in.
+    for match in _BRACKET_OR_END_OF_USE.finditer(code):
+        if match[0] in _OPENING:
+            around.append(match.start())
+        elif match[0] != b"use":
+            if around:
+                around.pop()
+        elif around and code[around[-1] : around[-1] + 1] == b"(":
+            before = _BEFORE_USE.search(code, max(0, match.start() - _MAX_ALIAS), match.start())
+            first = _SYMBOL.search(code, around[-1])
+            if before is not None and first is not None and (first.start() == before.start(1) or first[0].endswith(_THREADS)):
                 return True
-            if any(_LIKE_A_DEFINITION.match(symbol.rpartition(b"/")[2]) for symbol in _SYMBOL.findall(quoted)):
-                return True
-        elif (symbol := _SYMBOL.match(form, start)) and may_define(symbol[0]):
-            return True
-    if any(b"def" in word or b"import" in word or word in (b"declare", b"intern") for word in _SYMBOL_IN_STRING.findall(with_strings)):
-        return True
-    return any(reads in form for reads in _READS_CODE) and _CODE_IN_STRING.search(with_strings) is not None
+    return False
 
 
-def _forms_of(file: str, source: bytes) -> Iterator[_Form]:
-    code = _without_metadata(source)
-    position = 0
-    while (opening := _BRACKET.search(code, position)) is not None:
-        start, position = opening.start(), _end_of_form(code, opening.start())
-        form = code[start:position]
-        symbols = _SYMBOL.findall(form)
-        if not symbols or symbols[0] in (b"ns", b"comment"):
-            continue
-        # The second symbol is the name, or all may be: of a protocol, of an implementation, of a
-        # definition inside something else.
-        names = symbols[1:2] if symbols[0].rpartition(b"/")[2] in _DEFINES_ONE else symbols
-        yield _Form(
-            file=file,
-            names=frozenset(name.rpartition(b"/")[2] for name in names),
-            symbols=frozenset(symbol.rpartition(b"/")[2] for symbol in symbols),
-            may_make_definitions=_may_make_definitions(form, source[start:position]),
-        )
-
-
-class _Hooks:
-    """The functions of the files with hooks, and which of them a function may call."""
-
-    def __init__(self, files: Mapping[str, bytes]) -> None:
-        self.files = files
-        self.forms = [form for file, source in files.items() for form in _forms_of(file, source)]
-        self.by_name: dict[bytes, list[_Form]] = defaultdict(list)
-        for form in self.forms:
-            for name in form.names:
-                self.by_name[name].append(form)
-        # The files whose functions one can call: its own, and those of the namespaces it names.
-        declared = {file: {match[2] for match in _DECLARES_NAMESPACE.finditer(_code_of(source))} for file, source in files.items()}
-        symbols = {file: set(_SYMBOL.findall(source)) for file, source in files.items()}
-
-        def names(file: str, namespace: bytes) -> bool:
-            # `hooks.common`, or `(hooks [common])`.
-            first, _, last = namespace.rpartition(b".")
-            return namespace in files[file] or {first, last} <= symbols[file]
-
-        self.can_call = {
-            file: {other for other in files if other == file or not declared[other] or any(names(file, name) for name in declared[other])}
-            for file in files
-        }
-
-    def defines_what_others_define(self, namespace: bytes, function: bytes) -> bool:
-        """Whether a hook asks for the analysis of a namespace and may make definitions.
-
-        Itself, or in anything that it calls, in its file or in one whose namespace that names. A
-        name alone tells what is called, be it a local one, so this finds too much and not too little.
-        """
-        own = [form for form in self.forms if f"/{form.file}".endswith(f"/{_path_of(namespace)}")]
-        pending = [form for form in own if function in form.names] or own
-        reached = set(pending)
-        while pending:
-            caller = pending.pop()
-            for name in caller.symbols:
-                for form in self.by_name.get(name, ()):
-                    if form not in reached and form.file in self.can_call[caller.file]:
-                        reached.add(form)
-                        pending.append(form)
-        return any(b"ns-analysis" in form.symbols for form in reached) and any(form.may_make_definitions for form in reached)
-
-
-def _uses_hook_that_defines_what_others_define(sources: Mapping[str, bytes], config: Mapping[str, bytes]) -> bool:
-    settings = [content for path, content in config.items() if path.endswith(".edn")]
-    if any(b"ns-analysis" in content for content in settings):
-        return True  # A hook written out in the configuration itself.
-    files = {path.rpartition(".")[0]: content for path, content in config.items() if not path.endswith(".edn")}
-    if not any(b"ns-analysis" in content for content in files.values()):
+def _source_needs_two_passes(source: bytes, first_party: frozenset[bytes]) -> bool:
+    # Each step takes longer than the one before, and few files get to the last one.
+    if not any(pattern.search(source) for pattern in _MAY_REFER_TO_ALL):
         return False
-    # A macro's metadata can hold any configuration, hooks included.
-    settings += [source for source in sources.values() if b"clj-kondo" in source and b":hooks" in source]
-    hooks = _Hooks(files)
-    settings = [_code_of(content) for content in settings]
-    configured = {pair for content in settings for pair in _HOOK.findall(content)}
-    if any(b"#:" in content for content in settings):
-        return True  # `#:some.namespace{macro hooks/function}`, which `_HOOK` does not read.
-    checked = {hook: hooks.defines_what_others_define(*hook) for hook in {(namespace, function) for _, namespace, function in configured}}
-    macro_namespaces = {macro for macro, namespace, function in configured if checked[namespace, function]}
-    groups = {name for content in settings if b":ns-groups" in content for name in _NAME_OF_GROUP.findall(content)}
-    if b"clojure.core" in macro_namespaces or macro_namespaces & groups:
-        # Every file uses what is in `clojure.core`, and none has to name it. What is in a group
-        # is for clj-kondo to say.
-        return True
-    # The last part of its name, for a prefix list has the first parts elsewhere.
-    last_parts = {namespace.rpartition(b".")[2] for namespace in macro_namespaces}
-    return any(part in source for source in sources.values() for part in last_parts)
+    code = _without_safe_references(_without_text(source), first_party)
+    if not any(pattern.search(code) for pattern in _MAY_REFER_TO_ALL):
+        return False
+    code = _without_metadata(code)
+    return _REFERS_TO_ALL.search(code) is not None or _calls_use(code)
 
 
-def needs_the_analysis_of_others(sources: Iterable[tuple[str, bytes]], config: Iterable[tuple[str, bytes]]) -> bool:
-    """Whether what clj-kondo makes of some file depends on its analysis of another first-party file.
+def _hook_needs_two_passes(source: bytes) -> bool:
+    return (
+        b"ns-analysis" in source
+        or _PART_OF_REFERRING_TO_ALL.search(_without_metadata(_without_safe_references(_without_text(source), frozenset()))) is not None
+        or _strings_need_two_passes(source)
+    )
 
-    As it analyses a file, clj-kondo looks at that of others in two places only, and finds there
-    what an earlier run left:
 
-    - for `:refer :all` and `:use`, to know which names they bring. Without that it takes any
-      name that it does not know for one of the first namespace referred to in this way, often
-      `clojure.test`, and so does not see what a macro of the second defines;
-    - for a hook that asks for it, with `ns-analysis`. Most that do only report something, and do
-      that when files are linted. It matters here for a hook that makes definitions of what it
-      learns, as for a macro that exports again what another namespace defines.
+def _strings_need_two_passes(source: bytes) -> bool:
+    return any(text[0].startswith(b'"') and _PART_IN_STRING.search(text[0]) for text in _NOT_CODE.finditer(source))
 
-    `sources` are the first-party files and `config` those of clj-kondo's configuration, each as
-    path and content.
+
+def _hooks_need_two_passes(sources: Mapping[str, bytes], config: Mapping[str, bytes]) -> bool:
+    for path, content in config.items():
+        if path.endswith(_HOOK_EXTENSIONS) and _hook_needs_two_passes(content):
+            return True
+        # A hook can be written as a string in the configuration.
+        if path.endswith(".edn") and (b"ns-analysis" in content or _strings_need_two_passes(content)):
+            return True
+    # So can one in the metadata of a macro, and newer versions of clj-kondo can use the macro itself.
+    return any(
+        b"clj-kondo" in source and (b"macroexpand-hook" in source or (b":hooks" in source and _hook_needs_two_passes(source)))
+        for source in sources.values()
+    )
+
+
+def needs_two_passes(sources: Iterable[tuple[str, bytes]], config: Iterable[tuple[str, bytes]], *, check_hooks: bool) -> bool:
+    """Whether the analysis of a file may depend on that of another first-party file.
+
+    If so, all files have to be analysed twice, so that the second pass has the results of the
+    first. clj-kondo looks up another file's analysis in two cases:
+
+    - For `:refer :all` and `use` in a `.clj` file, to find out which names they bring in.
+    - For a hook that calls `ns-analysis`. Such a hook can generate definitions from what it finds.
+      A hook can also generate a `:refer :all`.
+
+    Many hooks that call `ns-analysis` only report findings, which one pass is enough for. That is
+    hard to tell from their code, so it is not attempted. With `check_hooks=False`, hooks are taken
+    to be of that kind.
+
+    `sources` are the first-party files and `config` the files of clj-kondo's configuration, as
+    pairs of path and content.
     """
-    by_path = dict(sources)
-    return _refers_to_all_of_first_party(by_path) or _uses_hook_that_defines_what_others_define(by_path, dict(config))
+    by_path, config_by_path = dict(sources), dict(config)
+    if any(b"clojure.core/use" in content for content in config_by_path.values()):
+        return True  # `:lint-as {some/macro clojure.core/use}`
+    if any(b"clj-kondo" in source and b"clojure.core/use" in source for source in by_path.values()):
+        return True  # The same, in the metadata of a macro
+    # clj-kondo looks up the names only from and in files that are not `.cljc` or `.cljs`.
+    clj_files = {path: source for path, source in by_path.items() if not path.endswith((".cljc", ".cljs"))}
+    first_party = frozenset(
+        match[1].replace("_", "-").replace("/", ".").encode() for path in clj_files for match in _PATH_OF_CLOJURE_NAMESPACE.finditer(path)
+    ).union(match[1] for source in clj_files.values() for match in _DECLARES_CLOJURE_NAMESPACE.finditer(source))
+    if any(_source_needs_two_passes(source, first_party) for source in clj_files.values()):
+        return True
+    return check_hooks and _hooks_need_two_passes(by_path, config_by_path)
