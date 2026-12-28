@@ -618,12 +618,16 @@ def test_library_that_changes_another_with_classes_in_its_jar(rule_runner: RuleR
 
 def test_library_that_changes_another_in_other_ways(rule_runner: RuleRunner, caplog) -> None:
     """Also if what makes the change is source for another reason, so that there is no second class of one name."""
-    original = "(ns {0}.orig)\n(def ^:const c :original)\n(defn f [] :original)\n(defmacro m [] (f))\n(defn g [] [c (m)])\n"
-    user = "(ns {0}.user (:require [{0}.orig :as orig]))\n(defn all [] [orig/c (orig/m)])\n"
+    original = "(ns {0}.orig)\n(def ^:const c :original)\n(defn f [] :original)\n(defmacro m [] (f))\n(defprotocol P (p [_]))\n"
+    user = (
+        "(ns {0}.user (:require [{0}.orig :as orig]))\n(defrecord R [] orig/P (p [_] :p))\n"
+        "(defn all [] [orig/c (orig/m) (first (mapv orig/p [(->R)]))])\n"
+    )
     macro = "(in-ns '{0}.orig)\n(defmacro m [] :patched)\n"
     changes = {
         "constant": "(in-ns '{0}.orig)\n(def ^:const c :patched)\n",
         "altered": "(alter-var-root #'{0}.orig/m (fn [_] (fn [_ _] :patched)))\n",
+        "protocol": "(in-ns '{0}.orig)\n(defprotocol P (p [_]) (other [_]))\n",
         "excluded": macro,
         "broken": macro + _THROWS_WHEN_COMPILED,
     }
@@ -651,9 +655,11 @@ def test_library_that_changes_another_in_other_ways(rule_runner: RuleRunner, cap
         (deftest works (is (= [:classes :patched] [(loaded-from orig/g) (orig/g)])))
         """
     )
-    patched = "[[:patched :original] [:original :patched] [:original :patched] [:original :patched]]"
+    changed = {"constant": "[:patched :original :p]", "protocol": "[:original :original :p]"}
+    patched = f"[{' '.join(changed.get(name, '[:original :patched :p]') for name in changes)}]"
+    unchanged = f"(repeat {len(changes)} [:original :original :p])"
     tests = {
-        "orig_test.clj": f"(ns orig-test {ns} {users}))\n(deftest works (is (= (repeat 4 [:original :original]) {all_of})))\n",
+        "orig_test.clj": f"(ns orig-test {ns} {users}))\n(deftest works (is (= {unchanged} {all_of})))\n",
         "patch_test.clj": f"(ns patch-test {ns} {patches} {users}))\n(deftest works (is (= {patched} {all_of})))\n",
         "function_test.clj": function,
     }
@@ -702,7 +708,8 @@ def test_library_that_turns_assertions_off(rule_runner: RuleRunner, caplog) -> N
             "aa/impl.clj": f"(ns aa.impl)\n{f}",
         },
         "bb": {"bb/core.clj": f"(ns bb.core)\n{f}"},
-        "cc": {"cc/core.clj": "(ns cc.core (:require [aa.core] [bb.core :as bb]))\n(defn g [] (bb/f nil))\n"},
+        "cc": {"cc/core.clj": "(ns cc.core (:require [aa.core] [dd.core] [bb.core :as bb]))\n(defn g [] (bb/f nil))\n"},
+        "dd": {"dd/core.clj": "(ns dd.core)\n(set! *assert* false)\n"},
     }
     aa = """\
         (ns aa-test (:require [clojure.test :refer [deftest is]] [aa.core :as aa] [aa.impl :as impl]))
@@ -722,16 +729,12 @@ def test_library_that_turns_assertions_off(rule_runner: RuleRunner, caplog) -> N
         (ns third-test (:require [clojure.test :refer [deftest is]] [cc.core :as cc]))
         (deftest works (is (nil? (cc/g))))
         """
-    tests = {"aa_test.clj": aa, "bb_test.clj": bb, "both_test.clj": both}
-    uses = {"bb_test.clj": ["bb"]}
-    _write(rule_runner, {name: libraries[name] for name in ("aa", "bb")}, {name: dedent(test) for name, test in tests.items()}, uses=uses)
-    for name in ("aa_test", "bb_test", "both_test"):
-        _run(rule_runner, name)
-    # Now `bb` is source, as it was compiled after `aa`.
-    bb = bb.replace("(is (= :classes (loaded-from bb/f)))", "")
-    _write(rule_runner, libraries, {"third_test.clj": dedent(third), "bb_test.clj": dedent(bb)}, uses=uses)
-    for name in ("third_test", "bb_test"):
-        _run(rule_runner, name)
+    tests = {"aa_test.clj": aa, "bb_test.clj": bb, "both_test.clj": both, "third_test.clj": third}
+    _write(rule_runner, libraries, {name: dedent(test) for name, test in tests.items()}, uses={"bb_test.clj": ["bb"]})
+    for name in tests:
+        _run(rule_runner, name.removesuffix(".clj"))
+    # Not `cc`, which only requires one that does.
+    assert _precompile(rule_runner).turn_assertions_off == ("com.example_aa_1.0.jar", "com.example_dd_1.0.jar")
     assert not _warnings(caplog)
 
 

@@ -17,8 +17,8 @@ What stays as source:
 - one that needs a namespace or a class that no library of the resolve has;
 - one that several JARs have, with files that differ;
 - one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
-- one that turns assertions off, and what it loads after that (a test that has such a library on its classpath is given
-  no classes at all, because assertions then stay off for whatever it loads next);
+- one that turns assertions off (a test that has such a library on its classpath is given no classes at all, because
+  assertions then stay off for whatever it loads next);
 - every namespace that needs one of these. Classes are loaded by the JVM's class loader, and what
   Clojure compiles as it runs by a child of that one: compiled code cannot see a protocol, record
   or type that is still source (https://clojure.atlassian.net/browse/CLJ-1544).
@@ -329,7 +329,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
 
           load-file-of clojure.core/load
           ;; A file can turn assertions off, and Clojure then leaves them off for whatever is loaded next.
-          ;; What that is depends on the test, so neither that file nor those are compiled.
+          ;; What that is depends on the test. So here each namespace begins with them as they are at first, and a
+          ;; test that has such a file on its classpath is given no classes.
           assertions? *assert*
           ;; How often one failed, and not which: where many require one that fails, each has to see it.
           failures (atom 0)
@@ -356,30 +357,33 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                                 (boolean (some (complement leads-to-n?) (needed n)))))
           ;; A macro, an inlined function and a constant end up in what is compiled. So if a namespace gets another one from
           ;; elsewhere, whatever was compiled with either is right for some tests only. So too if it gets a function whose
-          ;; class has the name of the one before. Any other function is looked up as the code runs, and can be replaced.
+          ;; class has the name of the one before, or a protocol with another interface. Any other function is looked up as the
+          ;; code runs, and can be replaced.
           changed (atom #{})
           watch (fn [n]
                   (doseq [^clojure.lang.Var v (some-> (find-ns (symbol (str/replace n "_" "-"))) ns-interns vals)
                           :when (and (var? v) (.hasRoot v))
-                          :let [{:keys [macro inline const]} (meta v)]
-                          :when (or const (fn? (.getRawRoot v)))]
+                          :let [{:keys [macro inline const]} (meta v)
+                                protocol (fn [x] (when (map? x) (:on-interface x)))]
+                          :when (or const (fn? (.getRawRoot v)) (protocol (.getRawRoot v)))]
                     (add-watch v ::changed
                                (fn [_ _ before after]
                                  (let [by (.get ^ThreadLocal current)
                                        [old new] (map class [before after])]
                                    (when (and (not= by n)
-                                              (or const (not= old new))
-                                              (or const macro inline (= (some-> ^Class old .getName) (some-> ^Class new .getName))))
+                                              (cond const true
+                                                    (protocol before) (not= (protocol before) (protocol after))
+                                                    (= old new) false
+                                                    :else (or macro inline
+                                                              (= (some-> ^Class old .getName) (some-> ^Class new .getName)))))
                                      (swap! changed into (remove nil? [n by]))))))))
           load-one
           (fn [^String path n]
             (let [by (.get ^ThreadLocal current)
                   number (when counter (.get counter))
-                  assertions-before *assert*
                   why (cond (left-as-source? n) "excluded"
                             (nil? (some-> (source-of n) jar-of)) "it is not in a JAR"
-                            (unlike? n) "several JARs of the resolve have it, and they differ"
-                            (not= *assert* assertions?) "what was loaded before it turned assertions off")
+                            (unlike? n) "several JARs of the resolve have it, and they differ")
                   ;; Loaded once more, with `:reload`. Its code can be other code the second time, and classes are
                   ;; loaded only once, so that no classes do what the source does.
                   again? (some? (:dir (@known n)))
@@ -394,6 +398,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                               (when (and counter (not (take-overrun r)) compile?)
                                 (throw (Exception. "it makes so many names that some may be those of another namespace")))))]
               (needs n)
+              (when (and by (not= *assert* assertions?)) (swap! known assoc-in [by :turns-assertions-off] true))
+              (push-thread-bindings {#'*assert* assertions?})
               (when-not again? (swap! known assoc n {:order (count @known) :jar (some-> (source-of n) jar-of)}))
               (.set ^ThreadLocal current n)
               (try
@@ -428,8 +434,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                     (when (or (lacks-another? thrown) (lacks-failed? cause)) (swap! known assoc-in [n :set-aside] true)))
                   (throw thrown))
                 (finally
-                  (when (and (= assertions-before assertions?) (not= *assert* assertions?))
-                    (swap! known assoc-in [n :turns-assertions-off] true))
+                  (when (not= *assert* assertions?) (swap! known assoc-in [n :turns-assertions-off] true))
+                  (pop-thread-bindings)
                   (.set ^ThreadLocal current by)
                   (when counter (.set counter number))))))]
 
