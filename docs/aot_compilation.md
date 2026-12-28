@@ -45,12 +45,14 @@ pants run path/to:my-app -- --port 8080
 - The application runs in the build root, with your environment variables, and its exit code is
   that of `pants run`. The exceptions are `COURSIER_CACHE`, `COURSIER_ARCHIVE_CACHE` and
   `COURSIER_JVM_CACHE`: Pants sets these to find the JDK, and the application gets the same values.
+  With `--no-pantsd`, it runs in the directory that you call Pants from.
 - The JVM gets the options of `[jvm].global_options`, which cannot hold `-Xmx`. Pants sets no
   limit to its heap. To set one, or for options of a single run, use the variable that the JVM
   itself reads: `JAVA_TOOL_OPTIONS="-Xmx4g" pants run path/to:my-app`.
 - With `restartable=True` on the target, `pants run` stops the application and starts it again
-  when its code changes. Without it the application is left to run; `pants --loop run` then runs
-  it again after it has ended.
+  when its code changes. A change that does not compile ends the run; with `pants --loop run`,
+  Pants waits for the next change instead. Without `restartable` the application is left to run,
+  and `pants --loop run` runs it again after it has ended.
 - What the target leaves out of the JAR with `provided` is not there when it is run like this
   either. An application that needs it to start fails with a `ClassNotFoundException` or a
   `NoClassDefFoundError`, or for a Clojure namespace with "Could not locate".
