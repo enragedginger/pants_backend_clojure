@@ -17,7 +17,8 @@ What stays as source:
 - one that needs a namespace or a class that no library of the resolve has;
 - one that several JARs have, with files that differ;
 - one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
-- one that turns assertions off, and what it loads after that;
+- one that turns assertions off, and what it loads after that (a test that has such a library on its classpath is given
+  no classes at all, because assertions then stay off for whatever it loads next);
 - every namespace that needs one of these. Classes are loaded by the JVM's class loader, and what
   Clojure compiles as it runs by a child of that one: compiled code cannot see a protocol, record
   or type that is still source (https://clojure.atlassian.net/browse/CLJ-1544).
@@ -353,10 +354,28 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                                                           (seen at) (recur more seen)
                                                           :else (recur (concat (needed at) more) (conj seen at)))))]
                                 (boolean (some (complement leads-to-n?) (needed n)))))
+          ;; A macro, an inlined function and a constant end up in what is compiled. So if a namespace gets another one from
+          ;; elsewhere, whatever was compiled with either is right for some tests only. So too if it gets a function whose
+          ;; class has the name of the one before. Any other function is looked up as the code runs, and can be replaced.
+          changed (atom #{})
+          watch (fn [n]
+                  (doseq [^clojure.lang.Var v (some-> (find-ns (symbol (str/replace n "_" "-"))) ns-interns vals)
+                          :when (and (var? v) (.hasRoot v))
+                          :let [{:keys [macro inline const]} (meta v)]
+                          :when (or const (fn? (.getRawRoot v)))]
+                    (add-watch v ::changed
+                               (fn [_ _ before after]
+                                 (let [by (.get ^ThreadLocal current)
+                                       [old new] (map class [before after])]
+                                   (when (and (not= by n)
+                                              (or const (not= old new))
+                                              (or const macro inline (= (some-> ^Class old .getName) (some-> ^Class new .getName))))
+                                     (swap! changed into (remove nil? [n by]))))))))
           load-one
           (fn [^String path n]
             (let [by (.get ^ThreadLocal current)
                   number (when counter (.get counter))
+                  assertions-before *assert*
                   why (cond (left-as-source? n) "excluded"
                             (nil? (some-> (source-of n) jar-of)) "it is not in a JAR"
                             (unlike? n) "several JARs of the resolve have it, and they differ"
@@ -397,6 +416,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                         (when (or (< failures-before @failures) (lacks-failed? (root-cause thrown))) (throw thrown))
                         (when fresh? (remove-ns (symbol (str/replace n "_" "-"))))
                         (loading false)))))
+                (watch n)
                 (catch Throwable thrown
                   (swap! failures inc)
                   (let [cause (root-cause thrown)]
@@ -408,6 +428,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                     (when (or (lacks-another? thrown) (lacks-failed? cause)) (swap! known assoc-in [n :set-aside] true)))
                   (throw thrown))
                 (finally
+                  (when (and (= assertions-before assertions?) (not= *assert* assertions?))
+                    (swap! known assoc-in [n :turns-assertions-off] true))
                   (.set ^ThreadLocal current by)
                   (when counter (.set counter number))))))]
 
@@ -463,7 +485,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
             there? (fn [entry owner by]
                      (when-let [there (io/resource entry)]
                        (or (:shipped (@known owner)) (not= (jar-of there) (:jar (@known (first by)))))))
-            twice (concat (for [[n {:keys [dir]}] @known :when (and dir (@overwritten (str dir)))] n)
+            twice (concat (filter @known @changed)
+                          (for [[n {:keys [dir]}] @known :when (and dir (@overwritten (str dir)))] n)
                           (for [[entry by] made-by
                                 :let [owner (owner-of entry)]
                                 :when (and (some #(not= owner %) by) (or (next by) (there? entry owner by)))
@@ -509,6 +532,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                                      (for [[n {:keys [source set-aside]}] known
                                            :when (and source (not set-aside) (not (fault-of-another? known n)))]
                                        [n source]))
+                       :assertions-off (into (sorted-set) (keep :jar) (filter :turns-assertions-off (vals known)))
                        ;; Every one that was not compiled, those that are not at fault as well.
                        :not-compiled (into (sorted-map)
                                            (for [n (into (set (keys known)) (mapcat :needs) (vals known))
@@ -520,7 +544,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
     ;; the classes of each JAR in a JAR of the same name; out-dir/precompiled.json says which other
     ;; JARs each needs, and which namespaces had to stay as source.
     "check"
-    (let [{:keys [compiled failed not-compiled]} (read-string (slurp (io/file in-dir "compiled.edn")))
+    (let [{:keys [compiled failed not-compiled assertions-off]} (read-string (slurp (io/file in-dir "compiled.edn")))
           printed (java.io.StringWriter.)
           broken (binding [*out* printed *err* printed]
                    (into (sorted-map)
@@ -551,6 +575,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                               "jars" (into (sorted-map) (for [[name namespaces] by-jar]
                                                           [name (disj (into (sorted-set) (mapcat #(:jars (compiled %))) namespaces)
                                                                       name)]))
+                              "assertions_off" assertions-off
                               "failed" (merge failed roots)
                               "from_source" (into not-compiled
                                                   (for [n (keys compiled)
@@ -592,6 +617,8 @@ class PrecompiledLibraries:
     """The libraries of a resolve that are compiled, by the name of the library's JAR."""
 
     libraries: FrozenDict[str, PrecompiledLibrary]
+    # The JARs with a namespace that turns assertions off. They stay off for what a test loads after it.
+    turn_assertions_off: tuple[str, ...] = ()
 
     def for_classpath(self, jars: Iterable[str]) -> dict[str, Digest]:
         """Those that can be used on a classpath with these JARs, by the name of the library's JAR.
@@ -600,6 +627,8 @@ class PrecompiledLibraries:
         compiled against, and so is every library that needs it.
         """
         on_classpath = {os.path.basename(jar) for jar in jars}
+        if not on_classpath.isdisjoint(self.turn_assertions_off):
+            return {}
         usable = {jar for jar in self.libraries if jar in on_classpath}
         while True:
             left_as_source = {
@@ -789,7 +818,8 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
     return PrecompiledLibraries(
         FrozenDict(
             {jar: PrecompiledLibrary(digest, tuple(needs)) for (jar, needs), digest in zip(report["jars"].items(), digests, strict=True)}
-        )
+        ),
+        tuple(report["assertions_off"]),
     )
 
 

@@ -616,6 +616,57 @@ def test_library_that_changes_another_with_classes_in_its_jar(rule_runner: RuleR
     assert not _warnings(caplog)
 
 
+def test_library_that_changes_another_in_other_ways(rule_runner: RuleRunner, caplog) -> None:
+    """Also if what makes the change is source for another reason, so that there is no second class of one name."""
+    original = "(ns {0}.orig)\n(def ^:const c :original)\n(defn f [] :original)\n(defmacro m [] (f))\n(defn g [] [c (m)])\n"
+    user = "(ns {0}.user (:require [{0}.orig :as orig]))\n(defn all [] [orig/c (orig/m)])\n"
+    macro = "(in-ns '{0}.orig)\n(defmacro m [] :patched)\n"
+    changes = {
+        "constant": "(in-ns '{0}.orig)\n(def ^:const c :patched)\n",
+        "altered": "(alter-var-root #'{0}.orig/m (fn [_] (fn [_ _] :patched)))\n",
+        "excluded": macro,
+        "broken": macro + _THROWS_WHEN_COMPILED,
+    }
+    libraries = {}
+    for name, change in changes.items():
+        # The change is compiled last in one of them, and otherwise before what uses it.
+        patch = f"{name}.{'z' if name == 'excluded' else 'a'}-patch"
+        sources = {f"{name}/orig.clj": original, f"{name}/user.clj": user}
+        sources[f"{patch.replace('.', '/').replace('-', '_')}.clj"] = f"(ns {patch} (:require [{name}.orig]))\n{change}"
+        libraries[name] = {path: source.replace("{0}", name) for path, source in sources.items()}
+    patches = " ".join(f"[{name}.{'z' if name == 'excluded' else 'a'}-patch]" for name in changes)
+    users = " ".join(f"[{name}.user]" for name in changes)
+    ns = "(:require [clojure.test :refer [deftest is]]"
+    all_of = f"[{' '.join(f'({name}.user/all)' for name in changes)}]"
+    # A function that is replaced is no reason to leave anything as source.
+    libraries["function"] = {
+        "function/orig.clj": "(ns function.orig)\n(defn f [] :original)\n(defn g [] (f))\n",
+        "function/patch.clj": "(ns function.patch (:require [function.orig :as orig]))\n"
+        "(alter-var-root #'orig/f (constantly (fn [] :patched)))\n",
+    }
+    function = dedent(
+        f"""\
+        (ns function-test (:require [clojure.test :refer [deftest is]] [function.patch] [function.orig :as orig]))
+        {_LOADED_FROM.replace(chr(10), " ")}
+        (deftest works (is (= [:classes :patched] [(loaded-from orig/g) (orig/g)])))
+        """
+    )
+    patched = "[[:patched :original] [:original :patched] [:original :patched] [:original :patched]]"
+    tests = {
+        "orig_test.clj": f"(ns orig-test {ns} {users}))\n(deftest works (is (= (repeat 4 [:original :original]) {all_of})))\n",
+        "patch_test.clj": f"(ns patch-test {ns} {patches} {users}))\n(deftest works (is (= {patched} {all_of})))\n",
+        "function_test.clj": function,
+    }
+    _write(rule_runner, libraries, tests)
+    exclude = "--clojure-test-runner-precompile-exclude=excluded.z-patch"
+    _run(rule_runner, "orig_test", exclude)
+    _run(rule_runner, "patch_test", exclude)
+    _run(rule_runner, "function_test", exclude)
+    [warning] = set(_warnings(caplog))
+    assert "broken.a_patch: java.lang.Exception: not ahead of time" in warning
+    assert "broken.orig" not in warning
+
+
 def test_library_that_two_others_change_and_that_cannot_be_compiled(rule_runner: RuleRunner, caplog) -> None:
     """It stays as source for both reasons, and the warning is still there."""
     libraries = {
@@ -651,6 +702,7 @@ def test_library_that_turns_assertions_off(rule_runner: RuleRunner, caplog) -> N
             "aa/impl.clj": f"(ns aa.impl)\n{f}",
         },
         "bb": {"bb/core.clj": f"(ns bb.core)\n{f}"},
+        "cc": {"cc/core.clj": "(ns cc.core (:require [aa.core] [bb.core :as bb]))\n(defn g [] (bb/f nil))\n"},
     }
     aa = """\
         (ns aa-test (:require [clojure.test :refer [deftest is]] [aa.core :as aa] [aa.impl :as impl]))
@@ -661,9 +713,25 @@ def test_library_that_turns_assertions_off(rule_runner: RuleRunner, caplog) -> N
         {_LOADED_FROM.replace(chr(10), " ")}
         (deftest works (is (= :classes (loaded-from bb/f))) (is (thrown? AssertionError (bb/f nil))))
         """
-    _write(rule_runner, libraries, {"aa_test.clj": dedent(aa), "bb_test.clj": dedent(bb)})
-    _run(rule_runner, "aa_test")
-    _run(rule_runner, "bb_test")
+    # What comes after it in the test itself, or in a library that needs both.
+    both = """\
+        (ns both-test (:require [clojure.test :refer [deftest is]] [aa.core] [bb.core :as bb]))
+        (deftest works (is (nil? (bb/f nil))))
+        """
+    third = """\
+        (ns third-test (:require [clojure.test :refer [deftest is]] [cc.core :as cc]))
+        (deftest works (is (nil? (cc/g))))
+        """
+    tests = {"aa_test.clj": aa, "bb_test.clj": bb, "both_test.clj": both}
+    uses = {"bb_test.clj": ["bb"]}
+    _write(rule_runner, {name: libraries[name] for name in ("aa", "bb")}, {name: dedent(test) for name, test in tests.items()}, uses=uses)
+    for name in ("aa_test", "bb_test", "both_test"):
+        _run(rule_runner, name)
+    # Now `bb` is source, as it was compiled after `aa`.
+    bb = bb.replace("(is (= :classes (loaded-from bb/f)))", "")
+    _write(rule_runner, libraries, {"third_test.clj": dedent(third), "bb_test.clj": dedent(bb)}, uses=uses)
+    for name in ("third_test", "bb_test"):
+        _run(rule_runner, name)
     assert not _warnings(caplog)
 
 

@@ -268,7 +268,8 @@ Your own code is not compiled ahead, and these libraries are loaded from source 
 - One that another library loads more than once, with `:reload`.
 - One that defines a function or type a second time. If a library changes one of another library,
   both are loaded from source.
-- One that turns assertions off with `(set! *assert* false)`, and what is loaded after it.
+- One that turns assertions off with `(set! *assert* false)`. A test that has it on its classpath
+  loads all libraries from source, because assertions stay off for whatever is loaded next.
 - One that you name in `precompile_exclude`.
 - Every library namespace that requires one of these: compiled code cannot see a protocol, record
   or type that is loaded from source
