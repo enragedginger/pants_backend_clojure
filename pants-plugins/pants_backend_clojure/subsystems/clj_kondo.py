@@ -49,11 +49,24 @@ class CljKondo(ExternalTool):
             "directories in the repository that `:config-paths` in its `config.edn` names. Where a "
             "library's configuration is committed, that copy is used and not the one the "
             "library ships.\n\n"
-            "Note: You must tell Pants to include the `.clj-kondo` directory by "
-            'adding `"!/.clj-kondo/"` to `[GLOBAL].pants_ignore.add` in your '
+            "Note: You must tell Pants to include `.clj-kondo` directories by "
+            'adding `"!.clj-kondo/"` to `[GLOBAL].pants_ignore.add` in your '
             "`pants.toml`, since Pants ignores dotfile directories by default. Until you do, "
             "your own configuration is not seen, and linting runs with clj-kondo's defaults "
             "and with what the libraries ship."
+        ),
+    )
+
+    nearest_config = BoolOption(
+        default=True,
+        help=(
+            "If true, each file is linted with the nearest `.clj-kondo/config.edn` above it, so that a "
+            "module can have a configuration of its own. The configurations further up do not count for "
+            "it. To share one, name its directory in `:config-paths`. If false, all files are linted with "
+            "the configuration at the root of the repository.\n\n"
+            'Pants only sees the configuration of modules if `[GLOBAL].pants_ignore.add` has `"!.clj-kondo/"`. '
+            'With `"!/.clj-kondo/"`, it only sees that of the root.\n\n'
+            "Has no effect if `config_discovery` is false, or if `args` has `--config-dir`."
         ),
     )
 
@@ -114,6 +127,11 @@ class CljKondo(ExternalTool):
             "Clojure's own (`clojure.*`). There are always two passes then."
         ),
     )
+
+    @property
+    def uses_nearest_config(self) -> bool:
+        config_dir_is_given = any(arg.split("=")[0] == "--config-dir" for arg in self.args)
+        return self.config_discovery and self.nearest_config and not config_dir_is_given
 
     def generate_url(self, plat: Platform) -> str:
         """Generate download URL for clj-kondo binary."""

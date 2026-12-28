@@ -68,7 +68,7 @@ _MAY_REFER_TO_ALL = (re.compile(rb":all" + _SYMBOL_ENDS), _END_OF_USE, re.compil
 # The code of a hook can build such a form out of parts, and can have them in strings.
 _PART_OF_REFERRING_TO_ALL = re.compile(_SYMBOL_STARTS + rb":(?:all|use)" + _SYMBOL_ENDS + rb"|" + _USE)
 _PART_IN_STRING = re.compile(rb":(?:all|use)" + _SYMBOL_ENDS + rb"|(?:\A\"|\()[\s,]*(?:[^" + _NOT_IN_SYMBOL + rb"/:]+/)?use" + _SYMBOL_ENDS)
-_HOOK_EXTENSIONS = (".clj_kondo", ".clj", ".cljc")
+HOOK_EXTENSIONS = (".clj_kondo", ".clj", ".cljc")
 
 
 def may_configure_macros(source: bytes) -> bool:
@@ -179,7 +179,7 @@ def _strings_need_two_passes(source: bytes) -> bool:
 
 def _hooks_need_two_passes(sources: Mapping[str, bytes], config: Mapping[str, bytes]) -> bool:
     for path, content in config.items():
-        if path.endswith(_HOOK_EXTENSIONS) and _hook_needs_two_passes(content):
+        if path.endswith(HOOK_EXTENSIONS) and _hook_needs_two_passes(content):
             return True
         # A hook can be written as a string in the configuration.
         if path.endswith(".edn") and (b"ns-analysis" in content or _strings_need_two_passes(content)):
