@@ -7,7 +7,6 @@ from pants_backend_clojure import (
     clojure_symbol_mapping,
     compile_clj,
     dependency_inference,
-    git_dependencies,
     namespace_analysis,
     provided_dependencies,
     tools_build_uberjar,
@@ -15,7 +14,6 @@ from pants_backend_clojure import (
 from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
 from pants_backend_clojure.goals import (
     check,
-    fetch_git_deps,
     fmt,
     generate_deps,
     lint,
@@ -23,6 +21,7 @@ from pants_backend_clojure.goals import (
     repl,
     test,
 )
+from pants_backend_clojure.goals.fetch_git_deps import rules as fetch_git_deps_rules
 from pants_backend_clojure.subsystems import tools_build
 from pants_backend_clojure.target_types import (
     ClojureDeployJarTarget,
@@ -64,8 +63,6 @@ def rules():
         *repl.rules(),
         *dependency_inference.rules(),
         *generate_deps.rules(),
-        *git_dependencies.rules(),
-        *fetch_git_deps.rules(),
         *check.rules(),
         *clojure_symbol_mapping.rules(),
         *namespace_analysis.rules(),
@@ -73,6 +70,7 @@ def rules():
         *tools_build_uberjar.rules(),
         *jvm_common.rules(),
         *artifact_mapper.rules(),
+        *fetch_git_deps_rules(),
     ]
 
 

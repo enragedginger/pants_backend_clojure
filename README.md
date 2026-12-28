@@ -359,32 +359,6 @@ In a report:
 
 What `pants test` prints, and how it exits, is the same with reports on or off.
 
-### `clojure_deploy_jar`
-
-An executable uberjar with AOT compilation.
-
-```python
-clojure_deploy_jar(
-    name="deploy",
-    main="myapp.core",  # Namespace with -main and (:gen-class)
-    dependencies=[":lib", "//:clojure"],
-    provided=[":servlet-api"],  # Excluded from JAR
-)
-```
-
-The main namespace must include `(:gen-class)` and define a `-main` function:
-
-```clojure
-(ns myapp.core
-  (:gen-class))
-
-(defn -main [& args]
-  (println "Hello, World!"))
-```
-
-The JAR is compiled without direct linking. Set `direct_linking=True` on the target to compile
-with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what that changes.
-
 ### `clojure_git_dep`
 
 A library at a commit of its git repository, as with `:git/url` and `:git/sha` in a deps.edn.
@@ -429,17 +403,43 @@ pants generate-lockfiles
 Not supported: a library that has to be built first (`:deps/prep-lib`), files in Git LFS, and
 short commit ids.
 
+### `clojure_deploy_jar`
+
+An executable uberjar with AOT compilation.
+
+```python
+clojure_deploy_jar(
+    name="deploy",
+    main="myapp.core",  # Namespace with -main and (:gen-class)
+    dependencies=[":lib", "//:clojure"],
+    provided=[":servlet-api"],  # Excluded from JAR
+)
+```
+
+The main namespace must include `(:gen-class)` and define a `-main` function:
+
+```clojure
+(ns myapp.core
+  (:gen-class))
+
+(defn -main [& args]
+  (println "Hello, World!"))
+```
+
+The JAR is compiled without direct linking. Set `direct_linking=True` on the target to compile
+with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what that changes.
+
 ## Goals
 
 | Goal | Command | Description |
 |------|---------|-------------|
 | REPL | `pants repl --shell=nrepl path/to:target` | Start an nREPL server (`--shell=clojure` or `rebel` for a REPL in the terminal). See [REPL usage](docs/repl-usage.md) |
 | Test | `pants test ::` | Run clojure.test tests |
+| Fetch git libraries | `pants fetch-git-deps ::` | Make the JARs of [`clojure_git_dep`](#clojure_git_dep) targets |
 | Lint | `pants lint ::` | Static analysis with clj-kondo |
 | Format | `pants fmt ::` | Format code with cljfmt |
 | Check | `pants check ::` | Verify code compiles |
 | Package | `pants package path/to:jar` | Build an uberjar |
-| Fetch git libraries | `pants fetch-git-deps ::` | Make the JARs of [`clojure_git_dep`](#clojure_git_dep) targets |
 | Generate deps.edn | `pants generate-deps-edn` | Generate a deps.edn for IDE and tool integration |
 
 ## IDE and Tooling Integration
