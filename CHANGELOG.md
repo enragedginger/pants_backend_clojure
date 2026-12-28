@@ -16,6 +16,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `pants lint` no longer loses the clj-kondo configuration that libraries ship when the
   repository has a `config.edn` two directories down in `.clj-kondo/`, such as
   `.clj-kondo/<org>/<lib>/config.edn`. Every macro that needed it was reported as unresolved.
+- `pants lint` works with macros that are marked with `:clj-kondo/macroexpand-hook`, which clj-kondo
+  can expand since version 2026.05.25. Each use of such a macro was reported as an error. This only
+  concerns you if you set `[clj-kondo].version`: the default version is older.
+- `pants lint` no longer misses findings where a macro that carries clj-kondo configuration is itself
+  defined by such a macro.
 - A `#_{:clj-kondo/ignore [...]}` hint in front of a Java call no longer makes clj-kondo crash
   while it analyses namespaces, which stopped dependency inference for the whole resolve.
 - Hooks in `.clj-kondo/config.edn` no longer print "not found while loading hook" for every file
