@@ -462,7 +462,8 @@ For clojure-lsp, put this in `.lsp/config.edn`:
 Both lines name the exported file. clojure-lsp keeps the classpath it has found, and looks at the
 content of the file at `:project-path` to tell whether to ask for it again: with `pants.toml`
 there, it would go on looking for the JARs of an earlier export. Until the first export the file
-is not there, and clojure-lsp starts without your dependencies.
+is not there. clojure-lsp then starts without your dependencies, and without your source roots if
+those are not `src` and `test` at the top of the repository.
 
 - After you change dependencies or source roots, run `pants generate-lockfiles` and `pants export`
   again, and restart clojure-lsp. Changes to your code need neither. If you replace the file of a
