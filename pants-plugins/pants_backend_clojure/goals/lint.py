@@ -287,7 +287,8 @@ async def _settled_analysis_of(
     """
     macro_configs = _macro_configs(config_dir)
     known = await _subset(analysis, _files_in(macro_configs))
-    for run in range(_MAX_ANALYSES):
+    # One more where the first may have to be dropped.
+    for run in range(_MAX_ANALYSES if or_else is None else _MAX_ANALYSES + 1):
         analysis = await _analysis_of(
             f"{description}, with the configuration of their macros" if run else description,
             argv,
