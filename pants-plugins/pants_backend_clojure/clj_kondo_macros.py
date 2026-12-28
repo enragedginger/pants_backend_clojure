@@ -213,11 +213,12 @@ def needs_two_passes(sources: Iterable[tuple[str, bytes]], config: Iterable[tupl
         return True  # `:lint-as {some/macro clojure.core/use}`
     if any(b"clj-kondo" in source and b"clojure.core/use" in source for source in by_path.values()):
         return True  # The same, in the metadata of a macro
+    # There are few hooks, so this comes before the search in all sources, which can take seconds.
+    if check_hooks and _hooks_need_two_passes(by_path, config_by_path):
+        return True
     # clj-kondo looks up the names only from and in files that are not `.cljc` or `.cljs`.
     clj_files = {path: source for path, source in by_path.items() if not path.endswith((".cljc", ".cljs"))}
     first_party = frozenset(
         match[1].replace("_", "-").replace("/", ".").encode() for path in clj_files for match in _PATH_OF_CLOJURE_NAMESPACE.finditer(path)
     ).union(match[1] for source in clj_files.values() for match in _DECLARES_CLOJURE_NAMESPACE.finditer(source))
-    if any(_source_needs_two_passes(source, first_party) for source in clj_files.values()):
-        return True
-    return check_hooks and _hooks_need_two_passes(by_path, config_by_path)
+    return any(_source_needs_two_passes(source, first_party) for source in clj_files.values())
