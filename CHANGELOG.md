@@ -46,7 +46,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
-- `[clj-kondo].nearest_config`: see "Changed".
 - `[clojure-test-runner].precompile_libraries` and `precompile_exclude`: see "Changed".
 - `[nrepl].extra_artifacts` and `[nrepl].middleware`: put an editor's nREPL middleware, such
   as CIDER's `cider-nrepl`, in the server that `pants repl --shell=nrepl` starts, without
