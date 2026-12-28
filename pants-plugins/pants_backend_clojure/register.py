@@ -7,12 +7,15 @@ from pants_backend_clojure import (
     clojure_symbol_mapping,
     compile_clj,
     dependency_inference,
+    git_dependencies,
     namespace_analysis,
     provided_dependencies,
     tools_build_uberjar,
 )
+from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
 from pants_backend_clojure.goals import (
     check,
+    fetch_git_deps,
     fmt,
     generate_deps,
     lint,
@@ -41,6 +44,7 @@ def target_types():
         ClojureTestTarget,
         ClojureTestsGeneratorTarget,
         ClojureDeployJarTarget,
+        ClojureGitDepTarget,
         # `jvm_artifact` and the other JVM targets, which every JVM backend of Pants registers:
         # with them the plugin loads without `pants.backend.experimental.java` beside it.
         *jvm_common.target_types(),
@@ -60,6 +64,8 @@ def rules():
         *repl.rules(),
         *dependency_inference.rules(),
         *generate_deps.rules(),
+        *git_dependencies.rules(),
+        *fetch_git_deps.rules(),
         *check.rules(),
         *clojure_symbol_mapping.rules(),
         *namespace_analysis.rules(),

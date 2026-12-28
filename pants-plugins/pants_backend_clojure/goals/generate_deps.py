@@ -41,6 +41,7 @@ from pants.option.option_types import BoolOption, StrOption
 from pants.source.source_root import SourceRootsRequest, get_source_roots
 from pants.util.strutil import softwrap
 
+from pants_backend_clojure.git_dependencies import GitDepsRootField, GitPathsField, GitShaField, GitUrlField
 from pants_backend_clojure.goals.repl import NReplSubsystem, RebelSubsystem
 from pants_backend_clojure.target_types import ClojureSourceField, ClojureTestSourceField
 
@@ -158,11 +159,25 @@ class DeclaredArtifact:
     jar: str | None = None
     # For an artifact that is fetched from a URL and not from a repository.
     url: str | None = None
+    # The coordinate of a library at a git commit.
+    git: str | None = None
 
 
 def _relative_to(directory: str, path: str) -> str:
     """`path` (from the build root) as it is written from `directory` (from the build root)."""
     return PurePath(os.path.relpath(path, directory or ".")).as_posix()
+
+
+def _git_coordinate(target: Target) -> str | None:
+    """None if it is no git library, or one with `paths` of its own: tools.deps always takes those of the library's deps.edn."""
+    if not target.has_field(GitShaField) or target[GitPathsField].value:
+        return None
+    root = target[GitDepsRootField].value
+    return (
+        f"{{:git/url {edn_string(target[GitUrlField].value)} :git/sha {edn_string(target[GitShaField].value)}"
+        + (f" :deps/root {edn_string(root)}" if root else "")
+        + "}"
+    )
 
 
 def deps_of_resolve(
@@ -202,6 +217,9 @@ def deps_of_resolve(
                 f"{described} is left out: `{group}/{artifact}` is not a name deps.edn can hold (an artifact id may not "
                 "begin with a digit there), and tools.deps has no other way to name a library."
             )
+            continue
+        if target.git is not None:
+            deps[symbol] = target.git
             continue
         if target.jar is not None:
             deps[symbol] = f"{{:local/root {edn_string(_relative_to(output_directory, target.jar))}}}"
@@ -435,6 +453,7 @@ async def generate_deps_edn_goal(
                 exclusions=tuple(dict.fromkeys((*already.exclusions, *exclusions))),
                 jar=target[JvmArtifactJarSourceField].file_path or already.jar,
                 url=target[JvmArtifactUrlField].value or already.url,
+                git=_git_coordinate(target) or already.git,
             )
 
     # The resources that the code depends on are on its classpath in Pants, and so their source

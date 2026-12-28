@@ -47,13 +47,14 @@ from pants.jvm.target_types import JvmDependenciesField, JvmResolveField
 from pants.util.logging import LogLevel
 from pants.util.ordered_set import OrderedSet
 
-from pants_backend_clojure import clojure_symbol_mapping, first_party_namespaces
+from pants_backend_clojure import clojure_symbol_mapping, first_party_namespaces, git_dependencies
 from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceProvidersRequest, map_third_party_clojure_namespaces
 from pants_backend_clojure.first_party_namespaces import (
     FirstPartyClojureNamespacesRequest,
     analyze_first_party_clojure_files,
     map_first_party_clojure_namespaces,
 )
+from pants_backend_clojure.git_dependencies import GitLibraryNeedsRequest, find_needs_of_git_libraries
 from pants_backend_clojure.target_types import ClojureSourceField
 
 
@@ -200,6 +201,10 @@ async def infer_clojure_source_dependencies(
             if maybe_disambiguated:
                 dependencies.add(maybe_disambiguated)
 
+    # The lockfile does not say what a git library needs, whether the file uses it, or a library that it uses does.
+    needs = await find_needs_of_git_libraries(GitLibraryNeedsRequest(my_resolve), **implicitly())
+    dependencies.update(needs.of([*dependencies, *explicitly_provided_deps.includes]))
+
     return InferredDependencies(sorted(dependencies))
 
 
@@ -259,7 +264,8 @@ async def infer_clojure_runtime_dependency(
 ) -> InferredDependencies:
     resolve = request.field_set.resolve.normalized_value(jvm)
     clojure_runtime = await resolve_clojure_runtime_for_resolve(ClojureRuntimeForResolveRequest(resolve), **implicitly())
-    return InferredDependencies(clojure_runtime.addresses)
+    needs = await find_needs_of_git_libraries(GitLibraryNeedsRequest(resolve), **implicitly())
+    return InferredDependencies(clojure_runtime.addresses | needs.of(clojure_runtime.addresses))
 
 
 @dataclass(frozen=True)
@@ -355,6 +361,7 @@ def rules():
         *collect_rules(),
         *first_party_namespaces.rules(),
         *clojure_symbol_mapping.rules(),
+        *git_dependencies.rules(),
         UnionRule(InferDependenciesRequest, InferClojureSourceDependencies),
         UnionRule(InferDependenciesRequest, InferClojureRuntimeDependencyRequest),
         UnionRule(InferDependenciesRequest, InferClojureResourceDependencyRequest),

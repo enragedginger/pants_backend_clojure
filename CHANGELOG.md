@@ -39,6 +39,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `clojure_git_dep`, a library at a commit of its git repository, and `pants fetch-git-deps`, which
+  makes its JAR. See "`clojure_git_dep`" in the README.
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
 - `[clojure-test-runner].precompile_libraries` and `precompile_exclude`: see "Changed".
