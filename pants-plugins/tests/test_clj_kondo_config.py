@@ -82,6 +82,8 @@ def test_pattern_that_python_cannot_use(pattern: str) -> None:
         ('{:config-paths ^:replace ["b"] :lint-as ^{:replace true} {a/b c/d}}', '{:config-paths ["b" "imports/x/y"] :lint-as {a/b c/d}}'),
         ('^:replace {:a "^:b" :c \\^ #_^:d :e}', '{:config-paths ["imports/x/y"] :a "^:b" :c \\^ #_ :e}'),
         ("{:auto-load-configs false}", "{:auto-load-configs false}"),
+        ("", '{:config-paths ["imports/x/y"] }'),
+        ("; {}\n #_{:a 1} ; b", '{:config-paths ["imports/x/y"] }'),
         ("{:auto-load-configs true}", '{:config-paths ["imports/x/y"] :auto-load-configs true}'),
         ("{:config-paths nil}", '{:config-paths ["imports/x/y"]}'),
         ('{:config-paths ["imports/x/y" "b"]}', '{:config-paths ["imports/x/y" "b"]}'),

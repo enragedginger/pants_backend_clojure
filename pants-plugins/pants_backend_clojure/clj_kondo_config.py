@@ -221,6 +221,8 @@ def config_for_analysis(config_edn: str, found_directories: Iterable[str] = ()) 
     """
     try:
         text = _without_metadata(config_edn)
+        if _start_of_form(text) == len(text):
+            text = "{}"  # clj-kondo takes a file with nothing in it, or only comments, for this.
         config, _ = _read_form(text, 0)
         if not isinstance(config, _Map):
             return text
@@ -243,15 +245,26 @@ def config_for_analysis(config_edn: str, found_directories: Iterable[str] = ()) 
         return config_edn  # clj-kondo cannot read it either, and says so when it lints with it.
 
 
+# Without `:type-mismatch`, or with `:ignore`, clj-kondo does not find out what functions return. Without
+# `:auto-load-configs`, it does not see the configuration in the metadata of macros.
+_ANALYSE_ALL = """\
+:cljc {:features ^:replace [:clj :cljs]}
+ :auto-load-configs true
+ :skip-comments false
+ :ignore false
+ :linters {:type-mismatch {:level :error}}"""
+
+
 def combined_config(config_paths: Iterable[str], exclude: str | None = None) -> str:
     """A `config.edn` that combines the configurations in several directories, for one analysis of all files.
 
-    The file patterns and the languages in those configurations have no effect here, because what
-    one module says would apply to the files of all. Pants does not pass on files that are
-    excluded by their own configuration. `exclude` is one more pattern, for the files of all modules.
+    What one module says would apply to the files of all, so the settings that keep clj-kondo from
+    finding out something have no effect here: the file patterns, the languages, and those in
+    `_ANALYSE_ALL`. Pants does not pass on files that are excluded by their own configuration.
+    `exclude` is one more pattern, for the files of all modules.
     """
     paths = "\n  ".join(_edn_string(path) for path in config_paths)
     # Hooks are not code to analyse. clj-kondo finds them if it is given whole directories.
     hooks = r"(?:^|/)\.clj-kondo/"
     exclude_files = _edn_string(hooks if exclude is None else f"{hooks}|(?:{exclude})")
-    return f"{{:config-paths\n [{paths}]\n :exclude-files {exclude_files}\n :cljc {{:features ^:replace [:clj :cljs]}}}}\n"
+    return f"{{:config-paths\n [{paths}]\n :exclude-files {exclude_files}\n {_ANALYSE_ALL}}}\n"

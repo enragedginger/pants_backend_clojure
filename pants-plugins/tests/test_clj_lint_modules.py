@@ -136,6 +136,47 @@ def test_configuration_that_a_library_ships_reaches_a_module(rule_runner: RuleRu
     assert [finding for finding in found if "Unresolved symbol" in finding] == ["two/src/two.clj:4:13: error: Unresolved symbol: x"]
 
 
+@pytest.mark.parametrize("directory", ["", "one/"])
+@pytest.mark.parametrize("config", ["", "; Nothing yet.\n"])
+def test_configuration_of_a_library_beside_an_empty_one(rule_runner: RuleRunner, directory: str, config: str) -> None:
+    files = write(
+        rule_runner,
+        {
+            f"{directory}.clj-kondo/config.edn": config,
+            f"{directory}.clj-kondo/imports/org/lib/config.edn": "{:lint-as {one.macros/defthing clojure.core/def}}\n",
+            "one/src/one/macros.clj": "(ns one.macros)\n\n(defmacro defthing [n v] `(def ~n ~v))\n",
+            "one/src/one/vars.clj": "(ns one.vars\n  (:require [one.macros :as m]))\n\n(m/defthing x 1)\n(def y 2)\n",
+            "one/src/one/uses.clj": "(ns one.uses\n  (:require [one.vars :as v]))\n\n[v/x v/y v/z]\n",
+            "two/.clj-kondo/config.edn": "{}\n",
+            "two/src/two.clj": "(ns two)\n",
+        },
+    )
+
+    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == ["one/src/one/uses.clj:4:10: warning: Unresolved var: v/z"]
+
+
+@pytest.mark.parametrize(
+    "config", ["{:linters {:type-mismatch {:level :off}}}", "{:ignore true}", "{:auto-load-configs false}", "{:skip-comments true}"]
+)
+def test_settings_that_make_clj_kondo_see_less(rule_runner: RuleRunner, config: str) -> None:
+    """They count for the module that has them, and do not change what is known about the others."""
+    files = write(
+        rule_runner,
+        {
+            "one/src/one/macros.clj": "(ns one.macros)\n\n(defmacro defthing {:clj-kondo/lint-as 'clojure.core/def} [n v] `(def ~n ~v))\n",
+            "one/src/one/vars.clj": "(ns one.vars\n  (:require [one.macros :as m]))\n\n(m/defthing x 1)\n\n"
+            '(defn f [y] (if y (str y) "b"))\n\n(comment (def z 1))\n',
+            "two/src/two.clj": "(ns two\n  (:require [one.vars :as v]))\n\n(inc (v/f v/x))\n\n[v/z]\n",
+            "three/.clj-kondo/config.edn": f"{config}\n",
+            "three/src/three.clj": "(ns three)\n",
+        },
+    )
+
+    found = findings(lint(rule_runner, files, one_batch_per_file=True))
+
+    assert found == ["two/src/two.clj:4:6: error: Expected: number, received: string."]
+
+
 def test_type_that_is_known_from_another_module(rule_runner: RuleRunner) -> None:
     """What `f` returns is what `g` returns. clj-kondo finds that out only if it analyses both in one run."""
     files = write(

@@ -546,11 +546,13 @@ in `:config-paths`. Some details:
 - A `.clj-kondo` directory without a `config.edn` does not count, whatever else is in it.
 - The patterns in a module's `:exclude-files` and `:output` are matched with paths from the module's
   directory. The findings show paths from the root of the repository.
+  A `:filename-pattern` in `:ns-groups` is different: it is matched with the path from the root.
 - If the `sources` of a target match the hooks in a module's `.clj-kondo` directory, such as
   `**/*.clj` does, the hooks are taken for code of the module. Exclude them: `"!**/.clj-kondo/**"`.
 - What the macros of all modules define is worked out in one step, with all configurations
   combined. So a macro should have the same configuration in every module that configures it, and two
-  different hooks should not have the same namespace.
+  different hooks should not have the same namespace. Do not use `^:replace` in a file that a
+  module's `config.edn` includes with `#include`: it would drop what the other modules say.
 
 To lint without any knowledge of third-party dependencies:
 
