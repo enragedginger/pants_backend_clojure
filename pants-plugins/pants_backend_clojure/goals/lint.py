@@ -209,7 +209,8 @@ async def _settled_analysis_of(
     `or_else` is what to begin with instead if `analysis` turns out to have configuration that does not count.
     """
     known = await _subset(analysis, _MACRO_CONFIG_FILES)
-    for run in range(_MAX_ANALYSES):
+    # One more where the first may have to be dropped.
+    for run in range(_MAX_ANALYSES if or_else is None else _MAX_ANALYSES + 1):
         analysis = await _analysis_of(
             f"{description}, with the configuration of their macros" if run else description,
             argv,
