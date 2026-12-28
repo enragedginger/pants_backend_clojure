@@ -13,7 +13,7 @@ from pants.build_graph.address import Address
 from pants.core.goals import package
 from pants.core.goals.run import RunRequest
 from pants.core.util_rules import adhoc_process_support
-from pants.engine.fs import DigestContents
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.process import InteractiveProcess
 from pants.engine.rules import QueryRule
 from pants.engine.target import GeneratedSources
@@ -144,28 +144,20 @@ def test_runs_a_namespace_of_a_source_only_jar(rule_runner: RuleRunner) -> None:
     assert result.stdout.splitlines()[0] == '["--foo" "bar"]'
 
 
-def test_a_target_that_runs_a_tool_can_run_the_jar(rule_runner: RuleRunner) -> None:
-    """In a sandbox, as the `runnable` of an `adhoc_tool`."""
+def test_the_jar_cannot_be_a_tool_of_another_target(rule_runner: RuleRunner) -> None:
+    """In a sandbox, Pants' script that sets up the JDK fails when it runs a second time."""
     _write(
         rule_runner,
         dedent(
             """\
             clojure_sources(name="lib")
-            clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":lib"], restartable=True)
-            adhoc_tool(name="generated", runnable=":jar", args=["some text"], output_files=["written.txt"])
+            clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":lib"])
+            adhoc_tool(name="generated", runnable=":jar", output_files=["written.txt"])
             """
         ),
-        {
-            "src/myapp/core.clj": dedent(
-                """\
-                (ns myapp.core (:gen-class))
-                (defn -main [text] (spit "written.txt" text))
-                """
-            )
-        },
+        {"src/myapp/core.clj": "(ns myapp.core (:gen-class))\n(defn -main [])\n"},
     )
     target = rule_runner.get_target(Address("src/myapp", target_name="generated"))
-    generated = rule_runner.request(GeneratedSources, [adhoc_tool.GenerateFilesFromAdhocToolRequest(rule_runner.make_snapshot({}), target)])
-    [file] = rule_runner.request(DigestContents, [generated.snapshot.digest])
 
-    assert (file.path, file.content) == ("src/myapp/written.txt", b"some text")
+    with pytest.raises(ExecutionError, match="within the sandbox is not yet supported"):
+        rule_runner.request(GeneratedSources, [adhoc_tool.GenerateFilesFromAdhocToolRequest(rule_runner.make_snapshot({}), target)])

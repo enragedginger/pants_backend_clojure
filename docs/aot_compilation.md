@@ -43,7 +43,8 @@ pants run path/to:my-app -- --port 8080
 
 - What follows `--` is the application's arguments.
 - The application runs in the build root, with your environment variables, and its exit code is
-  that of `pants run`.
+  that of `pants run`. The exceptions are `COURSIER_CACHE`, `COURSIER_ARCHIVE_CACHE` and
+  `COURSIER_JVM_CACHE`: Pants sets these to find the JDK, and the application gets the same values.
 - The JVM gets the options of `[jvm].global_options`, which cannot hold `-Xmx`. Pants sets no
   limit to its heap. To set one, or for options of a single run, use the variable that the JVM
   itself reads: `JAVA_TOOL_OPTIONS="-Xmx4g" pants run path/to:my-app`.
@@ -54,6 +55,8 @@ pants run path/to:my-app -- --port 8080
   either. An application that needs it to start fails with a `ClassNotFoundException` or a
   `NoClassDefFoundError`, or for a Clojure namespace with "Could not locate".
 - The JAR is built and run on your machine, whatever `environment` the target has.
+- This is for `pants run` only. Another target cannot use the JAR as a tool, as the `runnable` of
+  an `adhoc_tool` or in the `runnable_dependencies` of a `shell_command`.
 
 ## Using Custom Class Names with gen-class
 

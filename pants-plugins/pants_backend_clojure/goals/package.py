@@ -77,7 +77,11 @@ logger = logging.getLogger(__name__)
 class ClojureDeployJarFieldSet(PackageFieldSet, RunFieldSet):
     """FieldSet for packaging a clojure_deploy_jar target, and for running it (see goals/run.py)."""
 
-    run_in_sandbox_behavior = RunInSandboxBehavior.RUN_REQUEST_HERMETIC
+    # Not as a tool in a sandbox (`runnable` or `runnable_dependencies` of another target). Pants'
+    # script that sets up the JDK (pants.jvm.jdk_rules) can run only once in a sandbox. When a build
+    # step starts the jar a second time, the script leaves a stray link in the JDK itself, which is
+    # in a cache that all builds share. From then on, every second start in a sandbox fails.
+    run_in_sandbox_behavior = RunInSandboxBehavior.NOT_SUPPORTED
 
     required_fields = (
         ClojureMainNamespaceField,
