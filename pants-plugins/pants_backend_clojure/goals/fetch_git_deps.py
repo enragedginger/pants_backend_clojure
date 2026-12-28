@@ -10,6 +10,7 @@ import zipfile
 from collections import defaultdict
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import PurePath
 from textwrap import dedent
 from typing import Any
 
@@ -361,6 +362,10 @@ async def fetch_git_deps(console: Console, targets: Targets, subsystem: FetchGit
         create_digest(CreateDigest([FileContent(paths[target.address], jar.content)])) for target, jar in zip(to_fetch, jars, strict=True)
     )
     workspace.write_digest(await merge_digests(MergeDigests(digests)))
+    # Pants now looks at the files again, but not at the directories that they are in. If it had listed those before, a
+    # `generate-lockfiles` right after this would not see the JARs until Pants' file watcher noticed them.
+    directories = {str(directory) for target in to_fetch for directory in PurePath(paths[target.address]).parents}
+    workspace._scheduler.invalidate_files({"" if directory == "." else directory for directory in directories})
 
     dependencies = await concurrently(
         resolve_targets(**implicitly(DependenciesRequest(target[GitLibraryDependenciesField]))) for target in to_fetch

@@ -12,7 +12,7 @@ import pytest
 from pants.core.goals.generate_lockfiles import GenerateLockfilesGoal
 from pants.core.goals.generate_lockfiles import rules as generate_lockfiles_rules
 from pants.engine.addresses import Address, Addresses
-from pants.engine.fs import FileDigest
+from pants.engine.fs import FileDigest, PathGlobs, Paths
 from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
@@ -52,6 +52,7 @@ def rule_runner() -> RuleRunner:
             QueryRule(Addresses, [DependenciesRequest]),
             QueryRule(Classpath, [Addresses]),
             QueryRule(GitLibraryNeeds, [GitLibraryNeedsRequest]),
+            QueryRule(Paths, [PathGlobs]),
         ],
         extra_target_types=[ClojureGitDepTarget],
         options=_RESOLVES,
@@ -186,6 +187,21 @@ def test_needs_with_several_resolves(rule_runner: RuleRunner, tmp_path: Path) ->
 
 def _dependencies_field(rule_runner: RuleRunner, name: str) -> Dependencies:
     return rule_runner.get_target(Address("src", target_name=name))[Dependencies]
+
+
+def test_pants_sees_the_jars_at_once(rule_runner: RuleRunner, tmp_path: Path) -> None:
+    """With its daemon, Pants had looked at the directories before, and could take them to be without JARs for a moment."""
+    sha = _commit(tmp_path / "lib", {"src/a.clj": "1"})
+    directories = [f"3rdparty/d{number}" for number in range(10)]
+    rule_runner.write_files({f"{directory}/BUILD": _target(tmp_path / "lib", sha) for directory in directories})
+    unseen = []
+    for directory in directories:
+        path = f"{directory}/git/acme_lib-{sha[:12]}.jar"
+        assert rule_runner.request(Paths, [PathGlobs([path])]).files == ()
+        assert _run(rule_runner, FetchGitDeps, f"{directory}::").exit_code == 0
+        if rule_runner.request(Paths, [PathGlobs([path])]).files != (path,):
+            unseen.append(directory)
+    assert unseen == []
 
 
 def test_missing_jar(rule_runner: RuleRunner, tmp_path: Path) -> None:
