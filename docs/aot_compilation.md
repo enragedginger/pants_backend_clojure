@@ -284,6 +284,9 @@ namespace is two seconds later where it is the one to load. Clojure goes by thes
 class if that is newer than the source beside it, and otherwise compiles the source. The extra pass
 over the JAR takes a little time, and Pants leaves the option off by default.
 
+The build then runs with UTC as its time zone, whatever the machine's is and also if one of your JVM
+options sets `-Duser.timezone`. Macros and other code that runs during the compile see UTC too.
+
 ## How It Works
 
 ### tools.build Integration
