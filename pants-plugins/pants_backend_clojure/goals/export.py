@@ -7,7 +7,6 @@ line, as `java -cp` takes it.
 
 from __future__ import annotations
 
-import logging
 import os
 from dataclasses import dataclass
 
@@ -31,8 +30,6 @@ from pants_backend_clojure import resolve_source_roots
 from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
 from pants_backend_clojure.resolve_source_roots import ResolveSourceRootsRequest, find_resolve_source_roots, in_resolve
 
-logger = logging.getLogger(__name__)
-
 CLASSPATH_FILE = "classpath"
 
 
@@ -51,10 +48,14 @@ class _ResolveJarsRequest:
     resolve: str
 
 
+@dataclass(frozen=True)
+class _ResolveJars:
+    entries: ResolvedClasspathEntries
+    lockfile_is_outdated: bool
+
+
 @rule(desc="Fetch the JARs of a JVM resolve", level=LogLevel.DEBUG)
-async def fetch_resolve_jars(
-    request: _ResolveJarsRequest, jvm: JvmSubsystem, all_artifacts: AllJvmArtifactTargets
-) -> ResolvedClasspathEntries:
+async def fetch_resolve_jars(request: _ResolveJarsRequest, jvm: JvmSubsystem, all_artifacts: AllJvmArtifactTargets) -> _ResolveJars:
     """Every artifact of a resolve's lockfile. What goes wrong is said to be about that resolve."""
     resolve = request.resolve
     lockfile_path = jvm.resolves[resolve]
@@ -74,14 +75,10 @@ async def fetch_resolve_jars(
     # none, where they can still be had.
     declared = [target for target in all_artifacts if in_resolve(target, jvm, resolve)]
     requirements = [ArtifactRequirement.from_jvm_artifact_target(target) for target in declared]
-    if lockfile.metadata and not lockfile.metadata.is_valid_for(requirements, LockfileContext.USER):
-        logger.warning(
-            f"The `jvm_artifact` targets of the resolve `{resolve}` have changed since its lockfile `{lockfile_path}` was "
-            f"generated. The exported classpath has what the lockfile has. {generate}, and export again."
-        )
+    lockfile_is_outdated = bool(lockfile.metadata and not lockfile.metadata.is_valid_for(requirements, LockfileContext.USER))
     try:
         await validate_local_jar_paths(declared)
-        return await coursier_fetch_lockfile(lockfile)
+        entries = await coursier_fetch_lockfile(lockfile)
     except Exception as e:
         # For an artifact with `jar=`, Pants goes by the target that the lockfile names, and says
         # of one that is gone or has another JAR now only which address or checksum was wrong.
@@ -90,17 +87,20 @@ async def fetch_resolve_jars(
             f"If a `jvm_artifact` with `jar=` was moved or removed, or its JAR replaced, `{lockfile_path}` is out of date. {generate}, "
             "and export again."
         ) from e
+    return _ResolveJars(entries, lockfile_is_outdated)
 
 
 @rule(desc="Export the classpath of a JVM resolve", level=LogLevel.DEBUG)
-async def export_jvm_classpath(request: _ExportJvmClasspathRequest, build_root: BuildRoot, dist_dir: DistDir) -> ExportResult:
+async def export_jvm_classpath(
+    request: _ExportJvmClasspathRequest, jvm: JvmSubsystem, build_root: BuildRoot, dist_dir: DistDir
+) -> ExportResult:
     resolve = request.resolve
     fetched, roots = await concurrently(
         fetch_resolve_jars(_ResolveJarsRequest(resolve), **implicitly()),
         find_resolve_source_roots(ResolveSourceRootsRequest(resolve, java=True), **implicitly()),
     )
 
-    jars = [name for entry in fetched for name in entry.filenames]
+    jars = [name for entry in fetched.entries for name in entry.filenames]
     reldir = os.path.join("jvm", resolve)
     # Absolute paths, so that the file can be used from any directory. `normpath`: a source root
     # that is the build root is `.`, and tools compare these paths as they are written.
@@ -112,10 +112,18 @@ async def export_jvm_classpath(request: _ExportJvmClasspathRequest, build_root: 
 
     classpath_digest = await create_digest(CreateDigest([FileContent(CLASSPATH_FILE, f"{classpath}\n".encode())]))
     contents = f"{pluralize(len(source_roots), 'source root')}, {pluralize(len(jars), 'JAR')}"
+    description = f"the classpath of the resolve `{resolve}` ({contents})"
+    if fetched.lockfile_is_outdated:
+        # The goal prints the description on every export. A warning logged here would be seen only
+        # once: Pants remembers the result of a rule, and does not run the rule again.
+        description += (
+            f", which is OUT OF DATE because the `jvm_artifact` targets have changed since `{jvm.resolves[resolve]}` was generated "
+            f"(run `pants generate-lockfiles --resolve={resolve}` and export again),"
+        )
     return ExportResult(
-        description=f"the classpath of the resolve `{resolve}` ({contents})",
+        description=description,
         reldir=reldir,
-        digest=await merge_digests(MergeDigests([classpath_digest, *(entry.digest for entry in fetched)])),
+        digest=await merge_digests(MergeDigests([classpath_digest, *(entry.digest for entry in fetched.entries)])),
         resolve=resolve,
     )
 

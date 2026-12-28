@@ -177,16 +177,18 @@ def test_resolves_are_kept_apart_and_exported_anew(rule_runner: RuleRunner) -> N
     assert sorted(exported) == ["classpath", "com.example_second_1.0.jar"]
 
 
-def test_lockfile_that_is_behind_the_targets_is_exported_with_a_warning(rule_runner: RuleRunner, caplog) -> None:
+def test_lockfile_that_is_behind_the_targets_is_exported_with_a_note(rule_runner: RuleRunner) -> None:
+    """On every export, and not only on the first, whose result Pants remembers."""
     added = "jvm_artifact(name='json', group='org.clojure', artifact='data.json', version='2.5.1')\n"
     rule_runner.write_files({**_PROJECT, "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD + added})
 
-    assert _export(rule_runner, "jvm-default").exit_code == 0
+    for _ in range(2):
+        result = _export(rule_runner, "jvm-default")
 
-    assert len(_classpath(rule_runner)) == 7
-    [warning] = [warning for warning in _warnings(caplog) if "exported classpath" in warning]
-    assert "have changed since its lockfile `3rdparty/jvm/default.lock` was generated" in warning
-    assert "pants generate-lockfiles --resolve=jvm-default" in warning
+        assert result.exit_code == 0
+        assert len(_classpath(rule_runner)) == 7
+        assert "OUT OF DATE because the `jvm_artifact` targets have changed since `3rdparty/jvm/default.lock`" in result.stdout
+        assert "pants generate-lockfiles --resolve=jvm-default" in result.stdout
 
 
 def test_no_lockfile(rule_runner: RuleRunner) -> None:
