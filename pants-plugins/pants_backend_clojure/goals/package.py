@@ -291,11 +291,12 @@ def _namespaces_to_compile(field_set: ClojureDeployJarFieldSet, kept: Collection
             selected |= matching
         elif entry.endswith(".**"):
             raise ValueError(
-                f"`{entry}` in {field} matches no namespace of this repository that the jar contains. "
+                f"`{entry}` in {field} matches no namespace of the `clojure_source` targets in the jar. "
                 + (
                     "It does match some that the `provided` field leaves out."
                     if left_out
-                    else "Pants infers no dependency from that field: put the code in `dependencies`, if `main` does not lead to it."
+                    else "Pants infers no dependency from that field: put the code in `dependencies`, if `main` does not lead to it. "
+                    "A namespace of a library, or in a `resources` target, has to be named in full."
                 )
             )
         elif left_out:

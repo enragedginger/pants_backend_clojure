@@ -277,7 +277,10 @@ def _build(rule_runner: RuleRunner, build: int, reproducible: bool, timezone: st
 
 @pytest.mark.parametrize("main", ["clojure.main", "myapp.core"], ids=["source_only", "compiled"])
 def test_reproducible_jars_gives_the_same_bytes_from_two_real_builds(rule_runner: RuleRunner, main: str) -> None:
-    """With `[jvm].reproducible_jars`, building twice gives the same jar, byte for byte.
+    """With `[jvm].reproducible_jars`, building this small application twice gives the same jar, byte for byte.
+
+    The compiler does not promise that: it can order the fields of a class differently where a
+    function uses more than eight locals from around it.
 
     Without it the two differ, which is also what shows that the second build here is a build
     and not the first one out of the cache.
