@@ -33,8 +33,8 @@ _SYMBOL_ENDS = rb"(?![^" + _NOT_IN_SYMBOL + rb"])"
 _BRACKET = re.compile(rb"[()\[\]{}]")
 _OPENING = (b"(", b"[", b"{")
 
-# Strings, characters (one of which is `\\"`) and comments, and what is left of each: `""`, `\\` or a blank.
-_NOT_CODE = re.compile(rb"(\")[^\"\\]*+(?:\\.[^\"\\]*+)*+\"|(\\).|(?:;|#!)[^\n]*+", re.DOTALL)
+# Strings, characters (such as `\\"` and `\\newline`) and comments, and what is left of each: `""`, `\\` or a blank.
+_NOT_CODE = re.compile(rb"(\")[^\"\\]*+(?:\\.[^\"\\]*+)*+\"|(\\)(?:[A-Za-z0-9]++|.)|(?:;|#!)[^\n]*+", re.DOTALL)
 _IN_ITS_PLACE = rb"\1\1\2 "
 _METADATA = re.compile(rb"#?\^|#_")
 _BLANKS = re.compile(rb"[\s,]*")
@@ -60,6 +60,7 @@ _REFERS_TO_ALL_OF_CLOJURE = re.compile(
     rb"|\(\s*:use\s+(?:" + _CLOJURE_NAMESPACE + rb"|\[\s*" + _CLOJURE_NAMESPACE + rb"\s*\])\s*\)"
 )
 _DECLARES_CLOJURE_NAMESPACE = re.compile(rb"\(ns\s+" + _CLOJURE_NAMESPACE)
+_MORE_BEFORE_NAMESPACE = re.compile(rb"\(ns\s+[\^#;]")
 _PATH_OF_CLOJURE_NAMESPACE = re.compile(r"(?:^|/)(?=(clojure/.*)\.[^./]+$)")
 # To skip most files quickly: a file without one of these cannot refer to all names of a namespace.
 # They begin with plain text, and not with a lookbehind, which Python searches for much faster.
@@ -135,6 +136,12 @@ def _without_safe_references(source: bytes, first_party: frozenset[bytes]) -> by
         return match[0] if namespace in first_party else b"[]"
 
     return _REFERS_TO_ALL_OF_CLOJURE.sub(replacement, source)
+
+
+def _declared_clojure_namespaces(source: bytes) -> list[bytes]:
+    if b"clojure." in source and _MORE_BEFORE_NAMESPACE.search(source):
+        source = _without_metadata(_without_text(source))
+    return _DECLARES_CLOJURE_NAMESPACE.findall(source)
 
 
 def _calls_use(code: bytes) -> bool:
@@ -220,5 +227,5 @@ def needs_two_passes(sources: Iterable[tuple[str, bytes]], config: Iterable[tupl
     clj_files = {path: source for path, source in by_path.items() if not path.endswith((".cljc", ".cljs"))}
     first_party = frozenset(
         match[1].replace("_", "-").replace("/", ".").encode() for path in clj_files for match in _PATH_OF_CLOJURE_NAMESPACE.finditer(path)
-    ).union(match[1] for source in clj_files.values() for match in _DECLARES_CLOJURE_NAMESPACE.finditer(source))
+    ).union(namespace for source in clj_files.values() for namespace in _declared_clojure_namespaces(source))
     return any(_source_needs_two_passes(source, first_party) for source in clj_files.values())
