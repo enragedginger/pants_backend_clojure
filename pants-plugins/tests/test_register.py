@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+from pants.core.goals.run import RunRequest
 from pants.engine.addresses import Address, Addresses
 from pants.engine.target import DependenciesRequest
 from pants.jvm.target_types import JvmDependenciesField
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
 from pants_backend_clojure import register
+from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
 from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_RESOLVES
 
 
@@ -18,7 +20,11 @@ def test_the_backend_loads_without_another_jvm_backend() -> None:
     `pants.backend.experimental.java` was enabled as well.
     """
     rule_runner = RuleRunner(
-        rules=[*register.rules(), QueryRule(Addresses, [DependenciesRequest])],
+        rules=[
+            *register.rules(),
+            QueryRule(Addresses, [DependenciesRequest]),
+            QueryRule(RunRequest, [ClojureDeployJarFieldSet]),
+        ],
         target_types=register.target_types(),
         objects=dict(register.build_file_aliases().objects),
     )

@@ -28,10 +28,37 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
   (println "Hello, World!"))
 ```
 
-**Running the JAR:**
+### Running the JAR
+
 ```bash
 java -jar my-app.jar
 ```
+
+`pants run` packages the JAR if anything has changed, and then runs it that way with the JDK that
+Pants manages, the one of the target's `jdk` field:
+
+```bash
+pants run path/to:my-app -- --port 8080
+```
+
+- What follows `--` is the application's arguments.
+- The application runs in the build root, with your environment variables, and its exit code is
+  that of `pants run`. The exceptions are `COURSIER_CACHE`, `COURSIER_ARCHIVE_CACHE` and
+  `COURSIER_JVM_CACHE`: Pants sets these to find the JDK, and the application gets the same values.
+  With `--no-pantsd`, it runs in the directory that you call Pants from.
+- The JVM gets the options of `[jvm].global_options`, which cannot hold `-Xmx`. Pants sets no
+  limit to its heap. To set one, or for options of a single run, use the variable that the JVM
+  itself reads: `JAVA_TOOL_OPTIONS="-Xmx4g" pants run path/to:my-app`.
+- With `restartable=True` on the target, `pants run` stops the application and starts it again
+  when its code changes. A change that does not compile ends the run; with `pants --loop run`,
+  Pants waits for the next change instead. Without `restartable` the application is left to run,
+  and `pants --loop run` runs it again after it has ended.
+- What the target leaves out of the JAR with `provided` is not there when it is run like this
+  either. An application that needs it to start fails with a `ClassNotFoundException` or a
+  `NoClassDefFoundError`, or for a Clojure namespace with "Could not locate".
+- The JAR is built and run on your machine, whatever `environment` the target has.
+- This is for `pants run` only. Another target cannot use the JAR as a tool, as the `runnable` of
+  an `adhoc_tool` or in the `runnable_dependencies` of a `shell_command`.
 
 ## Using Custom Class Names with gen-class
 
@@ -149,6 +176,9 @@ clojure_deploy_jar(
 Then run your app by specifying the namespace at runtime:
 ```bash
 java -jar my-app-source-only.jar -m my.actual.namespace
+
+# or
+pants run path/to:my-app-source-only -- -m my.actual.namespace
 ```
 
 **When to use source-only mode:**
@@ -224,17 +254,26 @@ Building the same inputs twice gives JARs with the same files in them, but not t
 the entries for your own files, for directories and for the manifest carry the time of the
 build, and the entries are in the order the file system lists them.
 
-Set `[jvm].reproducible_jars` and the JAR is put through the step Pants' own `deploy_jar` uses:
+Set `[jvm].reproducible_jars`, as for Pants' own `deploy_jar`, and the JAR is written once more:
 
 ```toml
 [jvm]
 reproducible_jars = true
 ```
 
-Every entry then has the same fixed time (1 January 2000) and the entries are sorted, and two
-builds of the same inputs are the same byte for byte. The step also takes `Created-By` out of
-the manifest; `Main-Class`, `Build-Jdk-Spec` and `X-Source-Only` stay. It costs one more pass
-over the JAR, which is why Pants leaves it off by default.
+Two builds of the same inputs then have the same entries in the same order, with the same times. After
+the manifest, the entries are sorted, and they have one fixed time (1 January 2000, midnight). Only the class of a
+namespace is two seconds later where it is the one to load. Clojure goes by these times: it loads the
+class if that is newer than the source beside it, and otherwise compiles the source. The extra pass
+over the JAR takes a little time, and Pants leaves the option off by default.
+
+A source-only JAR is then the same byte for byte. A compiled one can still differ in the content of some
+classes, also with the same JDK: Clojure's compiler does not always write the fields and methods of a
+class in the same order, for example for a function that uses more than eight locals from around it. The
+classes do the same all the same.
+
+The build then runs with UTC as its time zone, whatever the machine's is and also if one of your JVM
+options sets `-Duser.timezone`. Macros and other code that runs during the compile see UTC too.
 
 ## How It Works
 

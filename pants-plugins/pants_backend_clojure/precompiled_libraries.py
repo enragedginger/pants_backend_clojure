@@ -16,6 +16,9 @@ What stays as source:
 - one that the user excludes, and one that first-party code has a file for;
 - one that needs a namespace or a class that no library of the resolve has;
 - one that several JARs have, with files that differ;
+- one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
+- one that turns assertions off (a test that has such a library on its classpath is given no classes at all, because
+  assertions then stay off for whatever it loads next);
 - every namespace that needs one of these. Classes are loaded by the JVM's class loader, and what
   Clojure compiles as it runs by a child of that one: compiled code cannot see a protocol, record
   or type that is still source (https://clojure.atlassian.net/browse/CLJ-1544).
@@ -248,8 +251,14 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
           scratch (io/file out-dir "scratch")
           ;; By the directory that each would have been written to, and then by file name.
           written (atom {})
+          ;; The directories that got two different classes of one name.
+          overwritten (atom #{})
           _ (intern (create-ns 'precompile) 'write-class
-                    (fn [class-name content] (swap! written assoc-in [*compile-path* (str class-name ".class")] content)))
+                    (fn [class-name ^bytes content]
+                      (let [entry (str class-name ".class")
+                            ^bytes before (get-in @written [*compile-path* entry])]
+                        (when (and before (not (java.util.Arrays/equals before content))) (swap! overwritten conj *compile-path*))
+                        (swap! written assoc-in [*compile-path* entry] content))))
           left-as-source? (fn [n] (or (exactly n) (some #(or (= n %) (str/starts-with? n (str % "."))) under)))
 
           ;; What is known of each namespace that was loaded: the :dir of its classes,
@@ -319,6 +328,10 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                              free?)))
 
           load-file-of clojure.core/load
+          ;; A file can turn assertions off, and Clojure then leaves them off for whatever is loaded next.
+          ;; What that is depends on the test. So here each namespace begins with them as they are at first, and a
+          ;; test that has such a file on its classpath is given no classes.
+          assertions? *assert*
           ;; How often one failed, and not which: where many require one that fails, each has to see it.
           failures (atom 0)
           ;; What was thrown -> the namespaces that it kept from loading.
@@ -342,6 +355,28 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                                                           (seen at) (recur more seen)
                                                           :else (recur (concat (needed at) more) (conj seen at)))))]
                                 (boolean (some (complement leads-to-n?) (needed n)))))
+          ;; A macro, an inlined function and a constant end up in what is compiled. So if a namespace gets another one from
+          ;; elsewhere, whatever was compiled with either is right for some tests only. So too if it gets a function whose
+          ;; class has the name of the one before, or a protocol with another interface. Any other function is looked up as the
+          ;; code runs, and can be replaced.
+          changed (atom #{})
+          watch (fn [n]
+                  (doseq [^clojure.lang.Var v (some-> (find-ns (symbol (str/replace n "_" "-"))) ns-interns vals)
+                          :when (and (var? v) (.hasRoot v))
+                          :let [{:keys [macro inline const]} (meta v)
+                                protocol (fn [x] (when (map? x) (:on-interface x)))]
+                          :when (or const (fn? (.getRawRoot v)) (protocol (.getRawRoot v)))]
+                    (add-watch v ::changed
+                               (fn [_ _ before after]
+                                 (let [by (.get ^ThreadLocal current)
+                                       [old new] (map class [before after])]
+                                   (when (and (not= by n)
+                                              (cond const true
+                                                    (protocol before) (not= (protocol before) (protocol after))
+                                                    (= old new) false
+                                                    :else (or macro inline
+                                                              (= (some-> ^Class old .getName) (some-> ^Class new .getName)))))
+                                     (swap! changed into (remove nil? [n by]))))))))
           load-one
           (fn [^String path n]
             (let [by (.get ^ThreadLocal current)
@@ -363,6 +398,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                               (when (and counter (not (take-overrun r)) compile?)
                                 (throw (Exception. "it makes so many names that some may be those of another namespace")))))]
               (needs n)
+              (when (and by (not= *assert* assertions?)) (swap! known assoc-in [by :turns-assertions-off] true))
+              (push-thread-bindings {#'*assert* assertions?})
               (when-not again? (swap! known assoc n {:order (count @known) :jar (some-> (source-of n) jar-of)}))
               (.set ^ThreadLocal current n)
               (try
@@ -378,12 +415,14 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                     (try
                       (loading true)
                       (swap! known assoc-in [n :dir] dir)
+                      (when (not= *assert* assertions?) (swap! known update n assoc :source "it turns assertions off" :set-aside true))
                       (catch Throwable thrown
                         (swap! known assoc-in [n :source] (root-message thrown))
                         ;; What needs a namespace that loads in no way does not load either.
                         (when (or (< failures-before @failures) (lacks-failed? (root-cause thrown))) (throw thrown))
                         (when fresh? (remove-ns (symbol (str/replace n "_" "-"))))
                         (loading false)))))
+                (watch n)
                 (catch Throwable thrown
                   (swap! failures inc)
                   (let [cause (root-cause thrown)]
@@ -395,6 +434,8 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                     (when (or (lacks-another? thrown) (lacks-failed? cause)) (swap! known assoc-in [n :set-aside] true)))
                   (throw thrown))
                 (finally
+                  (when (not= *assert* assertions?) (swap! known assoc-in [n :turns-assertions-off] true))
+                  (pop-thread-bindings)
                   (.set ^ThreadLocal current by)
                   (when counter (.set counter number))))))]
 
@@ -420,7 +461,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
       (let [printed (java.io.StringWriter.)]
         (binding [*out* printed *err* printed]
           (doseq [n wanted :when (or (source-of (munged n)) (class-of (munged n)))]
-            (try (require n) (catch Throwable _)))))
+            (binding [*assert* assertions?] (try (require n) (catch Throwable _))))))
 
       ;; What a namespace refers to without having asked for it: names it was given by a macro,
       ;; and the JARs of the Java classes it imports.
@@ -433,6 +474,33 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                       jar (when from (second (re-find #"([^/]+\.jar)(?:!/)?$" from)))]
                 :when jar]
           (note n :jars jar)))
+
+      ;; The class of a `defn` is named by its namespace and its name alone. So there are two of one name where a file
+      ;; defines a function a second time, or changes one of another namespace, and only one of them can be in a JAR.
+      ;; Both namespaces then stay as source, with all that needs them: some of that may have been compiled with what
+      ;; was changed, and a test need not have what changed it.
+      (let [namespace? (memoize (fn [n] (or (@known n) (source-of n) (class-of n))))
+            ;; `a/b$f.class` is of the namespace `a.b`, or else of a type `b` in the namespace `a`.
+            owner-of (fn [entry]
+                       (let [named (str/replace (re-find #"^[^$]*?(?=\$|__init\.class$|\.class$)" entry) "/" ".")]
+                         (if (namespace? named) named (str/replace named #"\.[^.]*$" ""))))
+            made-by (reduce (fn [made-by [n entry]] (update made-by entry (fnil conj #{}) n))
+                            {}
+                            (for [[n {:keys [dir]}] @known :when dir, entry (keys (@written (str dir)))] [n entry]))
+            ;; Whether a JAR has the class already, other than that of the one namespace that made it here.
+            there? (fn [entry owner by]
+                     (when-let [there (io/resource entry)]
+                       (or (:shipped (@known owner)) (not= (jar-of there) (:jar (@known (first by)))))))
+            twice (concat (filter @known @changed)
+                          (for [[n {:keys [dir]}] @known :when (and dir (@overwritten (str dir)))] n)
+                          (for [[entry by] made-by
+                                :let [owner (owner-of entry)]
+                                :when (and (some #(not= owner %) by) (or (next by) (there? entry owner by)))
+                                n (conj by owner) :when (@known n)]
+                            n))]
+        ;; Not one that stays for another reason: that may be one to warn of.
+        (doseq [n twice :when (not (:source (@known n)))]
+          (swap! known update n assoc :source "it has something that is defined twice" :set-aside true)))
 
       (let [known @known
             loaded (into #{} (map munged) (loaded-libs))
@@ -470,6 +538,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                                      (for [[n {:keys [source set-aside]}] known
                                            :when (and source (not set-aside) (not (fault-of-another? known n)))]
                                        [n source]))
+                       :assertions-off (into (sorted-set) (keep :jar) (filter :turns-assertions-off (vals known)))
                        ;; Every one that was not compiled, those that are not at fault as well.
                        :not-compiled (into (sorted-map)
                                            (for [n (into (set (keys known)) (mapcat :needs) (vals known))
@@ -481,7 +550,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
     ;; the classes of each JAR in a JAR of the same name; out-dir/precompiled.json says which other
     ;; JARs each needs, and which namespaces had to stay as source.
     "check"
-    (let [{:keys [compiled failed not-compiled]} (read-string (slurp (io/file in-dir "compiled.edn")))
+    (let [{:keys [compiled failed not-compiled assertions-off]} (read-string (slurp (io/file in-dir "compiled.edn")))
           printed (java.io.StringWriter.)
           broken (binding [*out* printed *err* printed]
                    (into (sorted-map)
@@ -512,6 +581,7 @@ _SCRIPT_SOURCE = r"""(require '[clojure.java.io :as io] '[clojure.string :as str
                               "jars" (into (sorted-map) (for [[name namespaces] by-jar]
                                                           [name (disj (into (sorted-set) (mapcat #(:jars (compiled %))) namespaces)
                                                                       name)]))
+                              "assertions_off" assertions-off
                               "failed" (merge failed roots)
                               "from_source" (into not-compiled
                                                   (for [n (keys compiled)
@@ -553,6 +623,8 @@ class PrecompiledLibraries:
     """The libraries of a resolve that are compiled, by the name of the library's JAR."""
 
     libraries: FrozenDict[str, PrecompiledLibrary]
+    # The JARs with a namespace that turns assertions off. They stay off for what a test loads after it.
+    turn_assertions_off: tuple[str, ...] = ()
 
     def for_classpath(self, jars: Iterable[str]) -> dict[str, Digest]:
         """Those that can be used on a classpath with these JARs, by the name of the library's JAR.
@@ -561,6 +633,8 @@ class PrecompiledLibraries:
         compiled against, and so is every library that needs it.
         """
         on_classpath = {os.path.basename(jar) for jar in jars}
+        if not on_classpath.isdisjoint(self.turn_assertions_off):
+            return {}
         usable = {jar for jar in self.libraries if jar in on_classpath}
         while True:
             left_as_source = {
@@ -750,7 +824,8 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
     return PrecompiledLibraries(
         FrozenDict(
             {jar: PrecompiledLibrary(digest, tuple(needs)) for (jar, needs), digest in zip(report["jars"].items(), digests, strict=True)}
-        )
+        ),
+        tuple(report["assertions_off"]),
     )
 
 

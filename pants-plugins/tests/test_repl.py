@@ -21,9 +21,9 @@ from pants_backend_clojure.goals.repl import (
     ClojureNRepl,
     ClojureRebelRepl,
     ClojureRepl,
+    NReplSubsystem,
     _jdk_requests_for,
     _newest_jdk,
-    _repl_env,
 )
 from pants_backend_clojure.goals.repl import rules as repl_rules
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
@@ -33,6 +33,7 @@ from pants_backend_clojure.target_types import (
     ClojureTestsGeneratorTarget,
     ClojureTestTarget,
 )
+from pants_backend_clojure.workspace_jvm import java_env
 from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
 
 
@@ -47,6 +48,7 @@ def rule_runner() -> RuleRunner:
             QueryRule(ReplRequest, [ClojureRepl]),
             QueryRule(ReplRequest, [ClojureNRepl]),
             QueryRule(ReplRequest, [ClojureRebelRepl]),
+            QueryRule(NReplSubsystem, []),
         ],
         target_types=[
             ClojureSourceTarget,
@@ -530,7 +532,7 @@ def test_repl_env_only_prefixes_coursier_cache_paths() -> None:
     # Only these attributes of JdkEnvironment are read; the values mirror Pants's ClassVars.
     jdk = SimpleNamespace(env=env, coursier=SimpleNamespace(cache_dir=".cache"))
 
-    prefixed_env = _repl_env(jdk)  # type: ignore[arg-type]
+    prefixed_env = java_env(jdk)  # type: ignore[arg-type]
 
     assert prefixed_env["COURSIER_CACHE"] == "{chroot}/.cache/0f3a9c/jdk"
     assert prefixed_env["COURSIER_ARCHIVE_CACHE"] == "{chroot}/.cache/arc"
@@ -1018,24 +1020,27 @@ def test_nrepl_extra_artifacts_are_on_the_classpath_with_one_nrepl(
 
 
 def test_nrepl_extra_artifacts_append_on_the_command_line(rule_runner: RuleRunner) -> None:
-    """Each `--nrepl-extra-artifacts` on the command line adds to the ones before it.
+    """A bare `--nrepl-extra-artifacts=x` adds to the artifacts that were set before it.
 
-    A list option given without `[...]` adds to what was set before it, as it does for every
-    Pants option. Here that is an earlier flag; `pants.toml` and `~/.pants.rc` are added to the
-    same way, so an editor's artifacts join a team's.
+    Pants does this for every list option. A value in `[...]` replaces them instead. Here, what
+    was set before is an earlier flag. A bare flag adds to the lists in `pants.toml` and
+    `~/.pants.rc` too, so an editor's artifacts join a team's.
+
+    This looks at the option only, so nothing is downloaded. The test above checks that an extra
+    artifact gets onto the classpath.
     """
-    request = _repl_request(
-        rule_runner,
-        ClojureNRepl,
+    rule_runner.set_options(
         [
             "--nrepl-extra-artifacts=['org.clojure:data.json:2.5.1']",
             f"--nrepl-extra-artifacts={_CIDER_NREPL}",
         ],
+        env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
 
-    classpath = request.args[request.args.index("-cp") + 1]
-    assert "/org.clojure_data.json_2.5.1.jar" in classpath
-    assert "/cider_cider-nrepl_0.64.1.jar" in classpath
+    requirements = rule_runner.request(NReplSubsystem, []).extra_artifact_requirements()
+
+    coordinates = [requirement.coordinate.to_coord_str() for requirement in requirements]
+    assert coordinates == ["org.clojure:data.json:2.5.1", _CIDER_NREPL]
 
 
 @pytest.mark.parametrize(
