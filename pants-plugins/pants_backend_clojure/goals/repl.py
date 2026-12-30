@@ -36,25 +36,7 @@ from pants_backend_clojure.target_types import (
     ClojureSourceTarget,
     ClojureTestTarget,
 )
-
-# A REPL runs in the workspace (`run_in_workspace=True`), so that it sees the source files as
-# they are edited. What Pants provides for it (the JDK, the JARs of the classpath) is in another
-# directory, which Pants names when it starts the process: until then it is written `{chroot}`.
-_CHROOT = "{chroot}"
-
-
-def _repl_env(jdk: JdkEnvironment) -> dict[str, str]:
-    """The environment of a REPL: the JDK's, with what it says of Pants' directory made to fit.
-
-    This follows `pants.jvm.run._post_process_jvm_process`.
-    """
-    env = {**jdk.env, "PANTS_INTERNAL_ABSOLUTE_PREFIX": f"{_CHROOT}/"}
-    for key, value in env.items():
-        # Only the variables that name a place in Coursier's cache: `COURSIER_MAVEN_SETTINGS=false`
-        # is no path.
-        if key.startswith("COURSIER") and value.startswith(jdk.coursier.cache_dir):
-            env[key] = f"{_CHROOT}/{value}"
-    return env
+from pants_backend_clojure.workspace_jvm import CHROOT, java_command, java_env
 
 
 def _repl_argv(
@@ -79,12 +61,10 @@ def _repl_argv(
     # Pants' classpath for a Clojure target has its source files as entries, which is how they
     # reach the goals that run in a sandbox. Here they are read from the source roots, as they
     # are in the workspace, and a source file is no entry of a JVM's classpath: only the JARs are.
-    jars = [entry for entry in setup.classpath.args(prefix=_CHROOT) if entry.endswith(".jar")]
+    jars = [entry for entry in setup.classpath.args(prefix=CHROOT) if entry.endswith(".jar")]
     classpath = [*sorted(setup.source_roots), *jars, *tool_classpath]
     return (
-        bash.path,
-        f"{_CHROOT}/{jdk.jdk_preparation_script}",
-        f"{_CHROOT}/{jdk.java_home}/bin/java",
+        *java_command(bash, jdk),
         "-cp",
         ":".join(classpath),
         *jdk.global_jvm_options,
@@ -427,7 +407,7 @@ async def create_clojure_repl_request(
     return ReplRequest(
         digest=input_digest,
         args=_repl_argv(setup, bash, (), clojure_repl_subsystem.jvm_options, ("clojure.main", "--repl")),
-        extra_env=_repl_env(setup.jdk),
+        extra_env=java_env(setup.jdk),
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
@@ -515,8 +495,8 @@ async def create_nrepl_request(
 
     return ReplRequest(
         digest=input_digest,
-        args=_repl_argv(setup, bash, nrepl_classpath.classpath_entries(_CHROOT), clojure_repl_subsystem.jvm_options, main),
-        extra_env=_repl_env(setup.jdk),
+        args=_repl_argv(setup, bash, nrepl_classpath.classpath_entries(CHROOT), clojure_repl_subsystem.jvm_options, main),
+        extra_env=java_env(setup.jdk),
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.
@@ -577,11 +557,11 @@ async def create_rebel_repl_request(
         args=_repl_argv(
             setup,
             bash,
-            rebel_classpath.classpath_entries(_CHROOT),
+            rebel_classpath.classpath_entries(CHROOT),
             (*clojure_repl_subsystem.jvm_options, *rebel_subsystem.jvm_options),
             main,
         ),
-        extra_env=_repl_env(setup.jdk),
+        extra_env=java_env(setup.jdk),
         immutable_input_digests=setup.jdk.immutable_input_digests,
         append_only_caches=setup.jdk.append_only_caches,
         # run_in_workspace=True allows the REPL to see live file changes in the workspace.

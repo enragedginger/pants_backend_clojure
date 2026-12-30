@@ -170,6 +170,9 @@ pants check ::
 
 # Build an uberjar: needs a clojure_deploy_jar target, described below
 pants package src/myapp:deploy
+
+# Build that uberjar and run it (arguments for the application go after --)
+pants run src/myapp:deploy -- --port 8080
 ```
 
 ## Target Types
@@ -385,6 +388,10 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
 The JAR is compiled without direct linking. Set `direct_linking=True` on the target to compile
 with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what that changes.
 
+`pants run src/myapp:deploy -- args` builds the JAR and runs it. Set `restartable=True` to have
+the application started again when its code changes; see
+[Running the JAR](docs/aot_compilation.md#running-the-jar).
+
 ## Goals
 
 | Goal | Command | Description |
@@ -395,6 +402,7 @@ with it; see [Direct Linking](docs/aot_compilation.md#direct-linking) for what t
 | Format | `pants fmt ::` | Format code with cljfmt |
 | Check | `pants check ::` | Verify code compiles |
 | Package | `pants package path/to:jar` | Build an uberjar |
+| Run | `pants run path/to:jar -- args` | Build an uberjar and run it. See [Running the JAR](docs/aot_compilation.md#running-the-jar) |
 | Generate deps.edn | `pants generate-deps-edn` | Generate a deps.edn for IDE and tool integration |
 
 ## IDE and Tooling Integration

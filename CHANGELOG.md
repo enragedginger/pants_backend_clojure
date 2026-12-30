@@ -39,6 +39,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pants run` of a `clojure_deploy_jar`: it packages the JAR and runs it as `java -jar` does, with
+  the JDK that Pants manages. Arguments for the application go after `--`. With
+  `restartable=True` on the target, the application is started again when its code changes
+  ([#31](https://github.com/enragedginger/pants_backend_clojure/issues/31)).
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
 - `[clojure-test-runner].precompile_libraries` and `precompile_exclude`: see "Changed".
