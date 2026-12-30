@@ -1,3 +1,5 @@
+;; Builds a `clojure_deploy_jar` with tools.build. `tools_build_uberjar.py` runs it, and lays out its directory.
+
 (ns build
   (:require [clojure.tools.build.api :as b]
             [clojure.java.io :as io]
@@ -8,6 +10,7 @@
 (def settings
   (binding [*read-eval* false]
     (read-string (slurp "build-settings.edn"))))
+
 (def class-dir (:class-dir settings))
 (def uber-file (:uber-file settings))
 (def main-ns (symbol (:main-ns settings)))

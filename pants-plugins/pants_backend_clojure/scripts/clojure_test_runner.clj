@@ -1,3 +1,20 @@
+;; Runs the tests of one namespace, writes a JUnit XML report of them, and exits 0 if they all pass.
+;;
+;; Its arguments are the namespace, the path of the report and, unless the file is allowed to run
+;; no tests, what to say if it runs none.
+;;
+;; What the run prints is what clojure.test prints, by its own `report` methods, untouched. The
+;; script puts a method of its own in front of four of them (a test beginning, a test ending, a
+;; failure, an error), which notes the event and then calls the one that was there. `report`
+;; stays the multimethod it is, so an event of any other type, and a method that a library adds
+;; for one, are dispatched as ever.
+;;
+;; The report is written by the script and not by `clojure.test.junit`, which leaves a file that
+;; is not XML when a fixture throws, when the namespace does not load, and when a value holds a
+;; character XML has no place for, and which counts and times nothing. Here the first two are a
+;; test case of their own that failed, so that a report never says that nothing failed when
+;; something did; and the exception is then thrown on, to be printed and exited on as before.
+
 (require 'clojure.test 'clojure.stacktrace 'clojure.string 'clojure.java.io)
 
 (let [[ns-name report-path no-tests-message] *command-line-args*

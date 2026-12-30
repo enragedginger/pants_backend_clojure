@@ -1,3 +1,8 @@
+;; Compiles the libraries of a resolve for `pants test`, or checks the result. `precompiled_libraries.py`
+;; runs it for both, and says there what is compiled and what stays as source.
+;;
+;; Its arguments are the step, "compile" or "check", the directory to read from and the one to write to.
+
 (require '[clojure.java.io :as io] '[clojure.string :as str])
 (import '(clojure.asm ClassReader ClassVisitor ClassWriter Opcodes)
         '(java.io File PushbackReader)

@@ -67,10 +67,7 @@ def jars_in_precedence_order(
 # They are in a file and not in the code: thousands of them would be more than the JVM allows a
 # method or a string to have.
 _AOT_NAMESPACES_FILE = "aot-namespaces.edn"
-# A namespace that requires them, and is compiled after the main one. To name them all to
-# `compile` would load each again that is loaded already, which defines its protocols and records
-# anew under those that were compiled against them. `require` loads what is not loaded yet, and
-# what is loaded while `compile` runs is compiled.
+# A namespace that requires them, and is compiled after the main one. The file says why.
 _AOT_ENTRY_DIRECTORY = "aot-entry"
 _AOT_ENTRY = "pants-aot-entry"
 

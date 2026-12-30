@@ -1,3 +1,19 @@
+;; Three changes to Clojure's compiler, made in copies of its classes that go before them on the
+;; classpath of the "compile" step, and of no other. With the first two the same code always gives
+;; the same classes. Both are for the objects that the JVM gives a random hash code. (An option of
+;; the JVM, `-XX:hashCode`, does so for every object, and so breaks code that tells objects apart by
+;; `System/identityHashCode`, as a macro can do.)
+;;
+;; 1. What a function closes over is put in the order of the hash codes of `LocalBinding` objects.
+;;    Each now has the number of its local.
+;; 2. `gen-class` puts methods and fields in the order of maps with classes in their keys. In
+;;    Clojure's own maps a class now has the hash code of its name. `Util` has two functions for
+;;    hash codes, and both have to say the same: Clojure fills the cache of a protocol by one and
+;;    looks in it by the other, and a call that never finds its class there takes 150 times as long.
+;; 3. Classes are given to the function `precompile/write-class`, and not written to files. The name
+;;    of a function has the names of all those around it, so that of one within many can be too long
+;;    for a file, though not for a JAR.
+
 (require '[clojure.java.io :as io])
 (import '(clojure.asm ClassReader ClassVisitor ClassWriter Label MethodVisitor Opcodes))
 

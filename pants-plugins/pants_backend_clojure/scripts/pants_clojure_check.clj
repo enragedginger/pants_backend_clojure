@@ -1,10 +1,16 @@
+;; Loads the Clojure files of a target for `pants check`, and reports those that do not load.
+;;
+;; The script has a namespace of its own, and the files are loaded in `user`: a file with no `ns` form
+;; defines its vars in whatever namespace is current, and must not be able to redefine the script's.
+;;
+;; What is printed here is plain ASCII. Pants runs a process without a locale, and a JVM may then
+;; encode its output as ASCII: a tick or a cross would come out as "?".
+
 (ns pants-clojure-check
   (:require [clojure.java.io :as io]
             [clojure.main]
             [clojure.string :as str]))
 
-;; What is printed here is plain ASCII. Pants runs a process without a locale, and a JVM may
-;; then encode its output as ASCII: a tick or a cross would come out as "?".
 ;; Written by `check.py`: the namespaces to require, the files to load that declare none, and lines
 ;; to print about files that are not loaded. It is not read with `clojure.edn`: a namespace that is
 ;; loaded here is there for the code that is checked, which would pass without requiring it.
