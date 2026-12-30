@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import io
+import re
 import zipfile
 from textwrap import dedent
 
@@ -20,12 +21,15 @@ from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
+from pants_backend_clojure.scripts import read_script
 from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
 from pants_backend_clojure.target_types import ClojureSourceField, ClojureSourceTarget
 from pants_backend_clojure.tools_build_uberjar import (
+    BUILD_SETTINGS_FILE,
+    SCRIPT_WARNING,
     ToolsBuildUberjarRequest,
     ToolsBuildUberjarResult,
-    generate_build_script,
+    build_settings,
     jars_in_precedence_order,
 )
 from pants_backend_clojure.tools_build_uberjar import (
@@ -70,54 +74,64 @@ def setup_rule_runner(rule_runner: RuleRunner) -> None:
     )
 
 
-def test_generate_build_script() -> None:
-    """Test that the build script generator produces valid Clojure code."""
-    script = generate_build_script(
+def test_build_settings() -> None:
+    """What the build script is told, in Clojure's own notation."""
+    settings = build_settings(
         main_ns="my.app.core",
         java_cmd="/path/to/java",
-        class_dir="classes",
-        uber_file="app.jar",
+        class_dir="target/classes",
+        uber_file="server.jar",
+        direct_linking=True,
     )
 
-    # Check that key elements are present
-    assert "(ns build" in script
-    assert "clojure.tools.build.api" in script
-    assert '(def main-ns (symbol "my.app.core"))' in script
-    assert 'class-dir "classes"' in script
-    assert 'uber-file "app.jar"' in script
-    assert 'java-cmd "/path/to/java"' in script
-    assert "(b/compile-clj" in script
-    assert ":java-cmd java-cmd" in script
-    assert "(b/uber" in script
+    assert ':main-ns "my.app.core"\n' in settings
+    assert ':java-cmd "/path/to/java"\n' in settings
+    assert ':class-dir "target/classes"\n' in settings
+    assert ':uber-file "server.jar"\n' in settings
+    assert ":aot true\n" in settings
+    assert ":direct-linking true\n" in settings
+    assert ":reproducible false\n" in settings
+    assert ":provided-namespaces []\n" in settings
+    assert ":manifest {}\n" in settings
+    assert f':warning-marker "{SCRIPT_WARNING}"\n' in settings
 
 
-def test_build_script_takes_what_it_is_given_as_data_not_code() -> None:
-    """A namespace or a file name with a quote or a parenthesis in it stays a string in the script."""
-    script = generate_build_script(
+def test_build_script_reads_every_setting_that_there_is() -> None:
+    script = read_script("build.clj").decode()
+
+    assert f'(slurp "{BUILD_SETTINGS_FILE}")' in script
+    written = set(re.findall(r"^[{ ](:[a-z-]+) ", build_settings(main_ns="a.b", java_cmd="java"), re.MULTILINE))
+    assert len(written) == 16
+    assert written == set(re.findall(r"\((:[a-z-]+) settings\)", script))
+
+
+def test_build_settings_are_data_and_not_code() -> None:
+    """A namespace or a file name with a quote or a parenthesis in it stays a string."""
+    settings = build_settings(
         main_ns='my.app") (System/exit 1) ("',
         java_cmd='/path/with "quotes"/java',
-        uber_file='out/my "app".jar',
         compile_jvm_options=('-Dgreeting="hello there"',),
+        manifest=(("Add-Opens", 'a "b"'), ("X", "y")),
     )
 
-    assert r"""(def main-ns (symbol "my.app\") (System/exit 1) (\""))""" in script
-    assert r"""(def java-cmd "/path/with \"quotes\"/java")""" in script
-    assert r"""(def uber-file "out/my \"app\".jar")""" in script
-    assert r"""(def compile-java-opts ["-Dgreeting=\"hello there\""])""" in script
+    assert r""":main-ns "my.app\") (System/exit 1) (\"" """.strip() in settings
+    assert r""":java-cmd "/path/with \"quotes\"/java" """.strip() in settings
+    assert r""":compile-jvm-options ["-Dgreeting=\"hello there\""]""" in settings
+    assert r""":manifest {"Add-Opens" "a \"b\"", "X" "y"}""" in settings
 
 
-def test_build_script_names_the_jars_in_the_order_given() -> None:
+def test_build_script_is_told_the_jars_in_the_order_given() -> None:
     """The script is told the JARs and their order. It does not list a directory to find them."""
-    script = generate_build_script(
+    settings = build_settings(
         main_ns="my.app.core",
         java_cmd="/path/to/java",
         compile_jars=("compile-libs/b.jar", "compile-libs/a.jar"),
         uber_jars=("uber-libs/z.jar", "uber-libs/a.jar", "uber-libs/m.jar"),
     )
 
-    assert '(def compile-jars ["compile-libs/b.jar" "compile-libs/a.jar"])' in script
-    assert '(def uber-jars ["uber-libs/z.jar" "uber-libs/a.jar" "uber-libs/m.jar"])' in script
-    assert "listFiles" not in script
+    assert ':compile-jars ["compile-libs/b.jar" "compile-libs/a.jar"]' in settings
+    assert ':uber-jars ["uber-libs/z.jar" "uber-libs/a.jar" "uber-libs/m.jar"]' in settings
+    assert b"listFiles" not in read_script("build.clj")
 
 
 def test_jars_in_precedence_order_puts_first_party_jars_before_third_party_ones() -> None:
@@ -156,21 +170,6 @@ def test_jars_in_precedence_order_follows_the_order_it_is_given() -> None:
         "lib_c_1.0.jar",
         "unranked_1.0.jar",
     )
-
-
-def test_generate_build_script_custom_values() -> None:
-    """Test build script with custom values."""
-    script = generate_build_script(
-        main_ns="com.example.server",
-        java_cmd="/custom/java",
-        class_dir="target/classes",
-        uber_file="server.jar",
-    )
-
-    assert '(def main-ns (symbol "com.example.server"))' in script
-    assert 'class-dir "target/classes"' in script
-    assert 'uber-file "server.jar"' in script
-    assert 'java-cmd "/custom/java"' in script
 
 
 def test_build_simple_uberjar(rule_runner: RuleRunner) -> None:

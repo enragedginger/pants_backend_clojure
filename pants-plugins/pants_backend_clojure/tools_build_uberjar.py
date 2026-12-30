@@ -154,6 +154,7 @@ def build_settings(
     # A source-only jar says what it is in its manifest. A compiled one has tools.build's own.
     # What was asked for replaces either.
     own_manifest = {} if aot else {"Created-By": "Pants Build System", "X-Source-Only": "true"}
+    attributes = {**own_manifest, **dict(manifest)}
     return settings_edn(
         main_ns=main_ns,
         java_cmd=java_cmd,
@@ -165,7 +166,7 @@ def build_settings(
         compile_jvm_options=compile_jvm_options,
         provided_namespaces=provided_namespaces,
         provided_jar_namespaces=provided_jar_namespaces,
-        manifest={**own_manifest, **dict(manifest)},
+        manifest=attributes,
         compile_jars=compile_jars,
         uber_jars=uber_jars,
         own_jars_count=own_jars_count,
@@ -326,7 +327,14 @@ async def build_uberjar_with_tools_build(
         else []
     )
     build_script_digest = await create_digest(
-        CreateDigest([FileContent("build.clj", read_script("build.clj")), FileContent(BUILD_SETTINGS_FILE, settings.encode()), *aot_files, Directory(_TEMPORARY_DIRECTORY)]),
+        CreateDigest(
+            [
+                FileContent("build.clj", read_script("build.clj")),
+                FileContent(BUILD_SETTINGS_FILE, settings.encode()),
+                *aot_files,
+                Directory(_TEMPORARY_DIRECTORY),
+            ]
+        ),
     )
 
     # Put runtime sources under src/ (these get compiled and packaged)

@@ -166,13 +166,14 @@ that does not work for this file. Run with nothing changed, the command writes t
 is there, byte for byte.
 
 The lockfiles are a `resources` target that the plugin's `python_sources` depend on
-(`pants-plugins/BUILD`), which is what puts them into the wheel. Before a release, see that
-both are there:
+(`pants-plugins/BUILD`), which is what puts them into the wheel. So are the Clojure scripts that
+the plugin runs, in `pants_backend_clojure/scripts/`. CI checks that the wheel has all of them. To
+see for yourself:
 
 ```bash
 pants package pants-plugins:wheel
-unzip -l dist/pants_backend_clojure-*.whl | grep '\.lock'
-tar tzf dist/pants_backend_clojure-*.tar.gz | grep '\.lock'
+unzip -l dist/pants_backend_clojure-*.whl | grep -E '\.(lock|clj)$'
+tar tzf dist/pants_backend_clojure-*.tar.gz | grep -E '\.(lock|clj)$'
 ```
 
 Tests (`tests/test_tools_build_tool.py`, `tests/test_repl_rebel.py`) check that the classpath

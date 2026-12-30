@@ -41,9 +41,9 @@
 (change "clojure/lang/Util"
         (fn [^ClassWriter writer]
           (proxy [ClassVisitor] [Opcodes/ASM4 writer]
-            (visitMethod [access method descriptor signature exceptions]
-              (let [^MethodVisitor code (.visitMethod writer access method descriptor signature exceptions)]
-                (if (and (#{"hash" "hasheq"} method) (= descriptor "(Ljava/lang/Object;)I"))
+            (visitMethod [access method desc signature exceptions]
+              (let [^MethodVisitor code (.visitMethod writer access method desc signature exceptions)]
+                (if (and (#{"hash" "hasheq"} method) (= desc "(Ljava/lang/Object;)I"))
                   (proxy [MethodVisitor] [Opcodes/ASM4 code]
                     (visitCode []
                       (let [not-a-class (Label.)]
@@ -64,9 +64,9 @@
 (change "clojure/lang/Compiler"
         (fn [^ClassWriter writer]
           (proxy [ClassVisitor] [Opcodes/ASM4 writer]
-            (visitMethod [access method descriptor signature exceptions]
-              (let [^MethodVisitor code (.visitMethod writer access method descriptor signature exceptions)]
-                (if (= [method descriptor] ["writeClassFile" "(Ljava/lang/String;[B)V"])
+            (visitMethod [access method desc signature exceptions]
+              (let [^MethodVisitor code (.visitMethod writer access method desc signature exceptions)]
+                (if (= [method desc] ["writeClassFile" "(Ljava/lang/String;[B)V"])
                   (do
                     (doto code
                       (.visitCode)

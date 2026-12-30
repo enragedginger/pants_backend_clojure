@@ -3,6 +3,8 @@
 ;;
 ;; Its arguments are the step, "compile" or "check", the directory to read from and the one to write to.
 
+;; It runs in `user`, as code that it loads may expect. clj-kondo takes all scripts that do for one namespace.
+#_{:clj-kondo/ignore [:duplicate-require]}
 (require '[clojure.java.io :as io] '[clojure.string :as str])
 (import '(clojure.asm ClassReader ClassVisitor ClassWriter Opcodes)
         '(java.io File PushbackReader)
@@ -46,15 +48,15 @@
                        methods (atom (sorted-set))]
                    (.accept reader
                             (proxy [ClassVisitor] [Opcodes/ASM4 writer]
-                              (visitMethod [_ method descriptor _ _] (swap! methods conj [method descriptor]) nil)
+                              (visitMethod [_ method desc _ _] (swap! methods conj [method desc]) nil)
                               (visitEnd []))
                             0)
                    (doseq [wanted @methods]
                      (.accept reader
                               (proxy [ClassVisitor] [Opcodes/ASM4]
-                                (visitMethod [access method descriptor signature exceptions]
-                                  (when (= wanted [method descriptor])
-                                    (.visitMethod writer access method descriptor signature exceptions))))
+                                (visitMethod [access method desc signature exceptions]
+                                  (when (= wanted [method desc])
+                                    (.visitMethod writer access method desc signature exceptions))))
                               0))
                    (.visitEnd writer)
                    (.toByteArray writer)))

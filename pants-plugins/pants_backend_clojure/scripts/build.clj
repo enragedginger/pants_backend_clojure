@@ -594,12 +594,12 @@
                           (str/trim (slurp (.getInputStream zip entry))))))]
     (doseq [paths groups
             :let [texts (distinct
-                          (remove str/blank?
-                                  (concat
-                                    (for [path paths :when (contains? in-dir path)]
-                                      (str/trim (slurp (io/file dir path))))
-                                    (for [jar jars, path paths :when (contains? (names-by-jar jar) path)]
-                                      (text-in-jar jar path)))))
+                         (remove str/blank?
+                                 (concat
+                                  (for [path paths :when (contains? in-dir path)]
+                                    (str/trim (slurp (io/file dir path))))
+                                  (for [jar jars, path paths :when (contains? (names-by-jar jar) path)]
+                                    (text-in-jar jar path)))))
                   target (io/file dir (target-of paths))]
             :when (seq texts)]
       (io/make-parents target)
@@ -607,7 +607,7 @@
     (when (seq aside)
       (println "Licence files put into the jar as <path>.txt, their own names being taken:" (str/join ", " aside)))
     {:exclude (mapv #(java.util.regex.Pattern/quote %) aside)
-      :handlers (into {} (for [paths groups] [(java.util.regex.Pattern/quote (target-of paths)) :append-dedupe]))}))
+     :handlers (into {} (for [paths groups] [(java.util.regex.Pattern/quote (target-of paths)) :append-dedupe]))}))
 
 ;; ---------------------------------------------------------------------------
 ;; Which of a namespace's files is loaded
@@ -630,21 +630,21 @@
   Paths and names have no leading slash, which uber leaves out too."
   [jars]
   (reduce
-    (fn [found jar]
+   (fn [found jar]
       ;; A file that cannot be read as a zip puts nothing into the jar either.
-      (try
-        (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
-          (reduce
-            (fn [found entry]
-              (if-let [[_ name path] (re-matches #"/?((.+?)(?:\.cljc?|__init\.class))" (.getName entry))]
-                (update found path (fnil conj [])
-                        {:jar jar :entry (.getName entry) :name name :time (.getTime entry) :class? (str/ends-with? name ".class")})
-                found))
-            found
-            (enumeration-seq (.entries zip))))
-        (catch java.io.IOException _ found)))
-    {}
-    jars))
+     (try
+       (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
+         (reduce
+          (fn [found entry]
+            (if-let [[_ name path] (re-matches #"/?((.+?)(?:\.cljc?|__init\.class))" (.getName entry))]
+              (update found path (fnil conj [])
+                      {:jar jar :entry (.getName entry) :name name :time (.getTime entry) :class? (str/ends-with? name ".class")})
+              found))
+          found
+          (enumeration-seq (.entries zip))))
+       (catch java.io.IOException _ found)))
+   {}
+   jars))
 
 (defn copy-sources-that-replace-classes!
   "Copy into dir the source of each namespace that a JAR of the application's own has as source
@@ -806,7 +806,7 @@
       ;; This ensures .clj/.cljc files are available at runtime
       (println "Copying source files to" class-dir)
       (b/copy-dir {:src-dirs ["src"]
-                    :target-dir class-dir})
+                   :target-dir class-dir})
       (copy-sources-that-replace-classes! class-dir files-by-path)
       ;; For the compile, which looks into class-dir first, and again below for what it writes.
       (set-times! class-dir files-by-path)
@@ -819,12 +819,12 @@
         (println "Compiling" (str main-ns "..."))
         (check-aot-namespaces-exist!)
         (b/compile-clj {:basis compile-basis
-                         :src-dirs ["src"]
-                         :class-dir class-dir
-                         :ns-compile (cond-> [main-ns] (seq aot-namespaces) (conj 'pants-aot-entry))
-                         :compile-opts compile-opts
-                         :java-opts compile-java-opts
-                         :java-cmd java-cmd}))
+                        :src-dirs ["src"]
+                        :class-dir class-dir
+                        :ns-compile (cond-> [main-ns] (seq aot-namespaces) (conj 'pants-aot-entry))
+                        :compile-opts compile-opts
+                        :java-opts compile-java-opts
+                        :java-cmd java-cmd}))
 
       ;; A source-only jar is started through clojure.main. A compiled one through the class
       ;; that the main namespace generates, found and checked now that it has compiled.
@@ -855,19 +855,19 @@
         (println "Building uberjar" (str uber-file "...") "Main-Class:" main-class)
         (let [licences (set-aside-licences! class-dir uber-jars)]
           (b/uber {:basis uber-basis
-                    :class-dir no-class-dir
-                    :uber-file uber-file
-                    :main main-class
+                   :class-dir no-class-dir
+                   :uber-file uber-file
+                   :main main-class
                     ;; uber turns the dashes of :main into underscores for the manifest, which
                     ;; is right for a namespace and wrong for a class that :gen-class named
                     ;; with a dash. The class is known exactly here, and what is given here wins.
-                    :manifest (assoc extra-manifest "Main-Class" (str main-class))
-                    :conflict-handlers (merge {"^data_readers.clj[c]?$" merge-data-readers
-                                               (java.util.regex.Pattern/quote log4j-plugins-path) merge-log4j-plugins}
-                                              (:handlers licences))
+                   :manifest (assoc extra-manifest "Main-Class" (str main-class))
+                   :conflict-handlers (merge {"^data_readers.clj[c]?$" merge-data-readers
+                                              (java.util.regex.Pattern/quote log4j-plugins-path) merge-log4j-plugins}
+                                             (:handlers licences))
                     ;; Only the licence files that cannot be unpacked as they are. The patterns
                     ;; are applied to every JAR and to the class directory.
-                    :exclude (:exclude licences)}))
+                   :exclude (:exclude licences)}))
         (when reproducible?
           (make-reproducible! uber-file)))
 
