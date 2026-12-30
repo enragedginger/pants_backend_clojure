@@ -269,6 +269,10 @@ Your own code is not compiled ahead, and these libraries are loaded from source 
   one of your own.
 - One that several libraries have, each with a different version of the file.
 - One that another library loads more than once, with `:reload`.
+- One that defines a function or type a second time. If a library defines one of another library
+  anew, or a macro, constant or protocol, both are loaded from source.
+- One that turns assertions off with `(set! *assert* false)`. A test that has it on its classpath
+  loads all libraries from source, because assertions stay off for whatever is loaded next.
 - One that you name in `precompile_exclude`.
 - Every library namespace that requires one of these: compiled code cannot see a protocol, record
   or type that is loaded from source
@@ -289,12 +293,13 @@ precompile_exclude = ["midje.sweet", "cognitect.aws.**"]
 ```
 
 A macro can look at its surroundings when it is compiled: whether another library is there, a
-system property, an environment variable. In a precompiled library the answer is that of when it
-was compiled, with all the libraries of the resolve on the classpath and with
-`[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but without the
-environment variables of the test. If a library behaves otherwise in your tests than it should,
-put it in `precompile_exclude`. So too if a test loads a library again itself, with `:reload`: that
-does nothing to a library that is precompiled.
+system property, an environment variable, a file on the classpath. In a precompiled library the
+answer is that of when it was compiled, with all the libraries of the resolve on the classpath and
+with `[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but
+without the environment variables of the test and without your own files. If a library behaves
+otherwise in your tests than it should, put it in `precompile_exclude`. So too if a test loads a
+library again itself, with `:reload`: that does nothing to a library that is precompiled. And if
+your own code turns assertions off, a precompiled library that is loaded after it keeps its own.
 
 #### Concurrency slots for parallel tests
 

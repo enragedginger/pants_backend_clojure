@@ -18,7 +18,7 @@ python_sources(
 
 python_sources(
     name="test-fixtures",
-    sources=["tests/**/clojure_test_fixtures.py"],
+    sources=["tests/**/*_fixtures.py"],
     **parametrize("pants-2.33", resolve="pants-2.33"),
     **parametrize("pants-2.34", resolve="pants-2.34"),
 )
@@ -26,8 +26,8 @@ python_sources(
 python_tests(
     name="test-plugin-sources",
     sources=["tests/**/test_*.py"],
-    # The slowest file takes about three minutes on a cold cache. A test that hangs (a JVM
-    # that never exits, a download that never ends) is stopped instead of holding CI.
+    # The slowest file takes five to ten minutes in CI: split one that gets near the limit. A test
+    # that hangs (a JVM that never exits, a download that never ends) is stopped instead of holding CI.
     timeout=900,
     **parametrize("pants-2.33", resolve="pants-2.33"),
     **parametrize("pants-2.34", resolve="pants-2.34"),
