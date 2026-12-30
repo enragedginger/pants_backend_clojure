@@ -404,6 +404,7 @@ the application started again when its code changes; see
 | Package | `pants package path/to:jar` | Build an uberjar |
 | Run | `pants run path/to:jar -- args` | Build an uberjar and run it. See [Running the JAR](docs/aot_compilation.md#running-the-jar) |
 | Generate deps.edn | `pants generate-deps-edn` | Generate a deps.edn for IDE and tool integration |
+| Export | `pants export --resolve=jvm-default` | Write a resolve's JARs and its classpath, for clojure-lsp and other tools |
 
 ## IDE and Tooling Integration
 
@@ -444,14 +445,54 @@ This is also an integration point for Clojure tools that aren't directly support
 
 You'll probably want to add `deps.edn` to your `.gitignore` since it's a generated file.
 
+### clojure-lsp, and tools that take a classpath
+
+`pants export` writes the classpath of a JVM resolve for tools that need nothing else, such as
+clojure-lsp. It needs neither a `deps.edn` nor the Clojure CLI, and the JARs are exactly those of
+the lockfile:
+
+```bash
+pants export --resolve=jvm-default
+```
+
+This writes to `dist/export/jvm/jvm-default/` (`dist` is `[GLOBAL].pants_distdir`):
+- Every JAR of the resolve's lockfile
+- `classpath`, a file of one line, with absolute paths: the source roots of the resolve's Clojure
+  and Java code and of the `resources` that the Clojure code depends on, then the JARs
+
+For clojure-lsp, put this in `.lsp/config.edn`:
+
+```clojure
+{:project-specs [{:project-path "dist/export/jvm/jvm-default/classpath"
+                  :classpath-cmd ["cat" "dist/export/jvm/jvm-default/classpath"]}]}
+```
+
+Both lines name the exported file. clojure-lsp keeps the classpath it has found, and looks at the
+content of the file at `:project-path` to tell whether to ask for it again: with `pants.toml`
+there, it would go on looking for the JARs of an earlier export. Until the first export the file
+is not there. clojure-lsp then starts without your dependencies, and without your source roots if
+those are not `src` and `test` at the top of the repository.
+
+- After you change dependencies or source roots, run `pants generate-lockfiles` and `pants export`
+  again, and restart clojure-lsp. Changes to your code need neither. If you replace the file of a
+  `jvm_artifact` with `jar=` and keep its version, the classpath stays the same: delete
+  clojure-lsp's cache, `.lsp/.cache`, too.
+- First-party Java is on the classpath as source, which is what clojure-lsp reads. It is not
+  compiled, so a JVM started with this classpath does not have those classes; `pants repl` does.
+  First-party Scala and Kotlin, which clojure-lsp does not read, are left out.
+- Set your [source roots](#source-roots). With Pants' defaults, code that is under no `src` has the
+  whole repository for its root, and clojure-lsp then reads all of it, `dist/` included.
+- clojure-lsp copies the clj-kondo configuration of libraries into `.clj-kondo/`, which
+  `pants lint` may then use too: see [Linting with clj-kondo](#linting-with-clj-kondo).
+
 ## Configuration
 
 ### Source roots
 
 Clojure finds the file of a namespace by its path from a source root: `my.app.core` is
 `my/app/core.clj` under one. Pants has to be told where the source roots are, in `pants.toml`,
-and every goal of this backend goes by them: `test`, `check`, `package`, `repl` and
-`generate-deps-edn`.
+and every goal of this backend goes by them: `test`, `check`, `package`, `repl`,
+`generate-deps-edn` and `export`.
 
 ```toml
 [source]

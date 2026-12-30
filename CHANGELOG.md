@@ -51,6 +51,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   making it a dependency of your code. The artifacts are fetched without a lockfile and
   resolved together with nREPL. Both are meant to be set per developer, by an editor or in
   `~/.pants.rc`. See "Editor middleware" in `docs/repl-usage.md`.
+- `pants export --resolve=<resolve>` of a JVM resolve writes its JARs to
+  `dist/export/jvm/<resolve>/`, with a `classpath` file that has the resolve's source roots and
+  those JARs. clojure-lsp can read it, without a `deps.edn`: see "IDE and Tooling Integration" in
+  the README ([#30](https://github.com/enragedginger/pants_backend_clojure/issues/30)).
 
 ### Changed
 
