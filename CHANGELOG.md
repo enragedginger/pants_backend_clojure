@@ -49,6 +49,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- `pants run` of a `clojure_deploy_jar`: it packages the JAR and runs it as `java -jar` does, with
+  the JDK that Pants manages. Arguments for the application go after `--`. With
+  `restartable=True` on the target, the application is started again when its code changes
+  ([#31](https://github.com/enragedginger/pants_backend_clojure/issues/31)).
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
 - `aot_namespaces` on `clojure_deploy_jar` names namespaces to compile besides `main` and what that
@@ -60,6 +64,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   making it a dependency of your code. The artifacts are fetched without a lockfile and
   resolved together with nREPL. Both are meant to be set per developer, by an editor or in
   `~/.pants.rc`. See "Editor middleware" in `docs/repl-usage.md`.
+- `pants export --resolve=<resolve>` of a JVM resolve writes its JARs to
+  `dist/export/jvm/<resolve>/`, with a `classpath` file that has the resolve's source roots and
+  those JARs. clojure-lsp can read it, without a `deps.edn`: see "IDE and Tooling Integration" in
+  the README ([#30](https://github.com/enragedginger/pants_backend_clojure/issues/30)).
 
 ### Changed
 
@@ -75,6 +83,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependency inference has clj-kondo analyse first-party files about 32 at a time, where it
   used to start it once for each file. Inference is much faster in a large repository when
   nothing is cached.
+- `pants lint` analyses all first-party files once, and no longer twice, where macros carry
+  clj-kondo configuration in their metadata (`:clj-kondo/lint-as` and the like). The few files
+  that may have such macros are analysed first. It still takes two passes where one might not be
+  enough: with `:refer :all` or `use` of anything but Clojure's own namespaces, and with hooks
+  that call `ns-analysis` or may generate a `:refer :all`. If your hooks only use `ns-analysis` to
+  report findings, turn off `[clj-kondo].two_passes_for_hooks` to have one pass. Findings can
+  differ in rare cases, where the two passes were not enough or left something outdated behind:
+  where one macro with such configuration defines another one, or makes clj-kondo ignore a
+  definition.
 
 ## [0.4.0] - 2026-12-09
 

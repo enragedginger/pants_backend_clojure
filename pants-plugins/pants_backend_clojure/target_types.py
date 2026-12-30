@@ -5,6 +5,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 
 from pants.core.environments.target_types import EnvironmentField
+from pants.core.goals.run import RestartableField
 from pants.core.goals.test import (
     TestExtraEnvVarsField,
     TestFieldSet,
@@ -468,12 +469,15 @@ class ClojureDeployJarTarget(Target):
         JvmResolveField,
         JvmJdkField,
         OutputPathField,
+        RestartableField,
     )
     help = (
         "A Clojure application packaged as an executable JAR (uberjar).\n\n"
         "The main namespace will be AOT compiled along with all its transitive "
         "dependencies. All dependencies are packaged into a single JAR file that can be "
         "executed with `java -jar`. Set `direct_linking=True` to compile with direct linking.\n\n"
+        "`pants run` packages the JAR and starts it, with the JDK of the `jdk` field. Arguments for "
+        "the application go after `--`.\n\n"
         "The main namespace must have (:gen-class) in its ns declaration and, to be "
         "started with `java -jar`, define a -main function.\n\n"
         "To create a source-only JAR (no AOT compilation), use 'clojure.main' as the "

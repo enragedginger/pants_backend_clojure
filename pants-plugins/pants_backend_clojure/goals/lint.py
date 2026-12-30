@@ -14,9 +14,10 @@ outlives a process. What a file is told about another namespace therefore depend
 namespace's source and on nothing that happened before.
 
 What a macro says in its own metadata about how it is to be read, clj-kondo writes down in
-the run that analyses the macro and applies from its next run on. A stage that found such
-configuration is therefore run a second time, so that what it leaves is what clj-kondo would
-settle on, and does not depend on how many times it happened to have been run.
+the run that analyses the macro and applies from its next run on. So the few first-party files
+that may have such macros are analysed before all of them are. A stage that comes upon more such
+configuration than it was given is run a second time, so that what it leaves is what clj-kondo
+would settle on, and does not depend on how many times it happened to have been run.
 """
 
 from __future__ import annotations
@@ -66,6 +67,7 @@ from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
 from pants_backend_clojure.clj_kondo_config import config_paths
+from pants_backend_clojure.clj_kondo_macros import may_configure_macros, needs_two_passes
 from pants_backend_clojure.subsystems.clj_kondo import CLJ_KONDO_ENV, CljKondo
 from pants_backend_clojure.target_types import CljKondoFieldSet, ClojureSourceField
 
@@ -177,8 +179,12 @@ async def _subset(digest: Digest, globs: Iterable[str]) -> Digest:
     return await digest_subset_to_digest(DigestSubset(digest, PathGlobs(globs)))
 
 
+async def _file_names(digest: Digest) -> set[str]:
+    return set((await digest_to_snapshot(digest)).files)
+
+
 async def _has_files(digest: Digest) -> bool:
-    return bool((await digest_to_snapshot(digest)).files)
+    return bool(await _file_names(digest))
 
 
 @dataclass(frozen=True)
@@ -255,6 +261,16 @@ async def find_user_config(_: UserConfigRequest, clj_kondo: CljKondo) -> UserCon
             "brings it back."
         )
     return UserConfig(digest)
+
+
+def _to_analyse(files: tuple[str, ...]) -> tuple[str, ...]:
+    """What to name to clj-kondo to have it analyse these files, which are all the Clojure files of its sandbox."""
+    if sum(len(file) + 1 for file in files) <= _MAX_FILE_ARGUMENTS:
+        return files  # In order of name.
+    # The directories they are in, then. The sandbox holds no Clojure but these files, and the
+    # hooks in directories that `:config-paths` names, which do no harm in the cache. clj-kondo's
+    # own directory is not one of them, whatever lives there.
+    return tuple(sorted({file.split("/")[0] for file in files} - {_CONFIG_DIR}))
 
 
 async def _analysis_for_resolve(
@@ -343,25 +359,53 @@ async def _analysis_for_resolve(
     # else was on the command line.
     sources = await determine_source_files(SourceFilesRequest(target[ClojureSourceField] for target in first_party))
     files = sources.snapshot.files
-    if sum(len(file) + 1 for file in files) <= _MAX_FILE_ARGUMENTS:
-        to_analyse = files  # In order of name.
-    else:
-        # The directories they are in, then. The sandbox holds no Clojure but these files, and
-        # the hooks in directories that `:config-paths` names, which do no harm in the cache.
-        # clj-kondo's own directory is not one of them, whatever lives there.
-        to_analyse = tuple(sorted({file.split("/")[0] for file in files} - {_CONFIG_DIR}))
+    analyse_files = (*analyse, "--lint", *_to_analyse(files))
     description = f"Analyse the {pluralize(len(files), 'first-party Clojure file')} of the resolve `{resolve}` for clj-kondo"
-    with_sources = await merge_digests(MergeDigests([tool_and_config, library_configs, sources.snapshot.digest]))
+    with_config = await merge_digests(MergeDigests([tool_and_config, library_configs]))
+
+    # Macros can carry clj-kondo configuration in their metadata. It has to be known before all files
+    # are analysed, so the few files that may contain such macros are analysed first. Editing any
+    # other file does not run this step again.
+    of_libraries = analysis
+    contents = await get_digest_contents(sources.snapshot.digest)
+    with_macros = tuple(sorted(file.path for file in contents if may_configure_macros(file.content)))
+    if with_macros:
+        config, imported_config = await concurrently(get_digest_contents(user_config_tree), get_digest_contents(library_configs))
+        # Otherwise this step is left out. The pass over all files below then finds the
+        # configuration, and is repeated with the results of the first one.
+        if not needs_two_passes(
+            ((file.path, file.content) for file in contents),
+            ((file.path, file.content) for file in (*config, *imported_config)),
+            check_hooks=clj_kondo.two_passes_for_hooks,
+        ):
+            only_with_macros = await _subset(sources.snapshot.digest, [glob.escape(file) for file in with_macros])
+            macro_configs = await _analysis_of(
+                f"Look for clj-kondo configuration in the macros of {pluralize(len(with_macros), 'file')} of the resolve `{resolve}`",
+                (*analyse, "--lint", *_to_analyse(with_macros)),
+                await merge_digests(MergeDigests([with_config, only_with_macros, analysis])),
+                (_INLINE_CONFIGS,),
+            )
+            # Keep the configuration, which includes that of the libraries' macros, but not the
+            # analysis of these files: that was done without the configuration.
+            libraries_analysis = await _subset(analysis, [f"{directory}/**" for directory in _CACHED_ANALYSIS])
+            analysis = await merge_digests(MergeDigests([libraries_analysis, macro_configs]))
+
+    with_sources = await merge_digests(MergeDigests([with_config, sources.snapshot.digest]))
     macro_configs_before = await _subset(analysis, [f"{_INLINE_CONFIGS}/**"])
-    analysis = await _analysis_of(
-        description, (*analyse, "--lint", *to_analyse), await merge_digests(MergeDigests([with_sources, analysis])), _ANALYSIS
-    )
+    analysis = await _analysis_of(description, analyse_files, await merge_digests(MergeDigests([with_sources, analysis])), _ANALYSIS)
+    macro_configs = await _subset(analysis, [f"{_INLINE_CONFIGS}/**"])
+    if with_macros and await _file_names(macro_configs_before) - await _file_names(macro_configs):
+        # Two files have the same namespace, and clj-kondo only keeps the configuration of the last one.
+        # This analysis used that of the other one, so do it again as if that had not been found.
+        macro_configs_before = await _subset(of_libraries, [f"{_INLINE_CONFIGS}/**"])
+        with_libraries = await merge_digests(MergeDigests([with_sources, of_libraries]))
+        analysis = await _analysis_of(description, analyse_files, with_libraries, _ANALYSIS)
     if await _subset(analysis, [f"{_INLINE_CONFIGS}/**"]) != macro_configs_before:
-        # A first-party macro says how it is to be read. The files that use it were analysed
-        # before that was known.
+        # A first-party macro says how it is to be read, and that was not known. The files that
+        # use it were analysed without it.
         analysis = await _analysis_of(
             f"{description}, with the configuration of its macros",
-            (*analyse, "--lint", *to_analyse),
+            analyse_files,
             await merge_digests(MergeDigests([with_sources, analysis])),
             _ANALYSIS,
         )

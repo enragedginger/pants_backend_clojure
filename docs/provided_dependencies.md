@@ -379,6 +379,10 @@ If you get `ClassNotFoundException` for a class that should be provided:
 2. Check the version compatibility between your code and the provided library
 3. Ensure the library is on the runtime classpath
 
+`pants run` of the target runs the JAR as it is, so provided classes are missing there too. If
+they are needed to start the application, run it where they are supplied, or give it a second
+`clojure_deploy_jar` without `provided` to run on your machine.
+
 ### JAR Still Contains Excluded Dependencies
 
 If dependencies marked as provided still appear in the JAR:
