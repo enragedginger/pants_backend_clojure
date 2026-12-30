@@ -41,9 +41,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does. Code that reads one as it is loaded failed in `check` alone.
 - An error from clj-kondo during inference shows the end of its output, and names the file at
   fault where several were analysed together.
+- A compiled deploy jar built with `[jvm].reproducible_jars` runs its compiled code. Every file in
+  the jar had the same time, and Clojure then compiles the source and passes over the classes: the
+  application compiled itself, its libraries and Clojure each time it was started, and
+  `direct_linking` had no effect. (`Created-By` now stays in the manifest of such a jar.)
+- A Clojure file of yours among `resources` that replaces a library's namespace is the one that a
+  deploy jar loads, also when the library ships that namespace compiled. (A `.clj` file does not
+  give way to a `.cljc` one: that is Clojure's own order.)
 
 ### Added
 
+- `pants run` of a `clojure_deploy_jar`: it packages the JAR and runs it as `java -jar` does, with
+  the JDK that Pants manages. Arguments for the application go after `--`. With
+  `restartable=True` on the target, the application is started again when its code changes
+  ([#31](https://github.com/enragedginger/pants_backend_clojure/issues/31)).
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
 - `[clojure-test-runner].precompile_libraries` and `precompile_exclude`: see "Changed".
@@ -52,6 +63,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   making it a dependency of your code. The artifacts are fetched without a lockfile and
   resolved together with nREPL. Both are meant to be set per developer, by an editor or in
   `~/.pants.rc`. See "Editor middleware" in `docs/repl-usage.md`.
+- `pants export --resolve=<resolve>` of a JVM resolve writes its JARs to
+  `dist/export/jvm/<resolve>/`, with a `classpath` file that has the resolve's source roots and
+  those JARs. clojure-lsp can read it, without a `deps.edn`: see "IDE and Tooling Integration" in
+  the README ([#30](https://github.com/enragedginger/pants_backend_clojure/issues/30)).
 
 ### Changed
 

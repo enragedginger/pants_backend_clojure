@@ -57,6 +57,8 @@ jobs:
           output="$(java -jar dist/projects.example.hello-app.src/hello-jar.jar)"
           echo "$output"
           echo "$output" | grep -q "Hello from Clojure AOT compilation!"
+          output="$(pants run projects/example/hello-app/src:hello-jar)"
+          echo "$output" | grep "Hello from Clojure AOT compilation!"
 
       - name: Upload pants.log
         if: always()

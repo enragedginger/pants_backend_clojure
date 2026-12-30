@@ -13,11 +13,13 @@ from pants_backend_clojure import (
 )
 from pants_backend_clojure.goals import (
     check,
+    export,
     fmt,
     generate_deps,
     lint,
     package,
     repl,
+    run,
     test,
 )
 from pants_backend_clojure.subsystems import tools_build
@@ -58,8 +60,10 @@ def rules():
         *lint.rules(),
         *test.rules(),
         *repl.rules(),
+        *run.rules(),
         *dependency_inference.rules(),
         *generate_deps.rules(),
+        *export.rules(),
         *check.rules(),
         *clojure_symbol_mapping.rules(),
         *namespace_analysis.rules(),
