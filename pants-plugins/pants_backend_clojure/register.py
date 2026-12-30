@@ -14,11 +14,13 @@ from pants_backend_clojure import (
 from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
 from pants_backend_clojure.goals import (
     check,
+    export,
     fmt,
     generate_deps,
     lint,
     package,
     repl,
+    run,
     test,
 )
 from pants_backend_clojure.goals.fetch_git_deps import rules as fetch_git_deps_rules
@@ -61,8 +63,10 @@ def rules():
         *lint.rules(),
         *test.rules(),
         *repl.rules(),
+        *run.rules(),
         *dependency_inference.rules(),
         *generate_deps.rules(),
+        *export.rules(),
         *check.rules(),
         *clojure_symbol_mapping.rules(),
         *namespace_analysis.rules(),

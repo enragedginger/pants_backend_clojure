@@ -17,14 +17,12 @@ from pathlib import PurePath
 from urllib.parse import urlsplit, urlunsplit
 
 from pants.base.build_root import BuildRoot
-from pants.core.target_types import ResourceSourceField
 from pants.engine.console import Console
 from pants.engine.fs import EMPTY_DIGEST, CreateDigest, FileContent, PathGlobs, Workspace
 from pants.engine.goal import Goal, GoalSubsystem
-from pants.engine.internals.graph import transitive_targets
 from pants.engine.intrinsics import create_digest, path_globs_to_digest
-from pants.engine.rules import collect_rules, concurrently, goal_rule, implicitly
-from pants.engine.target import AllTargets, Target, TransitiveTargetsRequest
+from pants.engine.rules import collect_rules, goal_rule, implicitly
+from pants.engine.target import AllTargets, Target
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, get_coursier_lockfile_for_resolve
 from pants.jvm.resolve.coursier_setup import CoursierSubsystem
 from pants.jvm.resolve.key import CoursierResolveKey
@@ -35,15 +33,14 @@ from pants.jvm.target_types import (
     JvmArtifactGroupField,
     JvmArtifactJarSourceField,
     JvmArtifactUrlField,
-    JvmResolveField,
 )
 from pants.option.option_types import BoolOption, StrOption
-from pants.source.source_root import SourceRootsRequest, get_source_roots
 from pants.util.strutil import softwrap
 
+from pants_backend_clojure import resolve_source_roots
 from pants_backend_clojure.git_dependencies import GitDepsRootField, GitPathsField, GitShaField, GitUrlField
 from pants_backend_clojure.goals.repl import NReplSubsystem, RebelSubsystem
-from pants_backend_clojure.target_types import ClojureSourceField, ClojureTestSourceField
+from pants_backend_clojure.resolve_source_roots import ResolveSourceRootsRequest, find_resolve_source_roots, in_resolve
 
 logger = logging.getLogger(__name__)
 
@@ -362,14 +359,6 @@ def format_deps_edn(deps_edn: DepsEdn) -> str:
 # -----------------------------------------------------------------------------------------------
 
 
-def _in_resolve(target: Target, jvm: JvmSubsystem, resolve: str) -> bool:
-    return target.has_field(JvmResolveField) and target[JvmResolveField].normalized_value(jvm) == resolve
-
-
-def _resource_files(targets: Iterable[Target]) -> set[str]:
-    return {target[ResourceSourceField].file_path for target in targets if target.has_field(ResourceSourceField)}
-
-
 @goal_rule
 async def generate_deps_edn_goal(
     console: Console,
@@ -438,14 +427,9 @@ async def generate_deps_edn_goal(
         )
         return GenerateDepsEdn(exit_code=1)
 
-    sources = [target for target in all_targets if _in_resolve(target, jvm, resolve) and target.has_field(ClojureSourceField)]
-    # The source field of a test is a kind of `ClojureSourceField`.
-    tests = [target for target in sources if target.has_field(ClojureTestSourceField)]
-    sources = [target for target in sources if not target.has_field(ClojureTestSourceField)]
-
     declared: dict[tuple[str, str], DeclaredArtifact] = {}
     for target in all_targets:
-        if _in_resolve(target, jvm, resolve) and target.has_field(JvmArtifactArtifactField):
+        if in_resolve(target, jvm, resolve) and target.has_field(JvmArtifactArtifactField):
             coordinate = (target[JvmArtifactGroupField].value, target[JvmArtifactArtifactField].value)
             # Two targets may declare one artifact. Then it has the exclusions of both.
             already = declared.get(coordinate, DeclaredArtifact())
@@ -457,22 +441,7 @@ async def generate_deps_edn_goal(
                 git=_git_coordinate(target) or already.git,
             )
 
-    # The resources that the code depends on are on its classpath in Pants, and so their source
-    # roots are paths here: `(io/resource "config.edn")` is to find the file in an editor's REPL
-    # as it does in `pants repl`. Which resources those are is a matter of dependencies, declared
-    # and inferred, since a `resources` target has no resolve of its own.
-    of_sources, of_tests = await concurrently(
-        transitive_targets(TransitiveTargetsRequest([target.address for target in sources]), **implicitly()),
-        transitive_targets(TransitiveTargetsRequest([target.address for target in tests]), **implicitly()),
-    )
-    source_files = {target[ClojureSourceField].file_path for target in sources} | _resource_files(of_sources.closure)
-    test_files = ({target[ClojureSourceField].file_path for target in tests} | _resource_files(of_tests.closure)) - source_files
-
-    # The paths are Pants' source roots, those of `[source]` in pants.toml: the directories that
-    # `test`, `check`, `package` and the REPL look namespaces up from.
-    roots = await get_source_roots(SourceRootsRequest.for_files([*source_files, *test_files]))
-    paths = {roots.path_to_root[PurePath(file)].path for file in source_files}
-    test_paths = {roots.path_to_root[PurePath(file)].path for file in test_files} - paths
+    roots = await find_resolve_source_roots(ResolveSourceRootsRequest(resolve), **implicitly())
 
     deps, warnings = deps_of_resolve(lockfile.entries, declared, output_directory)
     repos, had_credentials = mvn_repos(coursier.repos)
@@ -481,8 +450,8 @@ async def generate_deps_edn_goal(
             resolve=resolve,
             regenerate=f"pants generate-deps-edn --resolve={shlex.quote(resolve)}"
             + ("" if output_path == "deps.edn" else f" --output-path={shlex.quote(output_path)}"),
-            paths=tuple(sorted(_relative_to(output_directory, path) for path in paths)),
-            test_paths=tuple(sorted(_relative_to(output_directory, path) for path in test_paths)),
+            paths=tuple(sorted(_relative_to(output_directory, path) for path in roots.sources)),
+            test_paths=tuple(sorted(_relative_to(output_directory, path) for path in roots.tests)),
             deps=deps,
             repos=repos,
             nrepl_version=nrepl.version,
@@ -506,7 +475,7 @@ async def generate_deps_edn_goal(
     console.print_stdout(
         f"Wrote {output_path} for the resolve `{resolve}`: {len(deps)} of its {len(declared)} declared artifacts "
         f"(the lockfile has {len(lockfile.entries)} JARs with what they bring), "
-        f"{len(paths)} source {'root' if len(paths) == 1 else 'roots'} and {len(test_paths)} for tests."
+        f"{len(roots.sources)} source {'root' if len(roots.sources) == 1 else 'roots'} and {len(roots.tests)} for tests."
     )
     if os.path.basename(output_path) != "deps.edn":
         console.print_stdout("The Clojure CLI reads a file named deps.edn, in the directory it is run in, and no other.")
@@ -524,4 +493,5 @@ async def generate_deps_edn_goal(
 def rules():
     return [
         *collect_rules(),
+        *resolve_source_roots.rules(),
     ]
