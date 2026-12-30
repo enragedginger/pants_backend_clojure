@@ -62,6 +62,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependency inference has clj-kondo analyse first-party files about 32 at a time, where it
   used to start it once for each file. Inference is much faster in a large repository when
   nothing is cached.
+- `pants lint` analyses all first-party files once, and no longer twice, where macros carry
+  clj-kondo configuration in their metadata (`:clj-kondo/lint-as` and the like). The few files
+  that may have such macros are analysed first. It still takes two passes where one might not be
+  enough: with `:refer :all` or `use` of anything but Clojure's own namespaces, and with hooks
+  that call `ns-analysis` or may generate a `:refer :all`. If your hooks only use `ns-analysis` to
+  report findings, turn off `[clj-kondo].two_passes_for_hooks` to have one pass. Findings can
+  differ in rare cases, where the two passes were not enough or left something outdated behind:
+  where one macro with such configuration defines another one, or makes clj-kondo ignore a
+  definition.
 
 ## [0.4.0] - 2026-12-09
 
