@@ -40,8 +40,6 @@ from pants.jvm.compile import (
     get_fallible_classpath_entry,
 )
 from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
-from pants.jvm.strip_jar import strip_jar as strip_jar_rules
-from pants.jvm.strip_jar.strip_jar import StripJarRequest, strip_jar
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.logging import LogLevel
@@ -330,22 +328,13 @@ async def _deploy_jar_classpaths(
     )
 
 
-async def _built_package(result: ToolsBuildUberjarResult, output_filename: str, reproducible: bool) -> BuiltPackage:
+async def _built_package(result: ToolsBuildUberjarResult, output_filename: str) -> BuiltPackage:
     """The jar tools.build wrote, at the path the target asks for.
 
     tools.build wrote it under its final name; here it is moved into its directory, which is a
     matter of digests and does not bring the jar's bytes into this process.
-
-    With `[jvm].reproducible_jars` it is first put through Pants' `strip_jar`, as Pants' own
-    `deploy_jar` is: entries sorted by name, their times set to one fixed moment, and the
-    manifest's attributes sorted and `Created-By` taken out. tools.build stamps entries with
-    the time of the build.
     """
     jar_digest = result.digest
-    if reproducible:
-        jar_digest = await strip_jar(
-            **implicitly(StripJarRequest(digest=jar_digest, filenames=(result.jar_path,), remote_cache_eligible=False))
-        )
     directory = os.path.dirname(output_filename)
     if directory:
         jar_digest = await add_prefix(AddPrefix(jar_digest, directory))
@@ -457,10 +446,11 @@ async def package_clojure_deploy_jar(
                 third_party_jars=classpaths.third_party_jars,
                 jar_order=classpaths.jar_order,
                 left_out_jars=classpaths.left_out_jars,
+                reproducible=jvm.reproducible_jars,
             ),
             **implicitly(),
         )
-        return await _built_package(source_only_result, output_filename, jvm.reproducible_jars)
+        return await _built_package(source_only_result, output_filename)
 
     # =========================================================================
     # AOT-compiled JAR path (delegate to tools.build)
@@ -591,17 +581,17 @@ async def package_clojure_deploy_jar(
             third_party_jars=classpaths.third_party_jars,
             jar_order=classpaths.jar_order,
             left_out_jars=classpaths.left_out_jars,
+            reproducible=jvm.reproducible_jars,
         ),
         **implicitly(),
     )
 
-    return await _built_package(result, output_filename, jvm.reproducible_jars)
+    return await _built_package(result, output_filename)
 
 
 def rules():
     return [
         *collect_rules(),
         *jar_entries.rules(),
-        *strip_jar_rules.rules(),
         UnionRule(PackageFieldSet, ClojureDeployJarFieldSet),
     ]

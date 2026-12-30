@@ -94,8 +94,10 @@ def generate_build_script(
     aot: bool = True,
     compile_jars: tuple[str, ...] = (),
     uber_jars: tuple[str, ...] = (),
+    own_jars_count: int = 0,
     direct_linking: bool = False,
     compile_jvm_options: tuple[str, ...] = (),
+    reproducible: bool = False,
 ) -> str:
     """Generate a tools.build script that uses Pants-provided classpaths.
 
@@ -123,10 +125,12 @@ def generate_build_script(
             leaves out are not among them), in order of precedence:
             of a file that several have, the first one's copy is kept. The application's own
             sources and compiled classes come before all of them.
+        own_jars_count: How many of `uber_jars`, from the first, are built from this repository.
         direct_linking: Whether to compile with Clojure's `:direct-linking`. It holds for every
             namespace the compile reaches, not the main one alone.
         compile_jvm_options: JVM options for the JVM that tools.build starts to compile in. That
             JVM is not this script's, and inherits none of its options.
+        reproducible: Whether to write the jar with sorted entries and fixed times.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
 
@@ -165,6 +169,7 @@ def generate_build_script(
 (def provided-namespaces [{provided_namespaces_vec}])
 (def provided-jar-namespaces [{provided_jar_namespaces_vec}])
 (def aot? {"true" if aot else "false"})
+(def reproducible? {"true" if reproducible else "false"})
 ;; What compile-clj binds *compiler-options* to around the compile, in the JVM it starts. The
 ;; binding is in force for everything that compile loads, so for the namespaces the main one
 ;; requires as well. nil is the compiler's own defaults.
@@ -175,6 +180,8 @@ def generate_build_script(
 ;; listing comes in whatever order the file system likes.
 (def compile-jars [{compile_jars_vec}])
 (def uber-jars [{uber_jars_vec}])
+;; Those of them that are not libraries: they come first.
+(def own-jars (set (take {own_jars_count} uber-jars)))
 ;; `uber` insists on a :class-dir and decides for itself where its files rank. It is given a
 ;; directory that does not exist; the real one leads the paths in `uber-libs`.
 (def no-class-dir "no-classes")
@@ -673,6 +680,116 @@ def generate_build_script(
     {{:exclude (mapv #(java.util.regex.Pattern/quote %) aside)
       :handlers (into {{}} (for [paths groups] [(java.util.regex.Pattern/quote (target-of paths)) :append-dedupe]))}}))
 
+;; ---------------------------------------------------------------------------
+;; Which of a namespace's files is loaded
+;;
+;; Where a namespace is there both as source and compiled, Clojure looks at the times of the
+;; two files, and loads the class only when it is the newer one. In a jar these are the times
+;; of the entries, which may be no finer than two seconds.
+;;
+;; So what was compiled here has to be newer than its source, which can have any time where it
+;; comes from a library's JAR. And your source has to be newer than the class that a library has
+;; of the same namespace, also where it comes in a JAR, as a file among `resources` does.
+;;
+;; Between two libraries the times stay as they are. One may well have classes of the other's
+;; namespaces, against which its own are compiled: with the source loaded instead, a protocol
+;; would be another one than the one that its records implement.
+;; ---------------------------------------------------------------------------
+
+(defn namespace-files
+  "The sources and loader classes in JARs, by the path of the namespace, in the order of the JARs.
+  Paths and names have no leading slash, which uber leaves out too."
+  [jars]
+  (reduce
+    (fn [found jar]
+      ;; A file that cannot be read as a zip puts nothing into the jar either.
+      (try
+        (with-open [zip (java.util.zip.ZipFile. (io/file jar))]
+          (reduce
+            (fn [found entry]
+              (if-let [[_ name path] (re-matches #"/?((.+?)(?:\\.cljc?|__init\\.class))" (.getName entry))]
+                (update found path (fnil conj [])
+                        {{:jar jar :entry (.getName entry) :name name :time (.getTime entry) :class? (str/ends-with? name ".class")}})
+                found))
+            found
+            (enumeration-seq (.entries zip))))
+        (catch java.io.IOException _ found)))
+    {{}}
+    jars))
+
+(defn copy-sources-that-replace-classes!
+  "Copy into dir the source of each namespace that a JAR of the application's own has as source
+  alone, and a library compiled. In dir it is compiled if it is needed, and gets the time of the
+  application's other sources."
+  [dir files-by-path]
+  (doseq [[path files] files-by-path
+          :let [jar (:jar (first files))
+                [of-first-jar of-others] (split-with #(= jar (:jar %)) files)]
+          :when (and (own-jars jar)
+                     (not-any? :class? of-first-jar)
+                     (some :class? of-others)
+                     (not-any? #(.exists (io/file dir (str path %))) [".clj" ".cljc"]))
+          ;; Of a .clj and a .cljc, Clojure loads the first.
+          :let [{{:keys [name entry]}} (first (sort-by :name of-first-jar))
+                target (io/file dir name)]]
+    (io/make-parents target)
+    (with-open [zip (java.util.zip.ZipFile. (io/file jar))
+                in (.getInputStream zip (.getEntry zip entry))]
+      (io/copy in target))))
+
+(defn set-times!
+  "Give the files in dir the time of now, or a later one where it takes that to load the right
+  file: a source is newer than the class that a JAR has of its namespace, and a class that was
+  compiled here is newer than any source of its namespace."
+  [dir files-by-path]
+  (let [now (System/currentTimeMillis)
+        later 2000
+        newest (fn [path class?]
+                 (transduce (comp (filter #(= class? (:class? %))) (map :time)) max 0 (files-by-path path)))
+        source-time (fn [path] (max now (+ later (newest path true))))]
+    (doseq [name (class-files-and-others dir)
+            :let [[_ path extension] (re-matches #"(.+?)(\\.cljc?|__init\\.class)" name)]]
+      (.setLastModified (io/file dir name)
+                        (case extension
+                          nil now
+                          "__init.class" (+ later (max (source-time path) (newest path false)))
+                          (source-time path))))))
+
+(defn compiled-namespaces-in-use
+  "The loader classes that Clojure loads from a jar, and not the source beside them, by the
+  entries' names. As clojure.lang.RT/load has it, which looks for a .cljc only without a .clj."
+  [zip]
+  (set (for [entry (enumeration-seq (.entries zip))
+             :let [name (.getName entry)]
+             :when (str/ends-with? name "__init.class")
+             :let [path (subs name 0 (- (count name) (count "__init.class")))
+                   source (or (.getEntry zip (str path ".clj")) (.getEntry zip (str path ".cljc")))]
+             :when (or (nil? source) (> (.getTime entry) (.getTime source)))]
+         name)))
+
+(defn make-reproducible!
+  "Write a jar anew, with its entries in the order of their names and at one fixed time: but two
+  seconds later, which is as fine as a jar has it, where Clojure loads a class and not the
+  source. With the same time for both it would compile the source each time the jar is run."
+  [path]
+  (let [jar (io/file path)
+        written (io/file (str path ".reproducible"))
+        ;; An entry has the time of a clock on the wall. So this gives the same one in every time zone.
+        time-at (fn [second] (.getTimeInMillis (java.util.GregorianCalendar. 2000 0 1 0 0 second)))
+        manifest "META-INF/MANIFEST.MF"]
+    (with-open [zip (java.util.zip.ZipFile. jar)
+                out (java.util.zip.ZipOutputStream. (io/output-stream written))]
+      (let [compiled (compiled-namespaces-in-use zip)]
+        ;; The manifest comes first, where a jar that is read as a stream has to have it.
+        (doseq [name (sort-by (juxt #(not= manifest %) identity) (map #(.getName %) (enumeration-seq (.entries zip))))]
+          (.putNextEntry out (doto (java.util.zip.ZipEntry. name) (.setTime (time-at (if (compiled name) 2 0)))))
+          (with-open [in (.getInputStream zip (.getEntry zip name))]
+            (io/copy in out))
+          (.closeEntry out))))
+    (io/delete-file jar)
+    (when-not (.renameTo written jar)
+      (throw (ex-info (str "Could not rename " written " to " jar) {{}})))))
+
 (defn check-jars-exist!
   "uber passes over a path that does not exist without a word. A JAR missing here is a bug in
   the layout of this build, and the jar would be built without it."
@@ -694,7 +811,8 @@ def generate_build_script(
           ;; compile-clj uses :classpath-roots
           compile-basis {{:classpath-roots compile-cp}}
           ;; uber uses :libs map where each lib has :paths
-          uber-basis {{:libs (uber-libs class-dir uber-jars)}}]
+          uber-basis {{:libs (uber-libs class-dir uber-jars)}}
+          files-by-path (namespace-files uber-jars)]
 
       (when aot?
         (println "compile-libs:" (count compile-jars) "JARs"))
@@ -712,6 +830,9 @@ def generate_build_script(
       (println "Copying source files to" class-dir)
       (b/copy-dir {{:src-dirs ["src"]
                     :target-dir class-dir}})
+      (copy-sources-that-replace-classes! class-dir files-by-path)
+      ;; For the compile, which looks into class-dir first, and again below for what it writes.
+      (set-times! class-dir files-by-path)
 
       (when aot?
         ;; AOT compile main namespace (Clojure transitively compiles all required namespaces)
@@ -747,6 +868,7 @@ def generate_build_script(
 
         ;; Build the uberjar from the class directory and the JARs that were named. `uber`
         ;; also merges what several JARs have a file for: META-INF/services, data_readers, notices.
+        (set-times! class-dir files-by-path)
         (println "Building uberjar" (str uber-file "...") "Main-Class:" main-class)
         (let [licences (set-aside-licences! class-dir uber-jars)]
           (b/uber {{:basis uber-basis
@@ -760,7 +882,9 @@ def generate_build_script(
                     :conflict-handlers (merge {{"^data_readers.clj[c]?$" merge-data-readers}} (:handlers licences))
                     ;; Only the licence files that cannot be unpacked as they are. The patterns
                     ;; are applied to every JAR and to the class directory.
-                    :exclude (:exclude licences)}})))
+                    :exclude (:exclude licences)}}))
+        (when reproducible?
+          (make-reproducible! uber-file)))
 
       ;; Clean up classes directory
       (b/delete {{:path class-dir}})
@@ -814,6 +938,7 @@ class ToolsBuildUberjarRequest:
     jar_order: tuple[str, ...] = ()
     # The file names of the JARs on the runtime classpath that `provided` leaves out of the jar.
     left_out_jars: frozenset[str] = frozenset()
+    reproducible: bool = False  # Whether the entries have to be sorted and to have fixed times
 
 
 @dataclass(frozen=True)
@@ -870,8 +995,12 @@ async def build_uberjar_with_tools_build(
     #
     # The temporary directory comes last in both, where no other setting of it can undo it.
     temporary_directory_option = f"-Djava.io.tmpdir={_TEMPORARY_DIRECTORY}"
-    tools_jvm_options = (*tools_build.jvm_options, temporary_directory_option)
-    compile_jvm_options = (*jdk.global_jvm_options, *tools_build.compile_jvm_options, temporary_directory_option)
+    # Most times in a JAR are those of a clock on the wall, without a time zone, and some have one.
+    # Which of two is later must not depend on where the jar is built. Both JVMs need the option:
+    # the first sets times of files that the second compares with those in the JARs.
+    time_zone_option = ("-Duser.timezone=UTC",) if request.reproducible else ()
+    tools_jvm_options = (*tools_build.jvm_options, *time_zone_option, temporary_directory_option)
+    compile_jvm_options = (*jdk.global_jvm_options, *tools_build.compile_jvm_options, *time_zone_option, temporary_directory_option)
     timeout = tools_build.timeout
 
     # 2. Generate build script
@@ -900,8 +1029,10 @@ async def build_uberjar_with_tools_build(
         compile_jvm_options=compile_jvm_options,
         aot=request.aot,
         direct_linking=request.direct_linking,
+        reproducible=request.reproducible,
         compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
         uber_jars=tuple(f"uber-libs/{jar}" for jar in uber_jars),
+        own_jars_count=sum(jar not in request.third_party_jars for jar in uber_jars),
     )
 
     # 3. Create working directory structure

@@ -36,6 +36,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   does. Code that reads one as it is loaded failed in `check` alone.
 - An error from clj-kondo during inference shows the end of its output, and names the file at
   fault where several were analysed together.
+- A compiled deploy jar built with `[jvm].reproducible_jars` runs its compiled code. Every file in
+  the jar had the same time, and Clojure then compiles the source and passes over the classes: the
+  application compiled itself, its libraries and Clojure each time it was started, and
+  `direct_linking` had no effect. (`Created-By` now stays in the manifest of such a jar.)
+- A Clojure file of yours among `resources` that replaces a library's namespace is the one that a
+  deploy jar loads, also when the library ships that namespace compiled. (A `.clj` file does not
+  give way to a `.cljc` one: that is Clojure's own order.)
 
 ### Added
 
