@@ -11,6 +11,7 @@ from pants_backend_clojure import (
     provided_dependencies,
     tools_build_uberjar,
 )
+from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
 from pants_backend_clojure.goals import (
     check,
     export,
@@ -22,6 +23,7 @@ from pants_backend_clojure.goals import (
     run,
     test,
 )
+from pants_backend_clojure.goals.fetch_git_deps import rules as fetch_git_deps_rules
 from pants_backend_clojure.subsystems import tools_build
 from pants_backend_clojure.target_types import (
     ClojureDeployJarTarget,
@@ -43,6 +45,7 @@ def target_types():
         ClojureTestTarget,
         ClojureTestsGeneratorTarget,
         ClojureDeployJarTarget,
+        ClojureGitDepTarget,
         # `jvm_artifact` and the other JVM targets, which every JVM backend of Pants registers:
         # with them the plugin loads without `pants.backend.experimental.java` beside it.
         *jvm_common.target_types(),
@@ -71,6 +74,7 @@ def rules():
         *tools_build_uberjar.rules(),
         *jvm_common.rules(),
         *artifact_mapper.rules(),
+        *fetch_git_deps_rules(),
     ]
 
 

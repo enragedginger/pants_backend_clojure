@@ -367,6 +367,50 @@ In a report:
 
 What `pants test` prints, and how it exits, is the same with reports on or off.
 
+### `clojure_git_dep`
+
+A library at a commit of its git repository, as with `:git/url` and `:git/sha` in a deps.edn.
+
+```python
+clojure_git_dep(
+    name="malli",
+    group="metosin",
+    artifact="malli",
+    git_url="https://github.com/metosin/malli",
+    git_sha="fafce47298f89b947fd5de584cdc64cffff25964",
+    dependencies=[":dynaload", ":edamame"],
+)
+```
+
+`group` and `artifact` are the two parts of the library's name in a deps.edn (`metosin/malli`). Make its
+JAR, and put it in the lockfile:
+
+```bash
+pants fetch-git-deps ::
+pants generate-lockfiles
+```
+
+- **It replaces the released versions.** A library that asks for `metosin:malli` from Maven gets this
+  one, and there is only one copy on the classpath.
+- **`dependencies` are what the library itself needs**, as `jvm_artifact` or `clojure_git_dep`
+  targets. `fetch-git-deps` reads the library's deps.edn and tells you which are missing. You need not
+  repeat them: Clojure code that uses the library gets them, even if it only uses a
+  library that needs this one. Java and Scala code does not.
+- **The JARs are written to the directory `git` beside the BUILD file.** Everybody who makes the JAR of a commit
+  gets the same bytes, so you can commit them, or have everybody run `fetch-git-deps`, CI included. If your
+  `.gitignore` has `*.jar`, Pants does not see them. The error tells you what to add to
+  `pants.toml`.
+- **To use another commit**, change `git_sha`, run both commands again, and delete the old JAR.
+- `deps_root` is the directory of the library in a repository with several. `paths` are the
+  directories with its files, if they are not those of `:paths` in its deps.edn.
+- If a `clojure_deploy_jar` has the library in `provided`, name what it needs there as well.
+- For a private repository, git needs an SSH agent or a credential helper. It cannot ask for a
+  password, and a helper does not see all environment variables: `GH_TOKEN`, for one, is not passed on.
+  The commit is to be fetched on your machine: with remote execution, turn that off for this goal.
+
+Not supported: a library that has to be built first (`:deps/prep-lib`), files in Git LFS or in
+submodules, two libraries that need each other, and short commit ids.
+
 ### `clojure_deploy_jar`
 
 An executable uberjar with AOT compilation.
@@ -403,6 +447,7 @@ the application started again when its code changes; see
 |------|---------|-------------|
 | REPL | `pants repl --shell=nrepl path/to:target` | Start an nREPL server (`--shell=clojure` or `rebel` for a REPL in the terminal). See [REPL usage](docs/repl-usage.md) |
 | Test | `pants test ::` | Run clojure.test tests |
+| Fetch git libraries | `pants fetch-git-deps ::` | Make the JARs of [`clojure_git_dep`](#clojure_git_dep) targets |
 | Lint | `pants lint ::` | Static analysis with clj-kondo |
 | Format | `pants fmt ::` | Format code with cljfmt |
 | Check | `pants check ::` | Verify code compiles |

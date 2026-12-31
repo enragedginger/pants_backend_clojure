@@ -19,6 +19,7 @@ from pants.jvm.compile import (
 )
 from pants.util.logging import LogLevel
 
+from pants_backend_clojure.git_dependencies import ClojureGitDepFieldSet
 from pants_backend_clojure.target_types import (
     ClojureFieldSet,
     ClojureGeneratorFieldSet,
@@ -34,6 +35,7 @@ class CompileClojureSourceRequest(ClasspathEntryRequest):
         ClojureGeneratorFieldSet,
         ClojureTestFieldSet,
         ClojureTestGeneratorFieldSet,
+        ClojureGitDepFieldSet,
     )
 
 

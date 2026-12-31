@@ -19,8 +19,12 @@ from pants.engine.intrinsics import path_globs_to_digest
 from pants.engine.target import Target
 from pants.jvm.target_types import JvmArtifactJarSourceField
 
+from pants_backend_clojure.git_dependencies import raise_if_git_jars_are_missing
+
 
 async def validate_local_jar_paths(targets: Iterable[Target]) -> None:
+    targets = tuple(targets)
+    await raise_if_git_jars_are_missing(target[JvmArtifactJarSourceField] for target in targets)
     jar_paths = [
         os.path.join(tgt.address.spec_path, jar_value) for tgt in targets if (jar_value := tgt.get(JvmArtifactJarSourceField).value)
     ]
