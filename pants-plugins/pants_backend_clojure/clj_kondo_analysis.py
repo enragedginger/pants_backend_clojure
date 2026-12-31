@@ -95,7 +95,7 @@ _ANALYSIS_CONFIG_DIR = ".pants-clj-kondo/found"
 # in an `ns` form applies to that namespace. Neither configures a macro, and most files that
 # mention clj-kondo do so for one of these.
 _IGNORE_HINT = re.compile(rb"#_\s*(?::clj-kondo/ignore|\{\s*:clj-kondo/ignore[^{}]*\})")
-_NS_FORM = re.compile(rb"^\(ns\s.*?(?=^\(|\Z)", re.MULTILINE | re.DOTALL)
+_NS_FORM = re.compile(rb"^\(ns\s.*?(?=^[^\s;)]|\Z)", re.MULTILINE | re.DOTALL)
 
 # How often one analysis is run at most, while it keeps finding new configuration in macros.
 _MAX_ANALYSES = 5
@@ -112,7 +112,7 @@ _LINTED = (0, 2, 3)
 def may_configure_macros(source: bytes) -> bool:
     """Whether a source file may have a macro, or a function, with configuration in its metadata.
 
-    A wrong "no" only costs time: the analysis of all files then finds the configuration.
+    A wrong "no" only costs time: the analysis of all files then finds configuration that the first step did not.
     """
     return b"clj-kondo" in source and b"clj-kondo" in _NS_FORM.sub(b"", _IGNORE_HINT.sub(b"", source), count=1)
 
@@ -133,7 +133,7 @@ def clj_kondo_process(
     output_directories: tuple[str, ...] = (),
     extra_config_dir: str | None = None,
 ) -> Process:
-    """A clj-kondo process as this goal runs it: every one is made here."""
+    """A clj-kondo process as `pants lint` runs it: every one is made here."""
     return Process(
         argv=tuple(argv),
         input_digest=input_digest,
@@ -259,8 +259,9 @@ async def _analysis_in_one_pass(
         return after
     logger.warning(
         f"`[clj-kondo].single_analysis_pass` does not work for the resolve `{resolve}`: a macro with clj-kondo configuration in its "
-        "metadata defines another such macro, or a file with such a macro has the same namespace as another file. Pants now "
-        "analyses all files again, as it does without the option. So the option only costs time here: turn it off."
+        "metadata defines another such macro, a file with such a macro has the same namespace as another file, or Pants did not "
+        "recognise such a macro in the source. Pants now analyses all files again, as it does without the option. So the option "
+        "costs time for this resolve. Turn it off, unless it saves more in another resolve."
     )
     return None
 

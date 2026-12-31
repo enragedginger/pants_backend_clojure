@@ -382,8 +382,6 @@ def test_file_that_cannot_be_read_does_not_stop_the_others_from_being_linted(rul
     assert all(finding.startswith(("src/app/b.clj:", "src/app/broken.clj:")) for finding in found)
 
 
-# A macro that says in its own metadata how clj-kondo is to read it, a file that defines a var
-# with it, and a file that uses that var and one that is not there.
 @pytest.mark.parametrize(
     "source",
     [
@@ -393,6 +391,7 @@ def test_file_that_cannot_be_read_does_not_stop_the_others_from_being_linted(rul
         "(ns a)\n\n(defmacro m #:clj-kondo{:lint-as 'clojure.core/def} [x] x)\n",
         "(ns a {:clj-kondo/config '{:linters {}}}\n  (:require [b]))\n\n(defmacro m {:clj-kondo/lint-as 'clojure.core/def} [x] x)\n",
         "(defmacro m {:clj-kondo/lint-as 'clojure.core/def} [x] x)\n",
+        "(ns a)\n\n#?(:clj (defmacro m {:clj-kondo/lint-as 'clojure.core/def} [x] x))\n",
     ],
 )
 def test_file_that_may_configure_macros(source: str) -> None:
@@ -412,6 +411,8 @@ def test_file_that_names_clj_kondo_for_other_reasons(source: str) -> None:
     assert not may_configure_macros(source.encode())
 
 
+# A macro that says in its own metadata how clj-kondo is to read it, a file that defines a var
+# with it, and a file that uses that var and one that is not there.
 _MACRO_FILES = {
     "src/app/macros.clj": dedent(
         """\
@@ -695,7 +696,9 @@ _PAIR_FINDING = "src/app/far.clj:6:17: warning: Unresolved var: t/nothing"
 
 @pytest.mark.parametrize("options", [(), _IN_ONE_PASS])
 @pytest.mark.parametrize("helper_in", ["same_file", "other_file"])
-def test_macro_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner, helper_in: str, options: tuple[str, ...]) -> None:
+def test_macro_that_clj_kondo_copies_to_expand_it(
+    rule_runner: RuleRunner, helper_in: str, options: tuple[str, ...], caplog: pytest.LogCaptureFixture
+) -> None:
     """The copy reaches the analysis and the lint: without it, each use of the macro is an error."""
     files = {f"src/{path}": content for path, content in _PAIR_FILES.items()}
     if helper_in == "other_file":
@@ -724,6 +727,7 @@ def test_macro_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner, helpe
 
     assert findings(output) == [_PAIR_FINDING]
     assert "not found while loading hook" not in output
+    assert "single_analysis_pass" not in caplog.text
 
 
 def test_macro_of_a_library_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner) -> None:

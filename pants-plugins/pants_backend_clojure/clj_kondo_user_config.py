@@ -2,6 +2,8 @@
 
 Each file is linted with the nearest `.clj-kondo/config.edn` above it. For the one analysis of all files,
 the configurations of the modules are combined. `clj_kondo_config` reads and writes the files.
+
+This also says where things are in a `.clj-kondo` directory, for `clj_kondo_analysis` and the goal.
 """
 
 from __future__ import annotations
@@ -104,6 +106,8 @@ def module_of(config_dir: str) -> str:
     return posixpath.dirname(config_dir)
 
 
+# These helpers must stay above the rule that awaits them: Pants reads a rule's awaited calls when the
+# rule is declared, and takes a helper defined further down for a rule of its own.
 async def subset(digest: Digest, globs: Iterable[str]) -> Digest:
     return await digest_subset_to_digest(DigestSubset(digest, PathGlobs(globs)))
 

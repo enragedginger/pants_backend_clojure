@@ -703,7 +703,7 @@ single_analysis_pass = true
 
 Leave it off if any of these is true. Pants does not check, and findings can then be wrong or missing:
 
-- A `.clj` file has a `:refer :all` or a `use` of one of your own namespaces.
+- A `.clj` file has, or a hook generates, a `:refer :all` or a `use` of one of your own namespaces.
 - `:lint-as` has clj-kondo read a macro as `clojure.core/use`.
 - A hook generates definitions from what `ns-analysis` returns. Hooks that only use it to report
   findings are fine.
