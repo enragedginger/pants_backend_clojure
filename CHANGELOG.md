@@ -84,6 +84,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Dependency inference has clj-kondo analyse first-party files about 32 at a time, where it
   used to start it once for each file. Inference is much faster in a large repository when
   nothing is cached.
+- `pants lint` lints each file with the nearest `.clj-kondo/config.edn` above it, where it used to
+  lint all files with the one at the root of the repository. So findings can change in a repository
+  whose modules have a configuration of their own. Pants has to see these: put `"!.clj-kondo/"` in
+  `[GLOBAL].pants_ignore.add`, and not `"!/.clj-kondo/"`. `[clj-kondo].nearest_config = false` turns
+  this off. See "Linting with clj-kondo" in the README.
 - `pants lint` analyses all first-party files once, and no longer twice, where macros carry
   clj-kondo configuration in their metadata (`:clj-kondo/lint-as` and the like). The few files
   that may have such macros are analysed first. It still takes two passes where one might not be

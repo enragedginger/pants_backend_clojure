@@ -631,8 +631,27 @@ un-ignore it**, because it ignores every directory whose name starts with a dot:
 
 ```toml
 [GLOBAL]
-pants_ignore.add = ["!/.clj-kondo/"]
+pants_ignore.add = ["!.clj-kondo/"]
 ```
+
+A module can have a configuration of its own: each file is linted with the nearest
+`.clj-kondo/config.edn` above it, or else with the one at the root. Only the nearest counts, and it is
+not merged with those further up. That is the configuration that clj-kondo uses if you run it in the
+module's directory. To share settings between modules, put them in a directory that each of them names
+in `:config-paths`. Some details:
+
+- With `"!/.clj-kondo/"` in `pants_ignore.add`, Pants only sees the configuration at the root, and
+  uses it for all files. `[clj-kondo].nearest_config = false` does the same.
+- A `.clj-kondo` directory without a `config.edn` does not count, whatever else is in it.
+- The patterns in a module's `:exclude-files` and `:output` are matched with paths from the module's
+  directory. The findings show paths from the root of the repository.
+  A `:filename-pattern` in `:ns-groups` is different: it is matched with the path from the root.
+- If the `sources` of a target match the hooks in a module's `.clj-kondo` directory, such as
+  `**/*.clj` does, the hooks are taken for code of the module. Exclude them: `"!**/.clj-kondo/**"`.
+- What the macros of all modules define is worked out in one step, with all configurations
+  combined. So a macro should have the same configuration in every module that configures it, and two
+  different hooks should not have the same namespace. Do not use `^:replace` in a file that a
+  module's `config.edn` includes with `#include`: it would drop what the other modules say.
 
 To lint without any knowledge of third-party dependencies:
 

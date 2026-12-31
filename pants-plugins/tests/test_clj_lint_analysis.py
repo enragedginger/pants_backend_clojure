@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from textwrap import dedent
+from typing import Any
 
 import pytest
 from pants.core.goals.lint import LintResult
@@ -383,11 +384,11 @@ def analyses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
     """How many files each analysis of first-party files was given, in the order in which they ran."""
     counts = []
 
-    def recorded(argv: Iterable[str], input_digest: Digest, description: str, output_directories: tuple[str, ...] = ()) -> Process:
+    def recorded(argv: Iterable[str], input_digest: Digest, description: str, *args: Any) -> Process:
         argv = tuple(argv)
         if "--dependencies" in argv:
             counts.append(len(argv) - argv.index("--lint") - 1)
-        return clj_kondo_process(argv, input_digest, description, output_directories)
+        return clj_kondo_process(argv, input_digest, description, *args)
 
     monkeypatch.setattr(lint_goal, "clj_kondo_process", recorded)
     return counts
