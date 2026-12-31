@@ -19,12 +19,16 @@ from pants.jvm.classpath import Classpath
 from pants.jvm.resolve import jvm_tool
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants_backend_clojure.goals.check import CHECK_REQUEST_FILE
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
 from pants_backend_clojure.scripts import read_script
 from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
 from pants_backend_clojure.target_types import ClojureSourceField, ClojureSourceTarget
 from pants_backend_clojure.tools_build_uberjar import (
+    AOT_ENTRY,
+    AOT_ENTRY_DIRECTORY,
+    AOT_NAMESPACES_FILE,
     BUILD_SETTINGS_FILE,
     SCRIPT_WARNING,
     ToolsBuildUberjarRequest,
@@ -35,6 +39,7 @@ from pants_backend_clojure.tools_build_uberjar import (
 from pants_backend_clojure.tools_build_uberjar import (
     rules as tools_build_uberjar_rules,
 )
+from pants_backend_clojure.utils.namespace_parser import munge_namespace
 from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES
 
 _JVM_RESOLVES = {
@@ -103,6 +108,20 @@ def test_build_script_reads_every_setting_that_there_is() -> None:
     written = set(re.findall(r"^[{ ](:[a-z-]+) ", build_settings(main_ns="a.b", java_cmd="java"), re.MULTILINE))
     assert len(written) == 16
     assert written == set(re.findall(r"\((:[a-z-]+) settings\)", script))
+
+
+def test_scripts_have_the_names_that_python_has() -> None:
+    """Each of these is written in Python and in Clojure."""
+    build = read_script("build.clj").decode()
+
+    assert f'(io/file "{AOT_NAMESPACES_FILE}")' in build
+    assert f'["{AOT_ENTRY_DIRECTORY}"]' in build
+    assert f"'{AOT_ENTRY})" in build
+    assert f'(resource-path "{AOT_ENTRY}")' in build
+    entry = read_script(f"{munge_namespace(AOT_ENTRY)}.clj").decode()
+    assert f"(ns {AOT_ENTRY})" in entry
+    assert f'(slurp "{AOT_NAMESPACES_FILE}")' in entry
+    assert f'(slurp "{CHECK_REQUEST_FILE}")' in read_script("pants_clojure_check.clj").decode()
 
 
 def test_build_settings_are_data_and_not_code() -> None:

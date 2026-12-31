@@ -66,10 +66,10 @@ def jars_in_precedence_order(
 # The namespaces to compile besides the main one, for the build script and the JVM that compiles.
 # They are in a file and not in the code: thousands of them would be more than the JVM allows a
 # method or a string to have.
-_AOT_NAMESPACES_FILE = "aot-namespaces.edn"
+AOT_NAMESPACES_FILE = "aot-namespaces.edn"
 # A namespace that requires them, and is compiled after the main one. The file says why.
-_AOT_ENTRY_DIRECTORY = "aot-entry"
-_AOT_ENTRY = "pants-aot-entry"
+AOT_ENTRY_DIRECTORY = "aot-entry"
+AOT_ENTRY = "pants-aot-entry"
 
 # What the build script is told. It reads this file.
 BUILD_SETTINGS_FILE = "build-settings.edn"
@@ -232,7 +232,7 @@ async def build_uberjar_with_tools_build(
     This rule:
     1. Fetches the tools.build classpath (tools.build + Clojure + tools.deps)
     2. Sets up a working directory with:
-       - build.clj: Generated build script
+       - build.clj: The build script
        - src/: Source files with stripped roots
        - compile-libs/: All JARs including provided (for AOT)
        - uber-libs/: The runtime classpath's JARs (for packaging; the script is told which)
@@ -276,7 +276,7 @@ async def build_uberjar_with_tools_build(
     compile_jvm_options = (*jdk.global_jvm_options, *tools_build.compile_jvm_options, *time_zone_option, temporary_directory_option)
     timeout = tools_build.timeout
 
-    # 2. Generate build script
+    # 2. Write the settings of the build script
     # tools.build's compile-clj forks a subprocess, so we need to provide the path
     # to the Java executable. In the Pants sandbox, Coursier sets up the JDK at
     # __java_home via a symlink created by the jdk preparation script.
@@ -320,8 +320,8 @@ async def build_uberjar_with_tools_build(
 
     aot_files = (
         [
-            FileContent(_AOT_NAMESPACES_FILE, f"[{'\n '.join(request.aot_namespaces)}]\n".encode()),
-            FileContent(f"{_AOT_ENTRY_DIRECTORY}/{munge_namespace(_AOT_ENTRY)}.clj", read_script("pants_aot_entry.clj")),
+            FileContent(AOT_NAMESPACES_FILE, f"[{'\n '.join(request.aot_namespaces)}]\n".encode()),
+            FileContent(f"{AOT_ENTRY_DIRECTORY}/{munge_namespace(AOT_ENTRY)}.clj", read_script("pants_aot_entry.clj")),
         ]
         if request.aot_namespaces
         else []

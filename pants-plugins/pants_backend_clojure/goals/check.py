@@ -58,6 +58,9 @@ class ClojureCheckFieldSetRequest:
     field_set: ClojureCheckFieldSet
 
 
+# What the script that loads the files is told. It reads this file.
+CHECK_REQUEST_FILE = "__check_request.edn"
+
 # Files at a classpath root that Clojure reads itself and that hold no code to load.
 _NOT_CODE = frozenset({"data_readers.clj", "data_readers.cljc"})
 
@@ -155,7 +158,7 @@ async def check_clojure_field_set(
         CreateDigest(
             [
                 FileContent("check_loader.clj", read_script("pants_clojure_check.clj")),
-                FileContent("__check_request.edn", request_edn.encode()),
+                FileContent(CHECK_REQUEST_FILE, request_edn.encode()),
             ]
         ),
     )

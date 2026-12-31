@@ -15,11 +15,12 @@ resources(
 )
 
 # The same files once more, so that `pants lint` and `pants fmt` see them. `pants check` would run
-# them. No resolve has what they need, but a Clojure target has to name one.
+# them. They have a resolve of their own, because all Clojure code of a resolve is seen together:
+# in that of the examples, the scripts would be in the paths of their `deps.edn` and in their REPL.
 clojure_sources(
     name="scripts-to-lint",
     sources=["pants_backend_clojure/scripts/*.clj"],
-    resolve="java17",
+    resolve="plugin-scripts",
     skip_clojure_check=True,
 )
 

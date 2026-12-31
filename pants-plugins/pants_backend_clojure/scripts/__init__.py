@@ -1,7 +1,7 @@
 """The Clojure scripts that the plugin runs, each in a file of its own beside this one.
 
-A script is the same text in every run. What differs from run to run it is given as arguments, or as
-a file of data that `settings_edn` writes. So no namespace or file name, however odd, is read as code.
+A script is the same text in every run. Values that differ between runs are passed as arguments, or in
+a data file that `settings_edn` writes. So no namespace or file name, however odd, is read as code.
 """
 
 from __future__ import annotations

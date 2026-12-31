@@ -12,8 +12,8 @@
             [clojure.string :as str]))
 
 ;; Written by `check.py`: the namespaces to require, the files to load that declare none, and lines
-;; to print about files that are not loaded. It is not read with `clojure.edn`: a namespace that is
-;; loaded here is there for the code that is checked, which would pass without requiring it.
+;; to print about files that are not loaded. It is read with `clojure.core`, so that the script loads
+;; no namespace for its own sake: code that is checked would pass without requiring that one.
 (def request
   (binding [*read-eval* false]
     (read-string (slurp "__check_request.edn"))))
