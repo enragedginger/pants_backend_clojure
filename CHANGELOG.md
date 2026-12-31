@@ -18,6 +18,7 @@ No option, field or target was renamed or removed. What can change without a cha
     precompiled library;
   - if a macro of a library looks at its surroundings, such as an environment variable of the test
     or a file of yours, as it sees those of when the library was compiled;
+  - if a test defines a macro of a library anew before it loads another library that uses the macro;
   - if your own code turns assertions off, as a precompiled library that is loaded after it keeps
     its own.
 
@@ -28,6 +29,10 @@ No option, field or target was renamed or removed. What can change without a cha
   as well, in rarer cases. See "Fixed" and "Changed".
 - **More dependencies are inferred**: Java classes that used to be left out as ambiguous. See
   "Fixed".
+- `pants generate-deps-edn` writes a longer comment at the top of the file. Generate yours again if
+  CI compares it.
+- A copy of, or link to, a directory of `:config-paths` that you keep in `.clj-kondo/` only so that Pants
+  finds it can go.
 
 ### Fixed
 
@@ -66,7 +71,8 @@ No option, field or target was renamed or removed. What can change without a cha
 - A compiled deploy jar built with `[jvm].reproducible_jars` runs its compiled code. Every file in
   the jar had the same time, and Clojure then compiles the source and passes over the classes: the
   application compiled itself, its libraries and Clojure each time it was started, and
-  `direct_linking` had no effect. (`Created-By` now stays in the manifest of such a jar.)
+  `direct_linking` had no effect. (`Created-By` now stays in the manifest of such a jar.) Such a
+  build now runs with UTC as its time zone.
 - A Clojure file of yours among `resources` that replaces a library's namespace is the one that a
   deploy jar loads, also when the library ships that namespace compiled. (A `.clj` file does not
   give way to a `.cljc` one: that is Clojure's own order.)

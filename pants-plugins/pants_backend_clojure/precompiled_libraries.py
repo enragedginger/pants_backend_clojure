@@ -19,13 +19,17 @@ What stays as source:
 - one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
 - one that turns assertions off (a test that has such a library on its classpath is given no classes at all, because
   assertions then stay off for whatever it loads next);
+- one that asks whether a namespace is loaded that it does not itself require, for the answer depends on what a test
+  loads, and in which order;
+- one with a `case` on classes, whose hash codes are other ones in each JVM;
 - every namespace that needs one of these. Classes are loaded by the JVM's class loader, and what
   Clojure compiles as it runs by a child of that one: compiled code cannot see a protocol, record
   or type that is still source (https://clojure.atlassian.net/browse/CLJ-1544).
 
 A test is given the classes of a library only if its classpath has that library and every JAR
-that the classes were compiled against (see `PrecompiledLibraries.for_classpath`). So the
-result of a test depends on no library that the test does not depend on.
+that the classes were compiled against (see `PrecompiledLibraries.for_classpath`): those of the
+namespaces that it required, and of each Java class that was asked for as it was compiled.
+What else a macro can look at, such as a file on the classpath, is not noticed: the README says so.
 
 The classes come out the same, byte for byte, whatever else was compiled with them. So when a
 library changes, or another is used for the first time, the JARs of the others stay as they were,

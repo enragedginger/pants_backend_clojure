@@ -6,12 +6,16 @@
 ;; It runs in `user`, as code that it loads may expect. clj-kondo takes all scripts that do for one namespace.
 #_{:clj-kondo/ignore [:duplicate-require]}
 (require '[clojure.java.io :as io] '[clojure.string :as str])
-(import '(clojure.asm ClassReader ClassVisitor ClassWriter Opcodes)
+(import '(clojure.asm ClassReader ClassVisitor ClassWriter MethodVisitor Opcodes)
         '(java.io File PushbackReader)
+        '(java.lang StackWalker StackWalker$StackFrame)
         '(java.net URL)
         '(java.util.jar JarEntry JarFile JarOutputStream))
 
 (let [[mode in-dir out-dir] *command-line-args*
+
+      ;; As it is before "compile" replaces it, for what this script asks itself.
+      namespace-named find-ns
 
       ;; A namespace is known here by its munged name, which is also what its files are named by.
       munged (fn [n] (str/replace (str n) "-" "_"))
@@ -61,6 +65,37 @@
                    (.visitEnd writer)
                    (.toByteArray writer)))
 
+      ;; The newest that Clojure's copy of ASM has. A visitor for an older one throws at the instructions that newer
+      ;; versions of Clojure use, such as for a function that is given to Java as a `Predicate`.
+      asm (some (fn [n] (try (.getInt (.getField Opcodes n) nil) (catch NoSuchFieldException _))) ["ASM6" "ASM5" "ASM4"])
+
+      ;; The names of the classes that a class uses, of those for which `of-interest?` holds. For a class as a value,
+      ;; Clojure's compiler has its name as a text, and looks that up. Other texts are only what the code says.
+      classes-used (fn [^bytes content of-interest?]
+                     (let [reader (ClassReader. content)
+                           buffer (char-array (.getMaxStringLength reader))
+                           ;; 7 is a class, and 8 a text.
+                           constants (fn [kind]
+                                       (into #{} (keep (fn [i]
+                                                         (let [at (.getItem reader (int i))]
+                                                           (when (and (pos? at) (= kind (aget (.b reader) (dec at))))
+                                                             (str/replace (.readUTF8 reader at buffer) "/" ".")))))
+                                             (range 1 (.getItemCount reader))))
+                           looked-up (atom #{})
+                           before (atom nil)]
+                       (when (some of-interest? (constants 8))
+                         (.accept reader
+                                  (proxy [ClassVisitor] [(int asm)]
+                                    (visitMethod [_ _ _ _ _]
+                                      (proxy [MethodVisitor] [(int asm)]
+                                        (visitLdcInsn [value] (reset! before value))
+                                        (visitMethodInsn [_ owner method & _]
+                                          (when (and (= owner "clojure/lang/RT") (= method "classForName") (string? @before))
+                                            (swap! looked-up conj @before))
+                                          (reset! before nil)))))
+                                  0))
+                       (filter of-interest? (into @looked-up (constants 7)))))
+
       ;; Always the same bytes for the same classes. The classes are newer than any source, for
       ;; `require` takes the newer of the two.
       write-jar (fn [file entries]
@@ -102,6 +137,45 @@
           current (ThreadLocal.)
           note (fn [n k v] (swap! known update-in [n k] (fnil conj #{}) v))
           needs (fn [n] (when-let [by (.get ^ThreadLocal current)] (when (not= n by) (note by :needs n))))
+          ;; Whether a namespace has required another one, itself or by way of others.
+          required? (fn [by n]
+                      (loop [[at & more] [by], seen #{}]
+                        (cond (nil? at) false
+                              (= at n) true
+                              (seen at) (recur more seen)
+                              :else (recur (concat (:needs (@known at)) more) (conj seen at)))))
+          ;; The namespace whose code is being compiled, by a macro say, where this is called from. Not one that only
+          ;; runs what it has compiled: what that asks, it asks again as its classes are loaded.
+          compiling (fn []
+                      (let [by (.get ^ThreadLocal current)]
+                        (when (and by (not (:shipped (@known by))))
+                          (.walk (StackWalker/getInstance)
+                                 (reify java.util.function.Function
+                                   (apply [_ frames]
+                                     (loop [frames (.iterator ^java.util.stream.Stream frames), inner nil]
+                                       (if (.hasNext ^java.util.Iterator frames)
+                                         (let [^StackWalker$StackFrame frame (.next ^java.util.Iterator frames)
+                                               method (.getMethodName frame)]
+                                           (if (and (= method "compile1") (= (.getClassName frame) "clojure.lang.Compiler"))
+                                             (when (not= inner "eval") by)
+                                             (recur frames method)))
+                                         by))))))))
+          jar-of-class (fn [^Class c]
+                         (some->> (some-> c .getProtectionDomain .getCodeSource .getLocation str)
+                                  (re-find #"([^/]+\.jar)(?:!/)?$")
+                                  second))
+          ;; A macro can ask whether some class is there, and expand to one thing or another, and code can name
+          ;; a class without an import. Here every library is there, but not for each test. So the JAR of any class
+          ;; that is asked for while a namespace is compiled is one that its classes were compiled against.
+          application-loader (clojure.lang.RT/baseLoader)
+          noting-loader (let [load-class (fn [^String class-name]
+                                           (let [found (.loadClass ^ClassLoader application-loader class-name)]
+                                             (when-let [jar (jar-of-class found)]
+                                               (when-not (contains? (:jars (@known (.get ^ThreadLocal current))) jar)
+                                                 (when-let [by (compiling)] (note by :jars jar))))
+                                             found))]
+                          (proxy [ClassLoader] [application-loader]
+                            (loadClass ([class-name] (load-class class-name)) ([class-name _] (load-class class-name)))))
 
           libs-in (fn libs-in [prefix spec]
                     (let [named #(munged (if prefix (str prefix "." %) %))]
@@ -194,7 +268,7 @@
           ;; code runs, and can be replaced.
           changed (atom #{})
           watch (fn [n]
-                  (doseq [^clojure.lang.Var v (some-> (find-ns (symbol (str/replace n "_" "-"))) ns-interns vals)
+                  (doseq [^clojure.lang.Var v (some-> (namespace-named (symbol (str/replace n "_" "-"))) ns-interns vals)
                           :when (and (var? v) (.hasRoot v))
                           :let [{:keys [macro inline const]} (meta v)
                                 protocol (fn [x] (when (map? x) (:on-interface x)))]
@@ -220,7 +294,7 @@
                   ;; Loaded once more, with `:reload`. Its code can be other code the second time, and classes are
                   ;; loaded only once, so that no classes do what the source does.
                   again? (some? (:dir (@known n)))
-                  fresh? (nil? (find-ns (symbol (str/replace n "_" "-"))))
+                  fresh? (nil? (namespace-named (symbol (str/replace n "_" "-"))))
                   dir (io/file scratch (str (swap! directories inc)))
                   loading (fn [compile?]
                             (let [r (when counter (take-range n))]
@@ -290,22 +364,54 @@
         (alter-var-root v (fn [f] (fn [& specs] (doseq [spec specs, n (libs-in nil spec)] (needs n)) (apply f specs)))))
       (alter-var-root #'clojure.core/requiring-resolve
                       (fn [f] (fn [sym] (when-let [n (namespace sym)] (needs (munged n))) (f sym))))
+      ;; Whether a namespace is loaded, and has some var, depends on what a test loads first. So one that asks this
+      ;; stays as source, unless it is of a namespace that it has itself required, or that is always there.
+      (let [at-start (into #{} (map (comp munged ns-name)) (all-ns))
+            asks-for (fn [n]
+                       (when (symbol? n)
+                         (let [n (munged n), by (.get ^ThreadLocal current)]
+                           (when (and by (not (at-start n)) (not (required? by n)) (or (source-of n) (class-of n)))
+                             (when-let [by (compiling)]
+                               (swap! known update by assoc :source (str "it asks whether " n " is loaded") :set-aside true))))))
+            asks-for-var (fn [in sym]
+                           (when-let [n (and (symbol? sym) (namespace sym))]
+                             (asks-for (if-let [aliased (some-> (if (symbol? in) (namespace-named in) in) ns-aliases (get (symbol n)))]
+                                         (ns-name aliased)
+                                         (symbol n)))))
+            before (fn [v asks] (alter-var-root v (fn [f] (fn [& args] (apply asks args) (apply f args)))))]
+        (before #'clojure.core/ns-resolve (fn [in & more] (asks-for in) (asks-for-var in (last more))))
+        (before #'clojure.core/resolve (fn [& more] (asks-for-var *ns* (last more))))
+        (before #'clojure.core/find-var (fn [sym] (asks-for-var nil sym)))
+        (before #'clojure.core/the-ns asks-for)
+        (before #'clojure.core/find-ns asks-for))
+      ;; `case` has the hash codes of its constants in what it compiles to. The hash code of a class, which a macro
+      ;; can put there, is another one in each JVM, so that nothing would match.
+      (let [same-in-each-jvm? (fn [x]
+                                (or (nil? x)
+                                    (some #(instance? % x) [Number String Character Boolean clojure.lang.Named java.util.Date java.util.UUID])))]
+        (alter-var-root #'clojure.core/case
+                        (fn [f]
+                          (fn [form env value & clauses]
+                            (when-let [by (.get ^ThreadLocal current)]
+                              (let [constants (take-nth 2 (if (odd? (count clauses)) (butlast clauses) clauses))]
+                                (when-not (every? same-in-each-jvm? (remove coll? (mapcat #(tree-seq coll? seq %) constants)))
+                                  (swap! known update by assoc :source "it has a `case` whose constants differ from JVM to JVM" :set-aside true))))
+                            (apply f form env value clauses)))))
 
+      (.setContextClassLoader (Thread/currentThread) noting-loader)
       (let [printed (java.io.StringWriter.)]
         (binding [*out* printed *err* printed]
           (doseq [n wanted :when (or (source-of (munged n)) (class-of (munged n)))]
-            (binding [*assert* assertions?] (try (require n) (catch Throwable _))))))
+            (with-bindings {#'*assert* assertions?, clojure.lang.Compiler/LOADER noting-loader}
+              (try (require n) (catch Throwable _))))))
 
       ;; What a namespace refers to without having asked for it: names it was given by a macro,
       ;; and the JARs of the Java classes it imports.
-      (doseq [[n _] @known, :let [found (find-ns (symbol (str/replace n "_" "-")))] :when found]
+      (doseq [[n _] @known, :let [found (namespace-named (symbol (str/replace n "_" "-")))] :when found]
         (doseq [other (concat (vals (ns-aliases found)) (map #(.ns ^clojure.lang.Var %) (filter var? (vals (ns-refers found)))))
                 :let [other (munged (ns-name other))] :when (not= other n)]
           (note n :needs other))
-        (doseq [^Class c (vals (ns-imports found))
-                :let [from (some-> c .getProtectionDomain .getCodeSource .getLocation str)
-                      jar (when from (second (re-find #"([^/]+\.jar)(?:!/)?$" from)))]
-                :when jar]
+        (doseq [c (vals (ns-imports found)) :let [jar (jar-of-class c)] :when jar]
           (note n :jars jar)))
 
       ;; The class of a `defn` is named by its namespace and its name alone. So there are two of one name where a file
@@ -331,6 +437,17 @@
                                 :when (and (some #(not= owner %) by) (or (next by) (there? entry owner by)))
                                 n (conj by owner) :when (@known n)]
                             n))]
+        ;; A record or type that a library defines is there only when that has been loaded. So a namespace that has
+        ;; found one, and has not required the namespace that defines it, stays as source.
+        (doseq [[n {:keys [dir source]}] @known :when (and dir (not source))
+                :let [makers (fn [class-name] (made-by (str (str/replace class-name "." "/") ".class")))
+                      foreign? (fn [class-name] (when-let [by (makers class-name)] (not (by n))))]]
+          (try
+            (let [used (into #{} (mapcat (fn [[_ content]] (classes-used content foreign?))) (@written (str dir)))]
+              (when-let [other (some (fn [by] (when-not (some #(required? n %) by) (first by))) (map makers used))]
+                (swap! known update n assoc :source (str "it uses a class of " other ", which it does not require") :set-aside true)))
+            ;; Only this one is in doubt then, and not all of them.
+            (catch Exception thrown (swap! known assoc-in [n :source] (str "its classes cannot be read: " (root-message thrown))))))
         ;; Not one that stays for another reason: that may be one to warn of.
         (doseq [n twice :when (not (:source (@known n)))]
           (swap! known update n assoc :source "it has something that is defined twice" :set-aside true)))

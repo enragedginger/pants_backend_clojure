@@ -66,7 +66,7 @@ Add the plugin to your `pants.toml`:
 
 ```toml
 [GLOBAL]
-pants_version = "2.33.2"
+pants_version = "2.34.0"
 plugins = ["pants-backend-clojure==0.4.0"]
 backend_packages = [
     "pants_backend_clojure",
@@ -276,6 +276,10 @@ Your own code is not compiled ahead, and these libraries are loaded from source 
   anew, or a macro, constant or protocol, both are loaded from source.
 - One that turns assertions off with `(set! *assert* false)`. A test that has it on its classpath
   loads all libraries from source, because assertions stay off for whatever is loaded next.
+- One that asks, as it is compiled, whether a library is loaded that it does not itself require, or
+  that has a `case` on classes.
+- One that found a Java class of another library as it was compiled, in tests that do not have that
+  other library.
 - One that you name in `precompile_exclude`.
 - Every library namespace that requires one of these: compiled code cannot see a protocol, record
   or type that is loaded from source
@@ -295,15 +299,16 @@ precompile_exclude = ["midje.sweet", "cognitect.aws.**"]
 # precompile_libraries = false
 ```
 
-A macro can look at its surroundings when it is compiled: whether another library is there, a
-system property, an environment variable, a file on the classpath. In a precompiled library the
-answer is that of when it was compiled, with all the libraries of the resolve on the classpath and
-with `[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but
-without the environment variables of the test and without your own files. If a library behaves
-otherwise in your tests than it should, put it in `precompile_exclude`. So too if a test loads a
-library again itself, with `:reload` or after `remove-ns`: that does nothing to a library that is
-precompiled. And if your own code turns assertions off, a precompiled library that is loaded after
-it keeps its own.
+A macro can look at its surroundings when it is compiled: a system property, an environment
+variable, a file on the classpath. In a precompiled library the answer is that of when it was
+compiled, with all the libraries of the resolve on the classpath and with
+`[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but without the
+environment variables of the test and without your own files. If a library behaves otherwise in
+your tests than it should, put it in `precompile_exclude`. So too if a test loads a library again
+itself, with `:reload` or after `remove-ns`: that does nothing to a library that is precompiled.
+Nor does a precompiled library notice if a test defines a macro of another library anew before it
+is loaded. And if your own code turns assertions off, a precompiled library that is loaded after it
+keeps its own.
 
 #### Concurrency slots for parallel tests
 
@@ -404,6 +409,8 @@ pants generate-lockfiles
   gets the same bytes, so you can commit them, or have everybody run `fetch-git-deps`, CI included. If your
   `.gitignore` has `*.jar`, Pants does not see them. The error tells you what to add to
   `pants.toml`.
+- A JAR that is there already is taken as it is, and not compared with its commit. `pants fetch-git-deps --force ::`
+  makes all of them again.
 - **To use another commit**, change `git_sha`, run both commands again, and delete the old JAR.
 - `deps_root` is the directory of the library in a repository with several. `paths` are the
   directories with its files, if they are not those of `:paths` in its deps.edn.
