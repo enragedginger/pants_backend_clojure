@@ -21,8 +21,9 @@ from pants.engine.rules import QueryRule
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess
 from pants.jvm.resolve.coursier_fetch import ToolClasspath
 from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure.scripts import read_script
 from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequest
-from pants_backend_clojure.tools_build_uberjar import SCRIPT_ERROR, SCRIPT_WARNING, generate_build_script, script_messages
+from pants_backend_clojure.tools_build_uberjar import BUILD_SETTINGS_FILE, SCRIPT_ERROR, SCRIPT_WARNING, build_settings, script_messages
 from tests.clojure_test_fixtures import (
     CLOJURE_3RDPARTY_BUILD,
     CLOJURE_LOCKFILE,
@@ -543,7 +544,7 @@ def test_what_the_build_script_reads_from_a_source_file(rule_runner: RuleRunner)
     `ns` and `gen-class` forms are read, which is where the outcomes are decided.
     """
     cases = list(_READ_FROM_SOURCE)
-    functions, entry_point, _ = generate_build_script(main_ns="driver", java_cmd="java").rpartition("(uberjar nil)")
+    functions, entry_point, _ = read_script("build.clj").decode().rpartition("(uberjar nil)")
     assert entry_point, "the build script no longer ends by calling (uberjar nil)"
     driver = functions + dedent(
         """
@@ -556,7 +557,13 @@ def test_what_the_build_script_reads_from_a_source_file(rule_runner: RuleRunner)
         (System/exit 0)
         """
     )
-    files = rule_runner.make_snapshot({"driver.clj": driver, **{f"cases/{index:02d}.cljc": source for index, source in enumerate(cases)}})
+    files = rule_runner.make_snapshot(
+        {
+            "driver.clj": driver,
+            BUILD_SETTINGS_FILE: build_settings(main_ns="driver", java_cmd="java"),
+            **{f"cases/{index:02d}.cljc": source for index, source in enumerate(cases)},
+        }
+    )
     tools = rule_runner.request(ToolClasspath, [ToolsBuildClasspathRequest()])
     jdk = rule_runner.request(JdkEnvironment, [JdkRequest.SOURCE_DEFAULT])
     process = rule_runner.request(

@@ -61,6 +61,8 @@ tool_jdk = "temurin:11"
 [jvm.resolves]
 java17 = "locks/jvm/java17.lock.jsonc"
 java21 = "locks/jvm/java21.lock.jsonc"
+# Of the plugin's own Clojure scripts, for `pants lint` alone (see pants-plugins/BUILD). It has no libraries.
+plugin-scripts = "locks/jvm/plugin-scripts.lock.jsonc"
 
 [anonymous-telemetry]
 enabled = false

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 import signal
 from dataclasses import dataclass
 
@@ -27,6 +26,7 @@ from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysisRequest,
     analyze_clojure_namespaces,
 )
+from pants_backend_clojure.scripts import read_script, settings_edn
 from pants_backend_clojure.subsystems.clojure_check import ClojureCheckSubsystem
 from pants_backend_clojure.target_types import ClojureSourceField, SkipClojureCheckField
 
@@ -58,6 +58,9 @@ class ClojureCheckFieldSetRequest:
     field_set: ClojureCheckFieldSet
 
 
+# What the script that loads the files is told. It reads this file.
+CHECK_REQUEST_FILE = "__check_request.edn"
+
 # Files at a classpath root that Clojure reads itself and that hold no code to load.
 _NOT_CODE = frozenset({"data_readers.clj", "data_readers.cljc"})
 
@@ -71,98 +74,6 @@ def _skip_reason(stripped_path: str) -> str | None:
         # it, and loading it would hold ClojureScript's code to Clojure's rules.
         return "it has no ns form that Clojure reads, so Clojure never loads it"
     return None
-
-
-def _create_loader_script(namespaces: list[str], files: list[str], skipped: list[str], config: ClojureCheckSubsystem) -> str:
-    """Generate a Clojure script that loads namespaces and files and reports errors.
-
-    `namespaces` are required. `files` are source files that declare no namespace, as paths
-    relative to their source root (so, to the classpath): they are loaded as they are, and
-    nothing is asked of them but that they load. `skipped` are lines to print about files
-    that are not loaded.
-    """
-
-    ns_symbols = " ".join(f"'{ns}" for ns in namespaces)
-    ns_count = len(namespaces)
-    file_strings = " ".join(json.dumps(file) for file in files)
-    skipped_strings = " ".join(json.dumps(line) for line in skipped)
-    files_line = f'(println "Files without an ns form to check: {len(files)}")' if files else ""
-
-    # Note: Using actual checkmarks and X symbols for output.
-    #
-    # The script has a namespace of its own, and the files are loaded in `user`: a file with no
-    # `ns` form defines its vars in whatever namespace is current, and must not be able to
-    # redefine the script's.
-    return f"""(ns pants-clojure-check.loader
-  (:require [clojure.java.io :as io]
-            [clojure.main]
-            [clojure.string :as str]))
-
-;; What is printed here is plain ASCII. Pants runs a process without a locale, and a JVM may
-;; then encode its output as ASCII: a tick or a cross would come out as "?".
-(def failed (atom false))
-(def error-messages (atom []))
-
-(defn report-failure [what e]
-  (reset! failed true)
-  (let [msg (str "Failed to load " what ": " (.getMessage e))]
-    (swap! error-messages conj msg)
-    (println msg)
-    (when-let [cause (.getCause e)]
-      (println "  Caused by:" (.getMessage cause)))))
-
-(defn check-namespace [ns-sym]
-  (try
-    (require ns-sym)
-    (println (str "Loaded: " ns-sym))
-    (catch Exception e
-      (report-failure ns-sym e))))
-
-(defn first-form [file]
-  (try
-    (with-open [reader (java.io.PushbackReader. (io/reader (io/resource file)))]
-      (read {{:read-cond :allow :eof nil}} reader))
-    (catch Exception _ nil)))
-
-(defn check-file [file]
-  (let [form (first-form file)]
-    (if (and (seq? form) (contains? #{{'in-ns 'clojure.core/in-ns}} (first form)))
-      ;; Part of the namespace that loads it. Alone it has nothing to stand on, not even
-      ;; clojure.core, so it can only be checked through that namespace.
-      (println (str "Skipped: " file " (it starts with in-ns, so it is part of a namespace that loads it and cannot be loaded alone)"))
-      (try
-        (binding [*ns* (the-ns 'user)]
-          (load (str "/" (str/replace file #"\\.cljc?$" ""))))
-        (println (str "Loaded: " file))
-        (catch Exception e
-          (report-failure file e))))))
-
-(println "Checking Clojure compilation...")
-(println "Namespaces to check: {ns_count}")
-{files_line}
-(println)
-
-(doseq [ns-sym [{ns_symbols}]]
-  (check-namespace ns-sym))
-
-(doseq [file [{file_strings}]]
-  (check-file file))
-
-(doseq [line [{skipped_strings}]]
-  (println line))
-
-(println)
-(if @failed
-  (do
-    (println "Check FAILED")
-    (println "Errors:")
-    (doseq [msg @error-messages]
-      (println "  " msg))
-    (System/exit 1))
-  (do
-    (println "Check PASSED - All namespaces loaded successfully")
-    (System/exit 0)))
-"""
 
 
 @rule(desc="Check single Clojure field set", level=LogLevel.DEBUG)
@@ -241,12 +152,15 @@ async def check_clojure_field_set(
             partition_description=str(field_set.address),
         )
 
-    # Create loader script
-    loader_script = _create_loader_script(namespaces, files, skipped, clojure_check)
-
-    # Prepare digest with the loader script
+    # `files` are relative to their source root, and so to the classpath.
+    request_edn = settings_edn(namespaces=namespaces, files=files, skipped=skipped)
     loader_digest = await create_digest(
-        CreateDigest([FileContent("check_loader.clj", loader_script.encode())]),
+        CreateDigest(
+            [
+                FileContent("check_loader.clj", read_script("pants_clojure_check.clj")),
+                FileContent(CHECK_REQUEST_FILE, request_edn.encode()),
+            ]
+        ),
     )
 
     # Merge loader script with sources and classpath digests

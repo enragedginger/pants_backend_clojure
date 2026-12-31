@@ -8,10 +8,26 @@ resources(
     sources=["pants_backend_clojure/subsystems/*.lock"],
 )
 
+# The Clojure code that the plugin runs, which it reads the same way.
+resources(
+    name="scripts",
+    sources=["pants_backend_clojure/scripts/*.clj"],
+)
+
+# The same files once more, so that `pants lint` and `pants fmt` see them. `pants check` would run
+# them. They have a resolve of their own, because all Clojure code of a resolve is seen together:
+# in that of the examples, the scripts would be in the paths of their `deps.edn` and in their REPL.
+clojure_sources(
+    name="scripts-to-lint",
+    sources=["pants_backend_clojure/scripts/*.clj"],
+    resolve="plugin-scripts",
+    skip_clojure_check=True,
+)
+
 python_sources(
     name="pants-plugin-sources",
     sources=["pants_backend_clojure/**/*.py"],
-    dependencies=[":tool-lockfiles"],
+    dependencies=[":scripts", ":tool-lockfiles"],
     **parametrize("pants-2.33", resolve="pants-2.33"),
     **parametrize("pants-2.34", resolve="pants-2.34"),
 )
