@@ -27,6 +27,7 @@ from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
 from pants_backend_clojure import resolve_source_roots
+from pants_backend_clojure.git_dependencies import GitLibraryError
 from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
 from pants_backend_clojure.resolve_source_roots import ResolveSourceRootsRequest, find_resolve_source_roots, in_resolve
 
@@ -79,6 +80,8 @@ async def fetch_resolve_jars(request: _ResolveJarsRequest, jvm: JvmSubsystem, al
     try:
         await validate_local_jar_paths(declared)
         entries = await coursier_fetch_lockfile(lockfile)
+    except GitLibraryError:
+        raise  # It says what to do, and that is not to generate the lockfile again.
     except Exception as e:
         # For an artifact with `jar=`, Pants goes by the target that the lockfile names, and says
         # of one that is gone or has another JAR now only which address or checksum was wrong.

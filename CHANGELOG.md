@@ -7,6 +7,28 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Upgrading
+
+No option, field or target was renamed or removed. What can change without a change of yours:
+
+- **Tests load third-party libraries compiled ahead**, and no longer from source. The first run
+  takes a little longer, and fetches every JAR of the resolve's lockfile. A test can behave
+  differently, for example:
+  - if it loads a library again, with `:reload` or after `remove-ns`, which does nothing to a
+    precompiled library;
+  - if a macro of a library looks at its surroundings, such as an environment variable of the test
+    or a file of yours, as it sees those of when the library was compiled;
+  - if your own code turns assertions off, as a precompiled library that is loaded after it keeps
+    its own.
+
+  Name such a library in `[clojure-test-runner].precompile_exclude`. See "Precompiled libraries" in
+  the README.
+- **Lint uses the nearest clj-kondo configuration.** Findings change if a module has a
+  `.clj-kondo/config.edn` of its own that Pants sees. Other changes to `pants lint` can change them
+  as well, in rarer cases. See "Fixed" and "Changed".
+- **More dependencies are inferred**: Java classes that used to be left out as ambiguous. See
+  "Fixed".
+
 ### Fixed
 
 - `pants lint` now uses the directories that `:config-paths` in `.clj-kondo/config.edn` names

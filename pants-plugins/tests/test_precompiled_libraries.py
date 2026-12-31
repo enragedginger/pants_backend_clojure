@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import logging
 import re
+from pathlib import Path
 from textwrap import dedent
 
 import pytest
@@ -184,6 +185,31 @@ def test_library_namespace_with_classes_in_its_jar_that_first_party_code_replace
     replacement = '(ns shapes.core)\n(defprotocol Shape (area [this]))\n(defn describe [s] (str "replaced " (area s)))\n'
     write_libraries(rule_runner, {**SHAPES, "shapes": jar}, {"shapes/core.clj": replacement, "shapes_test.clj": test})
     run_test_file(rule_runner, "shapes_test")
+
+
+def test_library_namespace_that_a_file_among_resources_replaces(rule_runner: RuleRunner) -> None:
+    """The file is found by its path from the source root, whichever target it is that has it."""
+    libraries = {**SHAPES, "other": {"other/some_name.clj": "(ns other.some-name)\n(defn f [] 1)\n"}}
+    test = _shapes_test("[:source :source]").replace('(= "9"', '(= "replaced 9"')
+    write_libraries(rule_runner, libraries, {"shapes_test.clj": test, "other_test.clj": "(ns other-test (:require [other.some-name]))\n"})
+    # This directory sorts before that of the libraries, and so comes first on the classpath.
+    replacement = '(ns shapes.core)\n(defprotocol Shape (area [this]))\n(defn describe [s] (str "replaced " (area s)))\n'
+    build = Path(rule_runner.build_root, "BUILD").read_text()
+    rule_runner.write_files(
+        {
+            "BUILD": build.replace("dependencies=[", "dependencies=['0resources:shapes', "),
+            "0resources/BUILD": "resource(name='shapes', source='shapes/core.clj')\nresource(name='unrelated', source='text.txt')\n",
+            "0resources/shapes/core.clj": replacement,
+            "0resources/text.txt": "",
+        }
+    )
+    roots = "--source-root-patterns=['/', '/0resources']"
+    run_test_file(rule_runner, "shapes_test", roots)
+    assert names_of(precompile(rule_runner, roots)) == {"other"}
+
+    replaces_other = "resource(name='shapes', source='other/some_name.clj')\n"
+    rule_runner.write_files({"0resources/BUILD": replaces_other, "0resources/other/some_name.clj": ""})
+    assert names_of(precompile(rule_runner, roots)) == {"shapes", "squares"}
 
 
 def test_long_chain_of_libraries_that_lack_another(rule_runner: RuleRunner) -> None:

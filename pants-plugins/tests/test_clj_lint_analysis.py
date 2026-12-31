@@ -18,6 +18,7 @@ from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.partitions import Partitions
 from pants.engine.addresses import Address
 from pants.engine.fs import EMPTY_DIGEST, Digest
+from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.process import Process
 from pants.engine.rules import QueryRule
 from pants.jvm import classpath, jvm_common, non_jvm_dependencies
@@ -26,6 +27,7 @@ from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
 from pants_backend_clojure.goals import lint as lint_goal
 from pants_backend_clojure.goals.lint import CljKondoRequest, clj_kondo_process, libraries_configured_in
 from pants_backend_clojure.goals.lint import rules as lint_rules
@@ -56,7 +58,7 @@ def _rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
             QueryRule(Partitions, [CljKondoRequest.PartitionRequest]),
             QueryRule(LintResult, [CljKondoRequest.Batch]),
         ],
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureTestTarget, JvmArtifactTarget],
+        target_types=[ClojureGitDepTarget, ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureTestTarget, JvmArtifactTarget],
     )
 
 
@@ -144,6 +146,32 @@ def test_call_into_a_dependency_is_checked_against_the_dependency(rule_runner: R
     output = lint(rule_runner, ["src/app/core.clj"])
 
     assert findings(output) == ["src/app/core.clj:5:3: error: lib.core/f is called with 2 args but expects 1"]
+
+
+@pytest.mark.parametrize(
+    "jar_is_there, message",
+    [
+        (False, "Run `pants fetch-git-deps 3rdparty/jvm:lib`"),
+        (True, "the lockfile 3rdparty/jvm/default.lock has version 1.0 of it. Run `pants generate-lockfiles"),
+    ],
+)
+def test_git_library_that_is_not_ready(rule_runner: RuleRunner, jar_is_there: bool, message: str) -> None:
+    """Its JAR was not fetched, or its commit was changed since the lockfile was made. Coursier's own errors say neither."""
+    sha = "a" * 40
+    files = local_jar_artifacts(_LIBRARY, coordinates={"lib": ("acme", "lib")})
+    files["3rdparty/jvm/BUILD"] = (
+        f"clojure_git_dep(name='lib', group='acme', artifact='lib', git_url='https://example.com/lib', git_sha='{sha}')\n"
+    )
+    if jar_is_there:
+        files[f"3rdparty/jvm/git/acme_lib-{sha[:12]}.jar"] = ""
+    rule_runner.write_files({**files, "app/BUILD": _SOURCES_BUILD, "app/core.clj": _CALLS_LIBRARY_WRONGLY})
+
+    with pytest.raises(ExecutionError) as error:
+        lint(rule_runner, ["app/core.clj"])
+    assert message in str(error.value)
+
+    # Nor are the JARs needed where they are not used.
+    lint(rule_runner, ["app/core.clj"], options=("--no-clj-kondo-use-classpath",))
 
 
 def test_without_use_classpath_nothing_is_known_about_dependencies(rule_runner: RuleRunner) -> None:

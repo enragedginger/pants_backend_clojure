@@ -13,7 +13,7 @@ The libraries of a resolve are compiled together, in two processes:
 What stays as source:
 
 - a namespace that does not compile, or does not load from its classes;
-- one that the user excludes, and one that first-party code has a file for;
+- one that the user excludes, and one that first-party code has a file for, among `resources` as well;
 - one that needs a namespace or a class that no library of the resolve has;
 - one that several JARs have, with files that differ;
 - one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
@@ -39,7 +39,9 @@ import logging
 import os.path
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
+from pathlib import PurePath
 
+from pants.core.target_types import ResourceSourceField
 from pants.engine.fs import EMPTY_DIGEST, CreateDigest, Digest, DigestSubset, FileContent, PathGlobs, RemovePrefix
 from pants.engine.intrinsics import (
     create_digest,
@@ -50,13 +52,16 @@ from pants.engine.intrinsics import (
 )
 from pants.engine.process import FallibleProcessResult
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
+from pants.engine.target import AllTargets
 from pants.jvm.compile import ClasspathEntry
 from pants.jvm.jdk_rules import JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
 from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
 from pants.jvm.resolve.key import CoursierResolveKey
+from pants.source.source_root import SourceRootsRequest, get_optional_source_roots
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
+from pants_backend_clojure.config import CLOJURE_SOURCE_EXTENSIONS
 from pants_backend_clojure.first_party_namespaces import (
     FirstPartyClojureNamespacesRequest,
     analyze_first_party_clojure_files,
@@ -650,6 +655,36 @@ class PrecompiledLibraries:
 _NOTHING_PRECOMPILED = PrecompiledLibraries(FrozenDict())
 
 
+@dataclass(frozen=True)
+class NamespacesAmongResources:
+    """The namespaces, munged, for which there is a Clojure file in a `resources` target, of any resolve."""
+
+    namespaces: tuple[str, ...]
+
+
+@rule(desc="Find Clojure files among resources", level=LogLevel.DEBUG)
+async def find_namespaces_among_resources(all_targets: AllTargets) -> NamespacesAmongResources:
+    """`require` finds such a file as it finds a source, by its path from the source root.
+
+    A `resources` target has no resolve, so these are for all of them.
+    """
+    paths = [os.path.normpath(target[ResourceSourceField].file_path) for target in all_targets if target.has_field(ResourceSourceField)]
+    files = [PurePath(path) for path in paths if path.endswith(CLOJURE_SOURCE_EXTENSIONS)]
+    # One without a source root is no error here: only what depends on it has to have one.
+    roots = await get_optional_source_roots(SourceRootsRequest.for_files([str(file) for file in files]))
+    return NamespacesAmongResources(
+        tuple(
+            sorted(
+                {
+                    ".".join(file.relative_to(root.source_root.path).with_suffix("").parts)
+                    for file, root in roots.path_to_optional_root.items()
+                    if root.source_root
+                }
+            )
+        )
+    )
+
+
 def names_to_leave_as_source(exclude: Iterable[str], first_party: Iterable[str], jars: Iterable[JarEntries]) -> tuple[str, ...]:
     """The names in `exclude`, and the namespaces that both first-party code and one of the JARs have.
 
@@ -700,10 +735,11 @@ def _failed_namespaces_message(resolve: str, failed: Mapping[str, str]) -> str:
 async def precompile_libraries(request: PrecompiledLibrariesRequest) -> PrecompiledLibraries:
     resolve = request.resolve.name
     first_party_request = FirstPartyClojureNamespacesRequest(resolve)
-    lockfile, first_party_files, first_party = await concurrently(
+    lockfile, first_party_files, first_party, among_resources = await concurrently(
         get_coursier_lockfile_for_resolve(request.resolve),
         analyze_first_party_clojure_files(first_party_request, **implicitly()),
         map_first_party_clojure_namespaces(first_party_request, **implicitly()),
+        find_namespaces_among_resources(**implicitly()),
     )
     if all((entry.coord.group, entry.coord.artifact) in _CLOJURE_ITSELF for entry in lockfile.entries):
         return _NOTHING_PRECOMPILED
@@ -724,6 +760,7 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
     jar_entries = await concurrently(
         list_jar_entries(JarEntriesRequest(entry.digest, entry.filenames[0]), **implicitly()) for entry in library_entries
     )
+    first_party_names = (*first_party.mapping, *among_resources.namespaces)
     jdk, script = await concurrently(
         prepare_jdk_environment(**implicitly({request.jdk: JdkRequest})),
         create_digest(
@@ -731,7 +768,7 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
                 [
                     FileContent(_SCRIPT, _SCRIPT_SOURCE.encode()),
                     FileContent("requested/wanted", _lines(wanted)),
-                    FileContent("requested/source", _lines(names_to_leave_as_source(request.exclude, first_party.mapping, jar_entries))),
+                    FileContent("requested/source", _lines(names_to_leave_as_source(request.exclude, first_party_names, jar_entries))),
                 ]
             )
         ),

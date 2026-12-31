@@ -54,6 +54,8 @@ Anyhow, back to your regularly scheduled AI generated readme doc:
 - **Linting**: Static analysis with [clj-kondo](https://github.com/clj-kondo/clj-kondo)
 - **Formatting**: Code formatting with [cljfmt](https://github.com/weavejester/cljfmt)
 - **Packaging**: Build uberjars with AOT compilation, and with direct linking if you ask for it
+- **Running**: Build an uberjar and run it with `pants run`
+- **Git Libraries**: Depend on a library at a commit of its git repository, with [`clojure_git_dep`](#clojure_git_dep)
 - **JVM Integration**: Works with Pants' JVM support for mixed Clojure/Java projects
 - **Provided Dependencies**: Maven-style provided scope for excluding runtime dependencies
 - **IDE Integration**: Generate `deps.edn` from your Pants project for use with Cursive, Calva, or any Clojure-aware IDE
@@ -264,7 +266,8 @@ when the classes of a library that it uses change.
 Your own code is not compiled ahead, and these libraries are loaded from source as before:
 
 - One that does not compile, or that compiles and then does not load. A warning names it.
-- One that your code replaces, with a file of its own for the same namespace.
+- One that your code replaces, with a file of its own for the same namespace, among `resources` as
+  well.
 - One that needs a namespace or a Java class that no library of the resolve has, for instance
   one of your own.
 - One that several libraries have, each with a different version of the file.
@@ -298,8 +301,9 @@ answer is that of when it was compiled, with all the libraries of the resolve on
 with `[clojure-test-runner].jvm_options` (those for a debugger or another agent aside), but
 without the environment variables of the test and without your own files. If a library behaves
 otherwise in your tests than it should, put it in `precompile_exclude`. So too if a test loads a
-library again itself, with `:reload`: that does nothing to a library that is precompiled. And if
-your own code turns assertions off, a precompiled library that is loaded after it keeps its own.
+library again itself, with `:reload` or after `remove-ns`: that does nothing to a library that is
+precompiled. And if your own code turns assertions off, a precompiled library that is loaded after
+it keeps its own.
 
 #### Concurrency slots for parallel tests
 
@@ -474,7 +478,7 @@ pants generate-deps-edn
 
 The generated `deps.edn` has:
 - The source roots of the resolve's Clojure code, and of the `resources` it depends on
-- The resolve's `jvm_artifact` targets, at the versions of its lockfile
+- The resolve's `jvm_artifact` targets, at the versions of its lockfile, and its `clojure_git_dep` targets, at their commits
 - A `:test` alias with the source roots of the tests
 - `:nrepl` and `:rebel` aliases that start those REPLs (`clj -M:nrepl`, `clj -M:rebel`)
 - The repositories of `[coursier].repos`, without the user and password of a URL that has them (a token in a URL's query string is kept as it is)

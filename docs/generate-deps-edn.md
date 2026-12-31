@@ -57,7 +57,7 @@ and says so in a warning when the file is generated.
 ### Dependencies (`:deps`)
 
 The artifacts that the resolve declares, its `jvm_artifact` targets, each at the version its
-lockfile has:
+lockfile has, and its `clojure_git_dep` targets, each at its commit:
 
 ```clojure
 {:deps {cheshire/cheshire {:mvn/version "5.13.0"}
@@ -66,7 +66,8 @@ lockfile has:
 
 - `exclusions` of a `jvm_artifact` are written as `:exclusions`. A whole group cannot be
   excluded in a `deps.edn`; such an exclusion is left out, with a warning.
-- An artifact that is a JAR file of the repository (`jar=`) is written as `{:local/root "..."}`.
+- An artifact that is a JAR file of the repository (`jar=`) is written as `{:local/root "..."}`. So is
+  the JAR of a `clojure_git_dep` that has `paths`, which a `deps.edn` cannot express.
 - An artifact fetched from a URL (`url=`) is left out, with a warning: `deps.edn` has no
   coordinate for a JAR at a URL.
 - An artifact whose name is not a symbol the Clojure reader accepts (an artifact id may begin
