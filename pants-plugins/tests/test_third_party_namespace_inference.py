@@ -22,15 +22,11 @@ from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
 from pants.jvm.resolve import jvm_tool
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.clojure_symbol_mapping import (
-    ClojureNamespaceProviders,
-    ClojureNamespaceProvidersRequest,
-    JarEntries,
-    JarEntriesRequest,
-)
+from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceProviders, ClojureNamespaceProvidersRequest
 from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
 from pants_backend_clojure.dependency_inference import ClojureSourceDependenciesInferenceFieldSet, InferClojureSourceDependencies
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
+from pants_backend_clojure.jar_entries import JarEntries, JarEntriesRequest
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import ClojureSourceTarget
 from tests.clojure_test_fixtures import (

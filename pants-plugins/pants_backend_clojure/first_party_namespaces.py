@@ -33,6 +33,7 @@ from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysisRequest,
     analyze_clojure_namespaces,
 )
+from pants_backend_clojure.resolves import in_resolve
 from pants_backend_clojure.target_types import ClojureSourceField
 from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
 
@@ -122,9 +123,7 @@ async def analyze_first_party_clojure_files(
     jvm: JvmSubsystem,
 ) -> FirstPartyClojureAnalysis:
     # By path and not by address, so that resolves that share files share the batches too.
-    sources = {
-        _path_of(tgt): tgt[ClojureSourceField] for tgt in clojure_targets if tgt[JvmResolveField].normalized_value(jvm) == request.resolve
-    }
+    sources = {_path_of(tgt): tgt[ClojureSourceField] for tgt in clojure_targets if in_resolve(tgt, jvm, request.resolve)}
     # The batches are cut at places that depend on the paths near them, so that a file that is
     # added or removed changes its own batch and leaves the others as they were.
     batches = partition_sequentially(sources, key=str, size_target=_BATCH_SIZE, size_max=2 * _BATCH_SIZE)
@@ -208,7 +207,7 @@ async def map_first_party_clojure_namespaces(
     jvm: JvmSubsystem,
     source_root_config: SourceRootConfig,
 ) -> FirstPartyClojureNamespaces:
-    targets = [tgt for tgt in clojure_targets if tgt[JvmResolveField].normalized_value(jvm) == request.resolve]
+    targets = [tgt for tgt in clojure_targets if in_resolve(tgt, jvm, request.resolve)]
 
     analysis = (await analyze_first_party_clojure_files(request, **implicitly())).analysis
 

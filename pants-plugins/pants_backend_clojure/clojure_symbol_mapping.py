@@ -23,40 +23,27 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 
 from pants.engine.addresses import Address
-from pants.engine.fs import EMPTY_DIGEST, PathGlobs
-from pants.engine.intrinsics import path_globs_to_digest
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import Target
 from pants.jvm.dependency_inference.artifact_mapper import AllJvmArtifactTargets
-from pants.jvm.resolve.coursier_fetch import (
-    CoursierResolvedLockfile,
-    coursier_fetch_one_coord,
-    get_coursier_lockfile_for_resolve,
-)
-from pants.jvm.resolve.key import CoursierResolveKey
+from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import (
     JvmArtifactArtifactField,
     JvmArtifactGroupField,
     JvmArtifactPackagesField,
-    JvmResolveField,
 )
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
-from pants_backend_clojure.jar_entries import JarEntries as JarEntries
-from pants_backend_clojure.jar_entries import JarEntriesRequest as JarEntriesRequest
-from pants_backend_clojure.jar_entries import list_jar_entries
-from pants_backend_clojure.jar_entries import rules as jar_entries_rules
+from pants_backend_clojure import jar_entries, resolves
+from pants_backend_clojure.jar_entries import JarEntriesRequest, list_jar_entries
 from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
+from pants_backend_clojure.resolves import ResolveLockfileRequest, in_resolve, load_lockfile_of_resolve
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
 from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
 logger = logging.getLogger(__name__)
-
-
-class ClojureLockfileError(Exception):
-    """The lockfile of a resolve that Clojure code uses is missing or cannot be read."""
 
 
 def _parse_namespace_pattern(pattern: str) -> tuple[str, bool]:
@@ -207,24 +194,6 @@ class ClojureNamespaceProvidersRequest:
     resolve: str
 
 
-async def _lockfile_of(resolve: str, lockfile_path: str) -> CoursierResolvedLockfile:
-    """Load a resolve's lockfile, or raise ClojureLockfileError saying what to do about it."""
-    regenerate = f"Run `pants generate-lockfiles --resolve={resolve}` to generate it."
-    digest = await path_globs_to_digest(PathGlobs([lockfile_path]))
-    if digest == EMPTY_DIGEST:
-        raise ClojureLockfileError(
-            f"The lockfile `{lockfile_path}` of the resolve `{resolve}` does not exist. It is needed to infer "
-            f"dependencies on third-party Clojure libraries: it says which JARs the resolve has. {regenerate}"
-        )
-    try:
-        return await get_coursier_lockfile_for_resolve(CoursierResolveKey(resolve, lockfile_path, digest))
-    except Exception as e:
-        raise ClojureLockfileError(
-            f"The lockfile `{lockfile_path}` of the resolve `{resolve}` cannot be read ({type(e).__name__}: {e}). It is "
-            f"needed to infer dependencies on third-party Clojure libraries: it says which JARs the resolve has. {regenerate}"
-        ) from e
-
-
 def _top_level_classes(jar_entries: Iterable[str]) -> frozenset[str]:
     """The top-level classes that a JAR's entries stand for: `org/acme/Outer$Inner.class` stands for `org.acme.Outer`."""
     return frozenset(
@@ -259,19 +228,14 @@ async def map_third_party_clojure_namespaces(
     packages: defaultdict[str, list[Address]] = defaultdict(list)
     resolve_artifact_tgts: list[Target] = []
     for tgt in all_jvm_artifact_tgts:
-        if tgt[JvmResolveField].normalized_value(jvm) != request.resolve:
+        if not in_resolve(tgt, jvm, request.resolve):
             continue
         resolve_artifact_tgts.append(tgt)
         coord_to_address[(tgt[JvmArtifactGroupField].value, tgt[JvmArtifactArtifactField].value)] = tgt.address
         for pattern in tgt[JvmArtifactPackagesField].value or ():
             packages[pattern].append(tgt.address)
 
-    lockfile_path = jvm.resolves.get(request.resolve)
-    if not lockfile_path:
-        logger.debug(f"No lockfile is configured for resolve '{request.resolve}'")
-        return ClojureNamespaceProviders.create(packages=packages, in_jars={})
-
-    lockfile = await _lockfile_of(request.resolve, lockfile_path)
+    lockfile = (await load_lockfile_of_resolve(ResolveLockfileRequest(request.resolve), **implicitly())).lockfile
 
     # Surface missing local `jar=` files with a precise error before Coursier
     # fails deep inside pants with a cryptic IndexError.
@@ -292,17 +256,17 @@ async def map_third_party_clojure_namespaces(
     classes_in_jars: defaultdict[str, set[Address]] = defaultdict(set)
     judged_by_jar: set[Address] = set()
     with_packages = {tgt.address for tgt in resolve_artifact_tgts if tgt[JvmArtifactPackagesField].value}
-    for (entry, address), jar_entries in zip(declared, all_jar_entries, strict=True):
-        if jar_entries.error is not None:
+    for (entry, address), listing in zip(declared, all_jar_entries, strict=True):
+        if listing.error is not None:
             logger.warning(
                 f"Could not read the JAR of {address} ({entry.coord.to_coord_str()}) to find the Clojure namespaces it "
-                f"provides: {jar_entries.error}. No dependency on it will be inferred from the namespaces a file "
+                f"provides: {listing.error}. No dependency on it will be inferred from the namespaces a file "
                 "requires; if it does provide Clojure namespaces, name them in its `packages` field."
             )
             continue
-        for namespace in namespaces_for_jar_entries(jar_entries.entries):
+        for namespace in namespaces_for_jar_entries(listing.entries):
             in_jars[namespace].add(address)
-        for class_name in _top_level_classes(jar_entries.entries):
+        for class_name in _top_level_classes(listing.entries):
             classes_in_jars[class_name].add(address)
         if address not in with_packages:
             judged_by_jar.add(address)
@@ -313,4 +277,4 @@ async def map_third_party_clojure_namespaces(
 
 
 def rules():
-    return [*collect_rules(), *jar_entries_rules()]
+    return [*collect_rules(), *jar_entries.rules(), *resolves.rules()]

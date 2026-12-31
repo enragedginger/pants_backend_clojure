@@ -18,14 +18,13 @@ from urllib.parse import urlsplit, urlunsplit
 
 from pants.base.build_root import BuildRoot
 from pants.engine.console import Console
-from pants.engine.fs import EMPTY_DIGEST, CreateDigest, FileContent, PathGlobs, Workspace
+from pants.engine.fs import CreateDigest, FileContent, Workspace
 from pants.engine.goal import Goal, GoalSubsystem
-from pants.engine.intrinsics import create_digest, path_globs_to_digest
+from pants.engine.intrinsics import create_digest
 from pants.engine.rules import collect_rules, goal_rule, implicitly
 from pants.engine.target import AllTargets, Target
-from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, get_coursier_lockfile_for_resolve
+from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry
 from pants.jvm.resolve.coursier_setup import CoursierSubsystem
-from pants.jvm.resolve.key import CoursierResolveKey
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import (
     JvmArtifactArtifactField,
@@ -37,10 +36,12 @@ from pants.jvm.target_types import (
 from pants.option.option_types import BoolOption, StrOption
 from pants.util.strutil import softwrap
 
-from pants_backend_clojure import resolve_source_roots
+from pants_backend_clojure import resolve_source_roots, resolves
 from pants_backend_clojure.git_dependencies import GitDepsRootField, GitPathsField, GitShaField, GitUrlField
 from pants_backend_clojure.goals.repl import NReplSubsystem, RebelSubsystem
-from pants_backend_clojure.resolve_source_roots import ResolveSourceRootsRequest, find_resolve_source_roots, in_resolve
+from pants_backend_clojure.resolve_source_roots import ResolveSourceRootsRequest, find_resolve_source_roots
+from pants_backend_clojure.resolves import ResolveLockfileError, ResolveLockfileRequest, in_resolve, load_lockfile_of_resolve
+from pants_backend_clojure.utils.edn import edn_string
 
 logger = logging.getLogger(__name__)
 
@@ -109,13 +110,6 @@ class GenerateDepsEdn(Goal):
 # -----------------------------------------------------------------------------------------------
 # EDN
 # -----------------------------------------------------------------------------------------------
-
-_EDN_ESCAPES = {"\\": "\\\\", '"': '\\"', "\n": "\\n", "\r": "\\r", "\t": "\\t"}
-
-
-def edn_string(text: str) -> str:
-    """`text` as an EDN string literal: every string in the file is written by this."""
-    return '"' + "".join(_EDN_ESCAPES.get(character, character) for character in text) + '"'
 
 
 def edn_strings(texts: Iterable[str], indent: str) -> str:
@@ -412,21 +406,10 @@ async def generate_deps_edn_goal(
             )
             return GenerateDepsEdn(exit_code=1)
 
-    lockfile_path = jvm.resolves[resolve]
-    lockfile_digest = await path_globs_to_digest(PathGlobs([lockfile_path]))
-    if lockfile_digest == EMPTY_DIGEST:
-        console.print_stderr(
-            f"The lockfile `{lockfile_path}` of the resolve `{resolve}` does not exist. "
-            f"Run `pants generate-lockfiles --resolve={resolve}` to generate it."
-        )
-        return GenerateDepsEdn(exit_code=1)
     try:
-        lockfile = await get_coursier_lockfile_for_resolve(CoursierResolveKey(resolve, lockfile_path, lockfile_digest))
-    except Exception as e:
-        console.print_stderr(
-            f"The lockfile `{lockfile_path}` of the resolve `{resolve}` cannot be read ({type(e).__name__}: {e}). "
-            f"Run `pants generate-lockfiles --resolve={resolve}` to generate it again."
-        )
+        lockfile = (await load_lockfile_of_resolve(ResolveLockfileRequest(resolve), **implicitly())).lockfile
+    except ResolveLockfileError as e:
+        console.print_stderr(str(e))
         return GenerateDepsEdn(exit_code=1)
 
     declared: dict[tuple[str, str], DeclaredArtifact] = {}
@@ -496,4 +479,5 @@ def rules():
     return [
         *collect_rules(),
         *resolve_source_roots.rules(),
+        *resolves.rules(),
     ]

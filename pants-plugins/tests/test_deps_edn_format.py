@@ -19,11 +19,11 @@ from pants_backend_clojure.goals.generate_deps import (
     DeclaredArtifact,
     DepsEdn,
     deps_of_resolve,
-    edn_string,
     format_deps_edn,
     lib_symbol,
     mvn_repos,
 )
+from pants_backend_clojure.utils.edn import edn_string
 from tests.clojure_test_fixtures import (
     CLOJURE_3RDPARTY_BUILD,
     CLOJURE_LOCKFILE,

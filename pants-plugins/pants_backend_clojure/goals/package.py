@@ -441,9 +441,8 @@ async def package_clojure_deploy_jar(
             extra_classpath_addresses.append(tgt.address)
 
     # Get provided dependencies to exclude from the JAR
-    resolve_name = field_set.resolve.normalized_value(jvm)
     provided_deps = await resolve_provided_dependencies(
-        ResolveProvidedDependenciesRequest(field_set.address, field_set.provided, resolve_name), **implicitly()
+        ResolveProvidedDependenciesRequest(field_set.address, field_set.provided, field_set.resolve.normalized_value(jvm)), **implicitly()
     )
     targets_in_order = [tgt.address for tgt in trans_targets.dependencies]
     # Every target that contributes to a classpath, including the non-Clojure ones.

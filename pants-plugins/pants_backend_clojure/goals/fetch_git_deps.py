@@ -50,7 +50,6 @@ from pants.option.option_types import BoolOption
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize, softwrap
 
-from pants_backend_clojure.clj_kondo_config import _Map, _NotEdn, _read_form, _Symbol
 from pants_backend_clojure.git_dependencies import (
     GitDepsRootField,
     GitJarField,
@@ -60,6 +59,7 @@ from pants_backend_clojure.git_dependencies import (
     GitShaField,
     GitUrlField,
 )
+from pants_backend_clojure.utils.edn import EdnMap, EdnSymbol, NotEdn, is_string, read_form
 
 logger = logging.getLogger(__name__)
 
@@ -100,19 +100,19 @@ class LibraryDepsEdn:
 
 def _items(form: Any) -> dict[str, Any]:
     """The entries of a map whose keys are keywords or symbols."""
-    if not isinstance(form, _Map):
+    if not isinstance(form, EdnMap):
         return {}
-    return {str(key): value for key, value in zip(form[::2], form[1::2], strict=False) if isinstance(key, _Symbol)}
+    return {str(key): value for key, value in zip(form[::2], form[1::2], strict=False) if isinstance(key, EdnSymbol)}
 
 
 def _coordinate_text(form: Any) -> str:
-    return " ".join(f'{key} "{value}"' for key, value in _items(form).items() if isinstance(value, str) and not isinstance(value, _Symbol))
+    return " ".join(f'{key} "{value}"' for key, value in _items(form).items() if is_string(value))
 
 
 def read_library_deps_edn(text: str) -> LibraryDepsEdn:
     try:
-        config, _ = _read_form(text, 0)
-    except (_NotEdn, RecursionError) as error:
+        config, _ = read_form(text, 0)
+    except (NotEdn, RecursionError) as error:
         return LibraryDepsEdn(problem=f"it cannot be read ({error})")
     keys = _items(config)
     aliases = _items(keys.get(":aliases"))
@@ -122,8 +122,8 @@ def read_library_deps_edn(text: str) -> LibraryDepsEdn:
         paths = []
         for path in keys[":paths"]:
             # A keyword stands for the paths of an alias.
-            named = aliases.get(path) if isinstance(path, _Symbol) else [path]
-            if isinstance(named, list) and all(isinstance(name, str) and not isinstance(name, _Symbol) for name in named):
+            named = aliases.get(path) if isinstance(path, EdnSymbol) else [path]
+            if isinstance(named, list) and all(is_string(name) for name in named):
                 paths.extend(named)
             else:
                 problem = f"its `:paths` have `{path}`, which Pants cannot make out"
