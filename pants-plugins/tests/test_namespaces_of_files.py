@@ -7,6 +7,7 @@ from pants.build_graph.address import Address
 from pants.core.environments.rules import rules as environments_rules
 from pants.core.environments.target_types import DockerEnvironmentTarget
 from pants.engine.environment import EnvironmentName
+from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFiles, NamespacesOfFilesRequest
@@ -36,6 +37,7 @@ def _rule_runner(inherent_environment: EnvironmentName, options: tuple[str, ...]
             QueryRule(NamespacesOfFiles, [NamespacesOfFilesRequest]),
         ],
         target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, DockerEnvironmentTarget],
+        objects={"parametrize": Parametrize},
         inherent_environment=inherent_environment,
     )
     rule_runner.set_options([_TWO_RESOLVES, "--jvm-default-resolve=java17", *options], env_inherit=PYTHON_BOOTSTRAP_ENV)
@@ -65,6 +67,24 @@ def test_only_the_files_asked_for_and_in_order_of_path() -> None:
     assert _namespaces(rule_runner, "src/b.clj") == {"src/b.clj": "b"}
     assert _namespaces(rule_runner, "other/c.clj") == {}
     assert _namespaces(rule_runner, "other/c.clj", resolve="other") == {"other/c.clj": "c"}
+
+
+def test_file_of_a_target_in_two_resolves() -> None:
+    rule_runner = _rule_runner(EnvironmentName(None))
+    rule_runner.write_files({"src/BUILD": 'clojure_sources(name="lib", resolve=parametrize("java17", "other"))\n', "src/a.clj": "(ns a)\n"})
+
+    for resolve in ("java17", "other"):
+        assert _namespaces(rule_runner, "src/a.clj", resolve=resolve) == {"src/a.clj": "a"}
+
+
+def test_no_analysis_for_no_files() -> None:
+    """A jar without Clojure files of its own is built without clj-kondo, which cannot run here."""
+    rule_runner = _rule_runner(EnvironmentName(None), ("--clj-kondo-version=none",))
+    rule_runner.write_files(_FILES)
+
+    assert _namespaces(rule_runner) == {}
+    with pytest.raises(ExecutionError, match="clj-kondo"):
+        _namespaces(rule_runner, "src/a.clj")
 
 
 def test_analysis_is_done_in_the_local_environment() -> None:

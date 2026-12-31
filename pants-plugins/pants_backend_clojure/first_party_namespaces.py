@@ -166,8 +166,11 @@ async def find_namespaces_of_files(request: NamespacesOfFilesRequest, local: Cho
     It asks for the local environment, as Pants does for inference. In that of a target with
     `environment=`, the whole resolve would be analysed once more.
     """
+    if not request.files:
+        # Inference may not have asked for the analysis, such as for a jar without Clojure files of its own.
+        return NamespacesOfFiles(FrozenDict())
     found = await analyze_first_party_clojure_files(
-        **implicitly({FirstPartyClojureNamespacesRequest(request.resolve): FirstPartyClojureNamespacesRequest, local.val: EnvironmentName})
+        FirstPartyClojureNamespacesRequest(request.resolve), **implicitly({local.val: EnvironmentName})
     )
     namespaces = found.analysis.namespaces
     return NamespacesOfFiles(FrozenDict({file: namespaces[file] for file in sorted(request.files) if file in namespaces}))

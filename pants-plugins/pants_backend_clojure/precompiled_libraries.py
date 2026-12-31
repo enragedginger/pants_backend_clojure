@@ -259,12 +259,8 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest, local: Chos
     # The first-party code in the local environment, as for dependency inference, which has asked for the same.
     lockfile, first_party_files, first_party, among_resources = await concurrently(
         get_coursier_lockfile_for_resolve(request.resolve),
-        analyze_first_party_clojure_files(
-            **implicitly({first_party_request: FirstPartyClojureNamespacesRequest, local.val: EnvironmentName})
-        ),
-        map_first_party_clojure_namespaces(
-            **implicitly({first_party_request: FirstPartyClojureNamespacesRequest, local.val: EnvironmentName})
-        ),
+        analyze_first_party_clojure_files(first_party_request, **implicitly({local.val: EnvironmentName})),
+        map_first_party_clojure_namespaces(first_party_request, **implicitly({local.val: EnvironmentName})),
         find_namespaces_among_resources(**implicitly()),
     )
     if all((entry.coord.group, entry.coord.artifact) in _CLOJURE_ITSELF for entry in lockfile.entries):

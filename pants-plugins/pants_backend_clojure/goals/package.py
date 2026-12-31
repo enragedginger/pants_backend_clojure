@@ -522,7 +522,7 @@ async def package_clojure_deploy_jar(
         classpath_entry_request_factory,
         aot=compiles,
     )
-    # That one need not be the resolve of the deploy jar itself.
+    # The resolve of the code, which need not be the deploy jar's own.
     code_resolve = classpaths.compile.resolve.name
     # What is provided is compiled against, but not packaged.
     kept_sources, provided_sources = await concurrently(
