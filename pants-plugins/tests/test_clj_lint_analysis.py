@@ -455,21 +455,34 @@ def test_macro_that_is_referred_to_with_all_the_others(rule_runner: RuleRunner, 
     assert analyses == [3, 3]
 
 
+_MACRO_THAT_DEFINES_A_MACRO = {
+    "src/app/makes.clj": "(ns app.makes)\n\n(defmacro defmac\n  {:clj-kondo/lint-as 'clojure.core/defmacro}\n"
+    "  [& body]\n  `(defmacro ~@body))\n",
+    "src/app/macros.clj": _MACRO_FILES["src/app/macros.clj"]
+    .replace("(ns app.macros)", "(ns app.macros\n  (:require [app.makes :as makes]))")
+    .replace("(defmacro defthing", "(makes/defmac defthing"),
+}
+
+
 def test_macro_that_defines_another_macro(rule_runner: RuleRunner, analyses: list[int]) -> None:
     """How `defthing` is to be read is known when `defmac` is understood, which takes a run, and is applied in the next."""
-    files = _write_macro_files(
-        rule_runner,
-        {
-            "src/app/makes.clj": "(ns app.makes)\n\n(defmacro defmac\n  {:clj-kondo/lint-as 'clojure.core/defmacro}\n"
-            "  [& body]\n  `(defmacro ~@body))\n",
-            "src/app/macros.clj": _MACRO_FILES["src/app/macros.clj"]
-            .replace("(ns app.macros)", "(ns app.macros\n  (:require [app.makes :as makes]))")
-            .replace("(defmacro defthing", "(makes/defmac defthing"),
-        },
-    )
+    files = _write_macro_files(rule_runner, _MACRO_THAT_DEFINES_A_MACRO)
 
     assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
     assert analyses == [2, 4, 4]
+
+
+def test_macro_that_defines_another_macro_where_all_files_are_analysed_twice(rule_runner: RuleRunner, analyses: list[int]) -> None:
+    """Twice is not enough here: the second analysis is the first to see how `defthing` is to be read."""
+    files = _write_macro_files(
+        rule_runner,
+        {**_MACRO_THAT_DEFINES_A_MACRO, "src/app/refers.clj": "(ns app.refers\n  (:require [app.makes :refer :all]))\n"},
+    )
+
+    found = findings(lint(rule_runner, files, one_batch_per_file=True))
+
+    assert [finding for finding in found if not finding.startswith("src/app/refers.clj:")] == [_MACRO_FILES_FINDING]
+    assert analyses == [5, 5, 5]
 
 
 def test_hook_that_defines_what_another_namespace_defines(rule_runner_that_sees_clj_kondo_config: RuleRunner, analyses: list[int]) -> None:
@@ -588,6 +601,128 @@ def test_a_librarys_own_use_of_its_macro_is_understood(rule_runner: RuleRunner, 
     )
 
     assert findings(lint(rule_runner, ["src/app/far.clj"])) == ["src/app/far.clj:6:17: warning: Unresolved var: t/nothing"]
+
+
+# The first versions of clj-kondo that the plugin supports do not copy macros, so these tests use a newer one.
+_CLJ_KONDO_THAT_COPIES_MACROS = (
+    "--clj-kondo-version=2026.12.07",
+    "--clj-kondo-known-versions="
+    + repr(
+        [
+            "2026.12.07|linux_x86_64|017d945ab796fc47b72a155d3dd4d5d5377f898d2582a77c356d2a229239138f|20402191",
+            "2026.12.07|linux_arm64|a7f3b2572906740bc6522d7b9fb3ec39880c7d1ecf2497611d2fec3c7d0384dd|20332410",
+            "2026.12.07|macos_x86_64|a41f41b643cde453c683da6700353b04a517e298e126d48cd1c205149ff6db41|18643520",
+            "2026.12.07|macos_arm64|96f87a5a4f335a5b4b6127a7849292ad6499dcd149854682c76a770f67b9d2c8|19018215",
+        ]
+    ),
+)
+# `(defpair a 1)` defines `a` and `a-pair`, which only its expansion shows. It needs a helper for that.
+_PAIR_HELPER = '(defn ^{:clj-kondo/macroexpand-hook true} pair-name [n] (symbol (str n "-pair")))\n'
+_PAIR_MACRO = dedent(
+    """\
+    (defmacro defpair
+      {:clj-kondo/macroexpand-hook true}
+      [n v]
+      `(do (def ~n ~v) (def ~(pair-name n) [~v ~v])))
+    """
+)
+_PAIR_FILES = {
+    "macros/pair.clj": f"(ns macros.pair)\n\n{_PAIR_HELPER}\n{_PAIR_MACRO}",
+    "macros/things.clj": "(ns macros.things\n  (:require [macros.pair :refer [defpair]]))\n\n(defpair answer 42)\n",
+}
+_USES_A_PAIR = dedent(
+    """\
+    (ns app.far
+      (:require [macros.things :as t]))
+
+    (defn both [] [t/answer t/answer-pair])
+
+    (defn wrong [] (t/nothing))
+    """
+)
+_PAIR_FINDING = "src/app/far.clj:6:17: warning: Unresolved var: t/nothing"
+
+
+@pytest.mark.parametrize("two_passes_for_hooks", [True, False])
+@pytest.mark.parametrize("helper_in", ["same_file", "other_file"])
+def test_macro_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner, helper_in: str, two_passes_for_hooks: bool) -> None:
+    """The copy reaches the analysis and the lint: without it, each use of the macro is an error."""
+    files = {f"src/{path}": content for path, content in _PAIR_FILES.items()}
+    if helper_in == "other_file":
+        # `names` comes after `pair` in order of name, so its copy is not there yet when that of `pair` is written.
+        files["src/macros/sub/names.clj"] = f"(ns macros.sub.names)\n\n{_PAIR_HELPER}"
+        files["src/macros/pair.clj"] = "(ns macros.pair\n  (:require [macros.sub.names :as names]))\n\n" + _PAIR_MACRO.replace(
+            "(pair-name", "(names/pair-name"
+        )
+        files["src/macros/sub/BUILD"] = _SOURCES_BUILD
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+            "src/macros/BUILD": _SOURCES_BUILD,
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/far.clj": _USES_A_PAIR,
+            **files,
+        }
+    )
+
+    output = lint(
+        rule_runner,
+        ["src/app/far.clj", *(path for path in files if path.endswith(".clj"))],
+        options=(*_CLJ_KONDO_THAT_COPIES_MACROS, f"--clj-kondo-two-passes-for-hooks={two_passes_for_hooks}"),
+        one_batch_per_file=True,
+    )
+
+    assert findings(output) == [_PAIR_FINDING]
+    assert "not found while loading hook" not in output
+
+
+def test_macro_of_a_library_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner) -> None:
+    """The library uses its macro, and so does the application."""
+    rule_runner.write_files(
+        {
+            **local_jar_artifacts({"macros": _PAIR_FILES}),
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/far.clj": _USES_A_PAIR,
+            "src/app/own.clj": "(ns app.own\n  (:require [macros.pair :as p]))\n\n(p/defpair own 1)\n\n[own own-pair]\n",
+        }
+    )
+
+    output = lint(rule_runner, ["src/app/far.clj", "src/app/own.clj"], options=_CLJ_KONDO_THAT_COPIES_MACROS, one_batch_per_file=True)
+
+    assert findings(output) == [_PAIR_FINDING]
+
+
+def test_hook_in_the_metadata_of_a_librarys_macro(rule_runner: RuleRunner, analyses: list[int]) -> None:
+    """The decision to analyse all files twice looks at what the macros of libraries say, too: this hook calls `ns-analysis`."""
+    hook = "(fn [{:keys [node]}] (clj-kondo.hooks-api/ns-analysis (quote app.uses)) {:node node})"
+    config = f"'{{:hooks {{:analyze-call {{macros.core/ask {hook!r}}}}}}}".replace(repr(hook), f'"{hook}"')
+    library = {"macros/core.clj": f"(ns macros.core)\n\n(defmacro ask\n  {{:clj-kondo/config {config}}}\n  [] nil)\n"}
+    files = _write_macro_files(rule_runner)
+    rule_runner.write_files(local_jar_artifacts({"macros": library}))
+
+    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
+    # The JAR, also twice, and then the three files.
+    assert analyses == [1, 1, 3, 3]
+
+
+def test_old_copy_of_a_macro_in_the_workspace_is_not_used(rule_runner_that_sees_clj_kondo_config: RuleRunner) -> None:
+    """A developer's own clj-kondo leaves its copies in `.clj-kondo/`, and the macro can have changed since."""
+    rule_runner = rule_runner_that_sees_clj_kondo_config
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+            ".clj-kondo/config.edn": "{}\n",
+            ".clj-kondo/clj_kondo/gen_macros/macros/pair.clj": "(ns clj-kondo.gen-macros.macros.pair)\n\n(defmacro defpair [n v] nil)\n",
+            "src/macros/BUILD": _SOURCES_BUILD,
+            "src/app/BUILD": _SOURCES_BUILD,
+            "src/app/far.clj": _USES_A_PAIR,
+            **{f"src/{path}": content for path, content in _PAIR_FILES.items()},
+        }
+    )
+
+    output = lint(rule_runner, ["src/app/far.clj"], options=_CLJ_KONDO_THAT_COPIES_MACROS)
+
+    assert findings(output) == [_PAIR_FINDING]
 
 
 def test_what_a_developers_own_clj_kondo_left_in_the_workspace_is_not_used(rule_runner_that_sees_clj_kondo_config: RuleRunner) -> None:
