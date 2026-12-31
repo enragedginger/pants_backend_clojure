@@ -16,9 +16,10 @@ No option, field or target was renamed or removed. What can change without a cha
   differently, for example:
   - if it loads a library again, with `:reload` or after `remove-ns`, which does nothing to a
     precompiled library;
-  - if a macro of a library looks at its surroundings, such as an environment variable of the test
-    or a file of yours, as it sees those of when the library was compiled. (Whether another library is
-    there it sees as in your test, but for rare cases that the README names);
+  - if a library looks at its surroundings in a macro or a `^:const`, such as an environment variable
+    of the test or a file of yours, as it sees those of when it was compiled: `ENABLE_ANSI_COLORS`, set
+    for the tests, has no effect on `io.aviso/pretty`. (Whether another library is there it sees as in
+    your test, but for rare cases that the README names);
   - if a test defines a macro of a library anew before it loads another library that uses the macro;
   - if your own code turns assertions off, as a precompiled library that is loaded after it keeps
     its own.

@@ -13,7 +13,18 @@ from collections.abc import Iterable
 
 import pytest
 from pants.testutil.rule_runner import RuleRunner
-from tests.precompiled_libraries_fixtures import LOADED_FROM, libraries_rule_runner, precompile, run_test_file, warnings_in, write_libraries
+from pants_backend_clojure import precompiled_libraries
+from pants_backend_clojure.scripts import read_script
+from tests.precompiled_libraries_fixtures import (
+    LOADED_FROM,
+    SHAPES,
+    libraries_rule_runner,
+    names_of,
+    precompile,
+    run_test_file,
+    warnings_in,
+    write_libraries,
+)
 
 
 @pytest.fixture
@@ -265,3 +276,35 @@ def test_class_of_a_library_that_always_comes_along(rule_runner: RuleRunner) -> 
     run_test_file(rule_runner, "asks_test")
     libraries = precompile(rule_runner).libraries
     assert "com.example_backend_1.0.jar" not in libraries["com.example_helper_1.0.jar"].needs
+
+
+_STARTS_THREADS = {"threads/core.clj": "(ns threads.core)\n(def counter (agent 0))\n(send-off counter inc)\n(defn f [] 1)\n"}
+
+
+def test_library_that_takes_the_class_loader_away(rule_runner: RuleRunner, caplog) -> None:
+    takes = "(ns takes.core)\n(.setContextClassLoader (Thread/currentThread) nil)\n(defn f [] 1)\n"
+    libraries = {"takes": {"takes/core.clj": takes}, "threads": _STARTS_THREADS, **SHAPES}
+    requires = " ".join(f"[{name}.core]" for name in libraries)
+    test = f"(ns uses-test (:require [clojure.test :refer [deftest is]] {requires}))\n(deftest a (is true))\n"
+    write_libraries(rule_runner, libraries, {"uses_test.clj": test})
+    assert names_of(precompile(rule_runner)) == set(libraries)
+    assert not warnings_in(caplog)
+
+
+def test_script_that_fails_ends_although_a_library_has_started_threads(rule_runner: RuleRunner, caplog, monkeypatch) -> None:
+    def failing_script(name: str) -> bytes:
+        script = read_script(name)
+        if name != "precompile.clj":
+            return script
+        last_step = b'(write-jar (io/file out-dir "classes.jar")'
+        assert script.count(last_step) == 1
+        return script.replace(last_step, b'(throw (IllegalStateException. "as a test")) ' + last_step)
+
+    monkeypatch.setattr(precompiled_libraries, "read_script", failing_script)
+    monkeypatch.setattr(precompiled_libraries, "_TIMEOUT_SECONDS", 90)
+    test = "(ns uses-test (:require [clojure.test :refer [deftest is]] [threads.core]))\n(deftest a (is true))\n"
+    write_libraries(rule_runner, {"threads": _STARTS_THREADS}, {"uses_test.clj": test})
+    assert not names_of(precompile(rule_runner))
+    [warning] = warnings_in(caplog)
+    assert "exit code 1)" in warning
+    assert "java.lang.IllegalStateException: as a test" in warning
