@@ -109,22 +109,22 @@ class CljKondo(ExternalTool):
         ),
     )
 
-    two_passes_for_hooks = BoolOption(
-        default=True,
+    single_analysis_pass = BoolOption(
+        default=False,
         advanced=True,
         help=(
-            "If true, all first-party files are analysed twice before linting if a clj-kondo hook may "
-            "need that: one that calls `ns-analysis`, or that may generate a `:refer :all` or a `use`. "
-            "The second pass matters for a hook that generates definitions from what `ns-analysis` "
-            "returns.\n\n"
-            "Set this to false if your hooks, and those that your libraries ship, only use "
-            "`ns-analysis` to report findings. Linting after an edit is then faster in a large "
-            "repository. If a hook does generate definitions, turning this off can cause wrong "
-            "findings or hide real ones.\n\n"
-            "Has no effect unless a macro has clj-kondo configuration in its metadata "
-            "(`:clj-kondo/lint-as` and the like). Without that, Pants always makes one pass. It also has "
-            "no effect if a `.clj` file has a `:refer :all` or a `use` of a namespace that is not one of "
-            "Clojure's own (`clojure.*`). There are always two passes then."
+            "Makes linting after an edit faster in a large repository whose macros have clj-kondo "
+            "configuration in their metadata (`:clj-kondo/lint-as` and the like). Without such "
+            "macros, this has no effect.\n\n"
+            "clj-kondo applies such configuration only from its next run on, so by default Pants has it "
+            "analyse all first-party files twice before linting. If this is true, only the few files "
+            "with such macros are analysed first, and then all files once.\n\n"
+            "The second pass has another use, which gets lost: it knows what the first one found out "
+            "about other namespaces. Do not turn this on if a `.clj` file has a `:refer :all` or a `use` "
+            "of one of your own namespaces, if `:lint-as` has clj-kondo read a macro as "
+            "`clojure.core/use`, or if a hook generates definitions from what `ns-analysis` returns. "
+            "Pants does not check this, and findings can then be wrong or missing. Hooks that only use "
+            "`ns-analysis` to report findings are fine."
         ),
     )
 
