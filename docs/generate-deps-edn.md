@@ -57,7 +57,7 @@ and says so in a warning when the file is generated.
 ### Dependencies (`:deps`)
 
 The artifacts that the resolve declares, its `jvm_artifact` targets, each at the version its
-lockfile has:
+lockfile has, and its `clojure_git_dep` targets, each at its commit:
 
 ```clojure
 {:deps {cheshire/cheshire {:mvn/version "5.13.0"}

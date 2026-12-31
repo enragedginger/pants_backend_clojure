@@ -60,8 +60,9 @@ class GenerateDepsEdnSubsystem(GoalSubsystem):
 
         The file has the source roots of the resolve's Clojure code and of the resources it
         depends on (`:paths`, and `:extra-paths` of a `:test` alias for the tests), the
-        resolve's `jvm_artifact` targets at the versions of its lockfile (`:deps`), the
-        repositories of `[coursier].repos`, and aliases to start nREPL and Rebel Readline.
+        resolve's `jvm_artifact` targets at the versions of its lockfile and its
+        `clojure_git_dep` targets at their commits (`:deps`), the repositories of
+        `[coursier].repos`, and aliases to start nREPL and Rebel Readline.
 
         Java and Scala sources are not in it: they have to be compiled, which Pants does and a
         deps.edn cannot. For a REPL with compiled first-party Java on the classpath, use
@@ -336,8 +337,9 @@ def format_deps_edn(deps_edn: DepsEdn) -> str:
 ;;
 ;; Source roots and third-party dependencies of the Pants resolve '{deps_edn.resolve}', for the Clojure CLI
 ;; and for editors. The dependencies are the resolve's jvm_artifact targets, at the versions of
-;; its lockfile; what they depend on is worked out by the Clojure CLI. This is not a lockfile:
-;; `clojure -Spath` shows what the Clojure CLI makes of it.
+;; its lockfile, and its clojure_git_dep targets, at their commits. What these depend on is worked
+;; out by the Clojure CLI. This is not a lockfile: `clojure -Spath` shows what the Clojure CLI
+;; makes of it.
 ;; First-party Java and Scala code is not here: use `pants repl` for a REPL that has it.
 
 {{:paths {edn_strings(deps_edn.paths, "        ")}

@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
 from pants.core.goals.test import rules as core_test_rules
+from pants.core.target_types import ResourceTarget
 from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.fs import DigestContents
@@ -53,6 +54,7 @@ def libraries_rule_runner() -> RuleRunner:
             ClojureTestTarget,
             ClojureTestsGeneratorTarget,
             JvmArtifactTarget,
+            ResourceTarget,
         ],
     )
 
@@ -117,8 +119,10 @@ def run_test_file(rule_runner: RuleRunner, name: str, *options: str) -> None:
     assert result.exit_code == 0, (result.stdout_bytes + result.stderr_bytes).decode()
 
 
-def precompile(rule_runner: RuleRunner, *, exclude: tuple[str, ...] = (), jvm_options: tuple[str, ...] = ()) -> PrecompiledLibraries:
-    set_jvm_options(rule_runner)
+def precompile(
+    rule_runner: RuleRunner, *options: str, exclude: tuple[str, ...] = (), jvm_options: tuple[str, ...] = ()
+) -> PrecompiledLibraries:
+    set_jvm_options(rule_runner, *options)
     with open(f"{rule_runner.build_root}/{LOCKFILE}") as lockfile:
         digest = rule_runner.make_snapshot({LOCKFILE: lockfile.read()}).digest
     key = CoursierResolveKey("jvm-default", LOCKFILE, digest)

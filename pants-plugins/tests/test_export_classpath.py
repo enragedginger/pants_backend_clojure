@@ -21,6 +21,7 @@ from pants.engine.unions import UnionRule
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, GoalRuleResult, RuleRunner
 from pants_backend_clojure import register
+from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
 from pants_backend_clojure.goals.export import ExportJvmClasspathsRequest
 from pants_backend_clojure.goals.export import rules as export_rules
 from pants_backend_clojure.target_types import ClojureTestsGeneratorTarget
@@ -54,7 +55,7 @@ _ROOTS = "--source-root-patterns=['src', 'test', 'java', 'resources', 'unused']"
 def rule_runner() -> RuleRunner:
     return deploy_jar_rule_runner(
         extra_rules=[*export_goal.rules(), *export_rules(), *distdir.rules(), *core_target_rules(), *java_target_rules()],
-        extra_target_types=[ClojureTestsGeneratorTarget, JavaSourcesGeneratorTarget, ResourcesGeneratorTarget],
+        extra_target_types=[ClojureGitDepTarget, ClojureTestsGeneratorTarget, JavaSourcesGeneratorTarget, ResourcesGeneratorTarget],
     )
 
 
@@ -239,6 +240,20 @@ def test_local_jar_that_the_lockfile_is_wrong_about(rule_runner: RuleRunner, wha
     assert "The JARs of the resolve `jvm-default` could not be fetched" in message
     assert "`3rdparty/jvm/default.lock` is out of date" in message
     assert "pants generate-lockfiles --resolve=jvm-default" in message
+
+
+def test_git_library_whose_jar_was_not_fetched(rule_runner: RuleRunner) -> None:
+    """One thing to do, and it is not to generate the lockfile again."""
+    files = local_jar_artifacts({"lib": {"lib.clj": "(ns lib)"}}, coordinates={"lib": ("acme", "lib")})
+    files["3rdparty/jvm/BUILD"] = (
+        f"clojure_git_dep(name='lib', group='acme', artifact='lib', git_url='https://example.com/lib', git_sha='{'a' * 40}')\n"
+    )
+    rule_runner.write_files(files)
+
+    message = _error(rule_runner, "jvm-default")
+
+    assert "Run `pants fetch-git-deps 3rdparty/jvm:lib`" in message
+    assert "generate-lockfiles" not in message
 
 
 def test_name_that_is_no_jvm_resolve_is_left_to_the_goal(rule_runner: RuleRunner) -> None:

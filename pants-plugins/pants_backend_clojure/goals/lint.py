@@ -77,6 +77,7 @@ from pants.engine.platform import Platform
 from pants.engine.process import FallibleProcessResult, Process
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import Target
+from pants.jvm.dependency_inference.artifact_mapper import find_all_jvm_artifact_targets
 from pants.jvm.resolve.coursier_fetch import (
     coursier_fetch_lockfile,
     get_coursier_lockfile_for_resolve,
@@ -87,6 +88,7 @@ from pants.jvm.target_types import JvmResolveField
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
+from pants_backend_clojure import git_dependencies
 from pants_backend_clojure.clj_kondo_config import (
     WITHOUT_FILE_PATTERNS,
     CljKondoConfig,
@@ -96,6 +98,9 @@ from pants_backend_clojure.clj_kondo_config import (
     parse_config,
 )
 from pants_backend_clojure.clj_kondo_macros import HOOK_EXTENSIONS, may_configure_macros, needs_two_passes
+from pants_backend_clojure.git_dependencies import GitLibraryNeedsRequest, find_needs_of_git_libraries
+from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
+from pants_backend_clojure.resolve_source_roots import in_resolve
 from pants_backend_clojure.subsystems.clj_kondo import CLJ_KONDO_ENV, CljKondo
 from pants_backend_clojure.target_types import CljKondoFieldSet, ClojureSourceField
 
@@ -614,6 +619,11 @@ async def _analysis_for_resolve(
             )
         )
         lockfile = await get_coursier_lockfile_for_resolve(CoursierResolveKey(resolve, lockfile_path, lockfile_digest))
+        # Where a JAR of the repository is missing, or a git library is not the one in the lockfile,
+        # Coursier's own errors do not say what to do.
+        artifacts = await find_all_jvm_artifact_targets(**implicitly())
+        await validate_local_jar_paths(artifact for artifact in artifacts if in_resolve(artifact, jvm, resolve))
+        await find_needs_of_git_libraries(GitLibraryNeedsRequest(resolve), **implicitly())
         # Every JAR of the resolve, not only those of artifacts that are declared: code can call
         # into a library that came along as another's dependency.
         jars = await coursier_fetch_lockfile(lockfile)
@@ -902,5 +912,6 @@ async def clj_kondo_lint(
 def rules():
     return [
         *collect_rules(),
+        *git_dependencies.rules(),
         *CljKondoRequest.rules(),
     ]
