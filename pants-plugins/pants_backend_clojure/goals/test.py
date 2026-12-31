@@ -44,7 +44,7 @@ from pants.option.subsystem import Subsystem
 from pants.util.logging import LogLevel
 from pants.util.strutil import softwrap
 
-from pants_backend_clojure.namespace_analysis import ClojureNamespaceAnalysisRequest, analyze_clojure_namespaces
+from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
 from pants_backend_clojure.precompiled_libraries import PrecompiledLibrariesRequest, precompile_libraries
 from pants_backend_clojure.precompiled_libraries import rules as precompiled_libraries_rules
 from pants_backend_clojure.scripts import read_script
@@ -176,7 +176,7 @@ class TestSetup:
 
 
 # Awaited by the rules below, and so defined above them.
-async def _namespace_to_test(field_set: ClojureTestFieldSet) -> tuple[str, str | None]:
+async def _namespace_to_test(field_set: ClojureTestFieldSet, jvm: JvmSubsystem) -> tuple[str, str | None]:
     """The test file of a target, and the namespace that Clojure reads from it, if it reads one.
 
     It comes from the analysis that every other goal has its namespaces from. For a file with
@@ -184,9 +184,10 @@ async def _namespace_to_test(field_set: ClojureTestFieldSet) -> tuple[str, str |
     first; for a `.cljc` file it is what Clojure reads, whatever ClojureScript would.
     """
     test_source_files = await determine_source_files(SourceFilesRequest([field_set.sources]))
-    analysis = await analyze_clojure_namespaces(ClojureNamespaceAnalysisRequest(test_source_files.snapshot), **implicitly())
+    resolve = field_set.resolve.normalized_value(jvm)
+    found = await find_namespaces_of_files(NamespacesOfFilesRequest(resolve, test_source_files.files), **implicitly())
     path = test_source_files.files[0]
-    return path, analysis.namespaces.get(path)
+    return path, found.by_file.get(path)
 
 
 def _no_namespace_message(path: str) -> str:
@@ -373,10 +374,11 @@ async def run_clojure_test(
     clojure_test: ClojureTestSubsystem,
     batch: ClojureTestRequest.Batch[ClojureTestFieldSet, Any],
     bash: BashBinary,
+    jvm: JvmSubsystem,
 ) -> TestResult:
     field_set = batch.single_element
 
-    path, namespace = await _namespace_to_test(field_set)
+    path, namespace = await _namespace_to_test(field_set, jvm)
     if namespace is None:
         report = await execute_process(_report_of_no_namespace(bash, path), **implicitly())
         report_path = f"{field_set.address.path_safe_spec}/{_report_file_name(path.replace('/', '.'))}"
@@ -421,9 +423,10 @@ async def run_clojure_test(
 async def setup_clojure_test_debug_request(
     batch: ClojureTestRequest.Batch[ClojureTestFieldSet, Any],
     bash: BashBinary,
+    jvm: JvmSubsystem,
 ) -> TestDebugRequest:
     field_set = batch.single_element
-    path, namespace = await _namespace_to_test(field_set)
+    path, namespace = await _namespace_to_test(field_set, jvm)
     if namespace is None:
         return TestDebugRequest(InteractiveProcess.from_process(_report_of_no_namespace(bash, path)))
     setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, path, namespace, is_debug=True), **implicitly())

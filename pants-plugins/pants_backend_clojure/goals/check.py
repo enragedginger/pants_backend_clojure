@@ -22,10 +22,8 @@ from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.logging import LogLevel
 
-from pants_backend_clojure.namespace_analysis import (
-    ClojureNamespaceAnalysisRequest,
-    analyze_clojure_namespaces,
-)
+from pants_backend_clojure import first_party_namespaces
+from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
 from pants_backend_clojure.scripts import read_script, settings_edn
 from pants_backend_clojure.subsystems.clojure_check import ClojureCheckSubsystem
 from pants_backend_clojure.target_types import ClojureSourceField, SkipClojureCheckField
@@ -114,20 +112,18 @@ async def check_clojure_field_set(
     # Strip source roots so files are at proper paths for Clojure's namespace resolution
     stripped_sources = await strip_source_roots(sources)
 
-    # Use clj-kondo analysis to extract namespace declarations
-    namespace_analysis = await analyze_clojure_namespaces(
-        ClojureNamespaceAnalysisRequest(sources.snapshot),
-        **implicitly(),
+    found = await find_namespaces_of_files(
+        NamespacesOfFilesRequest(field_set.resolve.normalized_value(jvm), sources.snapshot.files), **implicitly()
     )
 
-    # A file is checked by requiring its namespace. A file with no entry in the analysis
+    # A file is checked by requiring its namespace. A file with no entry in what was found
     # declares none (to Clojure, at least: its `ns` form may be for ClojureScript alone), so
     # there is nothing to require. It is loaded by its path instead, relative to its source
     # root, which is where it sits on the classpath.
     namespaces = []
     files_without_namespace = []
     for file_path in sources.files:
-        namespace = namespace_analysis.namespaces.get(file_path)
+        namespace = found.by_file.get(file_path)
         if namespace:
             namespaces.append(namespace)
         else:
@@ -244,5 +240,6 @@ async def check_clojure(
 def rules():
     return [
         *collect_rules(),
+        *first_party_namespaces.rules(),
         UnionRule(CheckRequest, ClojureCheckRequest),
     ]

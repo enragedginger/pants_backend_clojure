@@ -241,6 +241,7 @@ class ClojureTestFieldSet(TestFieldSet):
 
     sources: ClojureTestSourceField
     timeout: ClojureTestTimeoutField
+    resolve: JvmResolveField
     jdk_version: JvmJdkField
     dependencies: JvmDependenciesField
     extra_env_vars: ClojureTestExtraEnvVarsField

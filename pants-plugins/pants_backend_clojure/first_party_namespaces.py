@@ -19,6 +19,7 @@ from pathlib import PurePath
 
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.engine.addresses import Address
+from pants.engine.environment import ChosenLocalEnvironmentName, EnvironmentName
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import AllTargets, Target, Targets
 from pants.jvm.subsystems import JvmSubsystem
@@ -139,6 +140,37 @@ async def analyze_first_party_clojure_files(
             java_classes=FrozenDict(ChainMap(*(dict(a.java_classes) for a in analyses))),
         )
     )
+
+
+@dataclass(frozen=True)
+class NamespacesOfFilesRequest:
+    """Asks which namespaces these first-party files of a resolve declare. The paths are those of a snapshot."""
+
+    resolve: str
+    files: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class NamespacesOfFiles:
+    # In order of path. A file that declares no namespace to Clojure is not in it.
+    by_file: FrozenDict[str, str]
+
+
+@rule
+async def find_namespaces_of_files(request: NamespacesOfFilesRequest, local: ChosenLocalEnvironmentName) -> NamespacesOfFiles:
+    """Look up files in the analysis of their resolve, which dependency inference has asked for already.
+
+    This is a rule of its own because that analysis changes with every edit, and what is found here
+    seldom does. So the test or build that asks for it is not started over.
+
+    It asks for the local environment, as Pants does for inference. In that of a target with
+    `environment=`, the whole resolve would be analysed once more.
+    """
+    found = await analyze_first_party_clojure_files(
+        **implicitly({FirstPartyClojureNamespacesRequest(request.resolve): FirstPartyClojureNamespacesRequest, local.val: EnvironmentName})
+    )
+    namespaces = found.analysis.namespaces
+    return NamespacesOfFiles(FrozenDict({file: namespaces[file] for file in sorted(request.files) if file in namespaces}))
 
 
 def _root_needed(file_path: str, namespace: str) -> str | None:
