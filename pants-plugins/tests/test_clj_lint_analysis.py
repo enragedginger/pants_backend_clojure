@@ -27,9 +27,11 @@ from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure import clj_kondo_analysis
+from pants_backend_clojure.clj_kondo_analysis import clj_kondo_process, may_configure_macros
+from pants_backend_clojure.clj_kondo_user_config import libraries_configured_in
 from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
-from pants_backend_clojure.goals import lint as lint_goal
-from pants_backend_clojure.goals.lint import CljKondoRequest, clj_kondo_process, libraries_configured_in, may_configure_macros
+from pants_backend_clojure.goals.lint import CljKondoRequest
 from pants_backend_clojure.goals.lint import rules as lint_rules
 from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
@@ -446,7 +448,7 @@ def analyses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
             counts.append(len(argv) - argv.index("--lint") - 1)
         return clj_kondo_process(argv, input_digest, description, *args)
 
-    monkeypatch.setattr(lint_goal, "clj_kondo_process", recorded)
+    monkeypatch.setattr(clj_kondo_analysis, "clj_kondo_process", recorded)
     return counts
 
 
