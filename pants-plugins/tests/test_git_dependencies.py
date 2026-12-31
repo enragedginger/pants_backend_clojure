@@ -195,6 +195,15 @@ def test_needs_with_several_resolves(rule_runner: RuleRunner, tmp_path: Path) ->
         assert needs.of([one]), one
 
 
+@pytest.mark.parametrize("missing", ["group", "artifact", "git_url", "git_sha"])
+def test_missing_field(rule_runner: RuleRunner, missing: str) -> None:
+    fields = {"group": "acme", "artifact": "lib", "git_url": "https://example.com/lib.git", "git_sha": "a" * 40}
+    del fields[missing]
+    rule_runner.write_files({"3rdparty/jvm/BUILD": f"clojure_git_dep(name='lib', **{fields})\n"})
+    with pytest.raises(ExecutionError, match=f"The '{missing}' field in target 3rdparty/jvm:lib must be defined"):
+        rule_runner.get_target(Address("3rdparty/jvm", target_name="lib", generated_name="lib"))
+
+
 def _dependencies_field(rule_runner: RuleRunner, name: str) -> Dependencies:
     return rule_runner.get_target(Address("src", target_name=name))[Dependencies]
 

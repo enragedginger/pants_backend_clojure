@@ -34,6 +34,7 @@ from pants.engine.target import (
     GeneratedTargets,
     GenerateTargetsRequest,
     InvalidFieldException,
+    RequiredFieldMissingException,
     StringField,
     StringSequenceField,
     Target,
@@ -223,6 +224,9 @@ _VERSION_PREFIX = "999999999999999-git-"
 @rule
 async def generate_git_artifact(request: GenerateGitArtifactRequest) -> GeneratedTargets:
     fields = request.template
+    for field in (JvmArtifactGroupField, JvmArtifactArtifactField, GitUrlField, GitShaField):
+        if fields.get(field.alias) is None:
+            raise RequiredFieldMissingException(request.generator.address, field.alias)
     group, artifact = fields[JvmArtifactGroupField.alias], fields[JvmArtifactArtifactField.alias]
     # The version and the file name change with everything that decides what is in the JAR. So a JAR that
     # was made for other values is never taken for the right one.

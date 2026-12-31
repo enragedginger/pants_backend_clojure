@@ -108,7 +108,8 @@
 
   (case mode
     ;; in-dir/wanted: the namespaces to compile, by line. in-dir/source: those to leave as source,
-    ;; and patterns for them that end in `.**`.
+    ;; and patterns for them that end in `.**`. in-dir/dependencies: by line, a JAR and all those that it always
+    ;; comes with, for the lockfile says so.
     ;; out-dir/classes.jar has the classes, out-dir/compiled.edn what there is to know of them.
     "compile"
     (let [lines (fn [file] (remove str/blank? (str/split-lines (slurp (io/file in-dir file)))))
@@ -116,6 +117,7 @@
           [under exactly] ((juxt filter remove) #(str/ends-with? % ".**") (map munged (lines "source")))
           under (map #(subs % 0 (- (count %) 3)) under)
           exactly (set exactly)
+          comes-with (into {} (for [line (lines "dependencies") :let [[jar & others] (str/split line #" ")]] [jar (set others)]))
           scratch (io/file out-dir "scratch")
           ;; By the directory that each would have been written to, and then by file name.
           written (atom {})
@@ -144,35 +146,43 @@
                               (= at n) true
                               (seen at) (recur more seen)
                               :else (recur (concat (:needs (@known at)) more) (conj seen at)))))
-          ;; The namespace whose code is being compiled, by a macro say, where this is called from. Not one that only
-          ;; runs what it has compiled: what that asks, it asks again as its classes are loaded.
+          at-start (into #{} (map (comp munged ns-name)) (all-ns))
+          ;; The namespace whose code is being compiled where this is called from, by a macro say, and those that have
+          ;; the functions which that calls. Those may keep the answer, and so give it to others that do not ask. None
+          ;; for one that only runs what it has compiled: what that asks, it asks again as its classes are loaded.
           compiling (fn []
                       (let [by (.get ^ThreadLocal current)]
                         (when (and by (not (:shipped (@known by))))
                           (.walk (StackWalker/getInstance)
                                  (reify java.util.function.Function
                                    (apply [_ frames]
-                                     (loop [frames (.iterator ^java.util.stream.Stream frames), inner nil]
+                                     (loop [frames (.iterator ^java.util.stream.Stream frames), inner nil, askers #{by}]
                                        (if (.hasNext ^java.util.Iterator frames)
                                          (let [^StackWalker$StackFrame frame (.next ^java.util.Iterator frames)
-                                               method (.getMethodName frame)]
+                                               method (.getMethodName frame)
+                                               ;; The class of a function has the namespace before a `$`, and that of a record before a `.`.
+                                               caller (str/replace (.getClassName frame) #"\$.*" "")
+                                               caller (if (@known caller) caller (str/replace caller #"\.[^.]*$" ""))]
                                            (if (and (= method "compile1") (= (.getClassName frame) "clojure.lang.Compiler"))
-                                             (when (not= inner "eval") by)
-                                             (recur frames method)))
-                                         by))))))))
+                                             (when (not= inner "eval") askers)
+                                             (recur frames method (if (and (@known caller) (not (at-start caller))) (conj askers caller) askers))))
+                                         askers))))))))
           jar-of-class (fn [^Class c]
                          (some->> (some-> c .getProtectionDomain .getCodeSource .getLocation str)
                                   (re-find #"([^/]+\.jar)(?:!/)?$")
                                   second))
           ;; A macro can ask whether some class is there, and expand to one thing or another, and code can name
           ;; a class without an import. Here every library is there, but not for each test. So the JAR of any class
-          ;; that is asked for while a namespace is compiled is one that its classes were compiled against.
+          ;; that is asked for while a namespace is compiled is one that its classes were compiled against, unless the
+          ;; library always comes with it.
+          always-with? (fn [n jar] (let [own (:jar (@known n))] (or (= own jar) (contains? (comes-with own) jar))))
           application-loader (clojure.lang.RT/baseLoader)
           noting-loader (let [load-class (fn [^String class-name]
                                            (let [found (.loadClass ^ClassLoader application-loader class-name)]
                                              (when-let [jar (jar-of-class found)]
-                                               (when-not (contains? (:jars (@known (.get ^ThreadLocal current))) jar)
-                                                 (when-let [by (compiling)] (note by :jars jar))))
+                                               (when-let [by (.get ^ThreadLocal current)]
+                                                 (when-not (always-with? by jar)
+                                                   (doseq [n (compiling) :when (not (always-with? n jar))] (note n :jars jar)))))
                                              found))]
                           (proxy [ClassLoader] [application-loader]
                             (loadClass ([class-name] (load-class class-name)) ([class-name _] (load-class class-name)))))
@@ -366,13 +376,12 @@
                       (fn [f] (fn [sym] (when-let [n (namespace sym)] (needs (munged n))) (f sym))))
       ;; Whether a namespace is loaded, and has some var, depends on what a test loads first. So one that asks this
       ;; stays as source, unless it is of a namespace that it has itself required, or that is always there.
-      (let [at-start (into #{} (map (comp munged ns-name)) (all-ns))
-            asks-for (fn [n]
+      (let [asks-for (fn [n]
                        (when (symbol? n)
                          (let [n (munged n), by (.get ^ThreadLocal current)]
                            (when (and by (not (at-start n)) (not (required? by n)) (or (source-of n) (class-of n)))
-                             (when-let [by (compiling)]
-                               (swap! known update by assoc :source (str "it asks whether " n " is loaded") :set-aside true))))))
+                             (doseq [asker (compiling) :when (not (required? asker n))]
+                               (swap! known update asker assoc :source (str "it asks whether " n " is loaded") :set-aside true))))))
             asks-for-var (fn [in sym]
                            (when-let [n (and (symbol? sym) (namespace sym))]
                              (asks-for (if-let [aliased (some-> (if (symbol? in) (namespace-named in) in) ns-aliases (get (symbol n)))]
@@ -382,8 +391,14 @@
         (before #'clojure.core/ns-resolve (fn [in & more] (asks-for in) (asks-for-var in (last more))))
         (before #'clojure.core/resolve (fn [& more] (asks-for-var *ns* (last more))))
         (before #'clojure.core/find-var (fn [sym] (asks-for-var nil sym)))
-        (before #'clojure.core/the-ns asks-for)
-        (before #'clojure.core/find-ns asks-for))
+        (doseq [v [#'clojure.core/find-ns #'clojure.core/the-ns #'clojure.core/ns-map #'clojure.core/ns-publics
+                   #'clojure.core/ns-interns #'clojure.core/ns-aliases #'clojure.core/ns-refers #'clojure.core/ns-imports]]
+          (before v asks-for))
+        ;; Not `all-ns`: core.async goes through them all for each `go`, and none of it is in what that comes to.
+        (before #'clojure.core/loaded-libs
+                (fn []
+                  (doseq [asker (compiling)]
+                    (swap! known update asker assoc :source "it asks which namespaces are loaded" :set-aside true)))))
       ;; `case` has the hash codes of its constants in what it compiles to. The hash code of a class, which a macro
       ;; can put there, is another one in each JVM, so that nothing would match.
       (let [same-in-each-jvm? (fn [x]

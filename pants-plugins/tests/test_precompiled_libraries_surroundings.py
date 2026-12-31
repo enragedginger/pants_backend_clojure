@@ -13,7 +13,7 @@ from collections.abc import Iterable
 
 import pytest
 from pants.testutil.rule_runner import RuleRunner
-from tests.precompiled_libraries_fixtures import LOADED_FROM, libraries_rule_runner, run_test_file, warnings_in, write_libraries
+from tests.precompiled_libraries_fixtures import LOADED_FROM, libraries_rule_runner, precompile, run_test_file, warnings_in, write_libraries
 
 
 @pytest.fixture
@@ -58,6 +58,8 @@ ANOTHER = {"another/core.clj": "(ns another.core)\n(defrecord Thing [])\n(defn f
         "(try (some? (the-ns 'another.core)) (catch Exception _ false))",
         "(some? (resolve 'another.core/f))",
         "(try (some? (find-var 'another.core/f)) (catch Exception _ false))",
+        "(try (some? (seq (ns-publics 'another.core))) (catch Exception _ false))",
+        "(contains? (loaded-libs) 'another.core)",
     ],
 )
 def test_library_that_asks_whether_another_is_loaded(rule_runner: RuleRunner, caplog, there: str) -> None:
@@ -84,6 +86,8 @@ def test_library_that_asks_whether_another_is_loaded(rule_runner: RuleRunner, ca
         "(some? (resolve 'another/f))",
         "(some? (find-ns 'clojure.string))",
         "(nil? (find-ns 'no.such.library))",
+        # As core.async does for each `go`.
+        "(boolean (seq (all-ns)))",
     ],
 )
 def test_library_whose_question_has_one_answer_only_is_compiled(rule_runner: RuleRunner, there: str) -> None:
@@ -202,3 +206,62 @@ def test_library_that_names_a_class_and_gives_java_a_function(rule_runner: RuleR
     )
     run_test_file(rule_runner, "asks_test")
     assert not warnings_in(caplog)
+
+
+@pytest.mark.parametrize(
+    "helper",
+    [
+        # The JVM knows the class from the first time, and does not look for it again.
+        '(defn there? [] (try (Class/forName "com.example.Backend") true (catch ClassNotFoundException _ false)))',
+        '(def answered (delay (try (Class/forName "com.example.Backend") true (catch ClassNotFoundException _ false))))\n'
+        "(defn there? [] @answered)",
+        "(def there? (memoize (fn [] (some? (find-ns 'another.core)))))",
+    ],
+)
+def test_libraries_that_ask_by_way_of_another(rule_runner: RuleRunner, caplog, helper: str) -> None:
+    """Only the first to ask is seen to ask."""
+    asks = {
+        name: {
+            f"{name}/core.clj": f"(ns {name}.core (:require [helper.core :as helper]))\n(defn answer [] (helper/if-there :there :not))\n"
+        }
+        for name in ("first", "second")
+    }
+    tests = {
+        f"{name}_test.clj": f"(ns {name}-test (:require [clojure.test :refer [deftest is]] [{name}.core]))\n"
+        f"(deftest answers (is (= :not ({name}.core/answer))))\n"
+        for name in asks
+    }
+    write_libraries(
+        rule_runner,
+        {
+            "another": ANOTHER,
+            "backend": _jar_with_java_class("com.example.Backend"),
+            "helper": {"helper/core.clj": f"(ns helper.core)\n{helper}\n(defmacro if-there [then else] (if (there?) then else))\n"},
+            **asks,
+        },
+        # For the namespace of `another` to be loaded before the others are compiled.
+        {**tests, "all_test.clj": "(ns all-test (:require [another.core] [first.core] [second.core]))\n"},
+        uses={f"{name}_test.clj": ["helper", name] for name in asks},
+    )
+    run_test_file(rule_runner, "first_test")
+    run_test_file(rule_runner, "second_test")
+    assert not warnings_in(caplog)
+
+
+def test_class_of_a_library_that_always_comes_along(rule_runner: RuleRunner) -> None:
+    """A helper that finds it is not one that depends on what a test has."""
+    write_libraries(
+        rule_runner,
+        {
+            "backend": _jar_with_java_class("com.example.Backend"),
+            "helper": {"helper/core.clj": "(ns helper.core)\n(defmacro name-of [c] (.getName ^Class (resolve c)))\n"},
+            "asks": {
+                "asks/core.clj": "(ns asks.core (:require [helper.core]))\n(defn answer [] (helper.core/name-of com.example.Backend))\n"
+            },
+        },
+        {"asks_test.clj": _test_of("asks-test", '"com.example.Backend"', ":classes")},
+        depends_on={"asks": ["backend", "helper"]},
+    )
+    run_test_file(rule_runner, "asks_test")
+    libraries = precompile(rule_runner).libraries
+    assert "com.example_backend_1.0.jar" not in libraries["com.example_helper_1.0.jar"].needs

@@ -28,8 +28,9 @@ What stays as source:
 
 A test is given the classes of a library only if its classpath has that library and every JAR
 that the classes were compiled against (see `PrecompiledLibraries.for_classpath`): those of the
-namespaces that it required, and of each Java class that was asked for as it was compiled.
-What else a macro can look at, such as a file on the classpath, is not noticed: the README says so.
+namespaces that it required, and of the Java classes that its code, or a macro that it uses, looked up as it was
+compiled. A macro can ask in ways that are not noticed, and look at other things, such as a file on
+the classpath: the README says so.
 
 The classes come out the same, byte for byte, whatever else was compiled with them. So when a
 library changes, or another is used for the first time, the JARs of the others stay as they were,
@@ -59,7 +60,8 @@ from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import AllTargets
 from pants.jvm.compile import ClasspathEntry
 from pants.jvm.jdk_rules import JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
-from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
+from pants.jvm.resolve.coordinate import Coordinate
+from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
 from pants.jvm.resolve.key import CoursierResolveKey
 from pants.source.source_root import SourceRootsRequest, get_optional_source_roots
 from pants.util.frozendict import FrozenDict
@@ -195,6 +197,19 @@ def _lines(names: Iterable[str]) -> bytes:
     return "".join(f"{name}\n" for name in sorted(set(names))).encode()
 
 
+def _dependencies_of_jars(entries: Iterable[CoursierLockfileEntry], jars: Iterable[ClasspathEntry]) -> bytes:
+    """For each JAR a line with its name, and the names of all those that come with it wherever it is used."""
+
+    def library(coord: Coordinate) -> tuple[str, str, str | None]:
+        return coord.group, coord.artifact, coord.classifier
+
+    names = {library(entry.coord): os.path.basename(jar.filenames[0]) for entry, jar in zip(entries, jars, strict=True)}
+    return _lines(
+        " ".join([names[library(entry.coord)], *sorted(names[library(coord)] for coord in entry.dependencies if library(coord) in names)])
+        for entry in entries
+    )
+
+
 def _process_failed_message(resolve: str, step: str, result: FallibleProcessResult) -> str:
     output = "\n".join(part.decode(errors="replace").strip() for part in (result.stdout, result.stderr)).strip()
     return (
@@ -264,6 +279,7 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
                 [
                     FileContent(_SCRIPT, read_script("precompile.clj")),
                     FileContent("requested/wanted", _lines(wanted)),
+                    FileContent("requested/dependencies", _dependencies_of_jars(entries, library_entries)),
                     FileContent("requested/source", _lines(names_to_leave_as_source(request.exclude, first_party_names, jar_entries))),
                 ]
             )

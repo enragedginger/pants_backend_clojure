@@ -276,10 +276,10 @@ Your own code is not compiled ahead, and these libraries are loaded from source 
   anew, or a macro, constant or protocol, both are loaded from source.
 - One that turns assertions off with `(set! *assert* false)`. A test that has it on its classpath
   loads all libraries from source, because assertions stay off for whatever is loaded next.
-- One that asks, as it is compiled, whether a library is loaded that it does not itself require, or
-  that has a `case` on classes.
-- One that found a Java class of another library as it was compiled, in tests that do not have that
-  other library.
+- One whose macros ask whether a library is loaded that it does not itself require, or that has a
+  `case` on classes.
+- One whose macros found a Java class of a library that it does not depend on, in tests that do not
+  have that library.
 - One that you name in `precompile_exclude`.
 - Every library namespace that requires one of these: compiled code cannot see a protocol, record
   or type that is loaded from source
@@ -307,8 +307,9 @@ environment variables of the test and without your own files. If a library behav
 your tests than it should, put it in `precompile_exclude`. So too if a test loads a library again
 itself, with `:reload` or after `remove-ns`: that does nothing to a library that is precompiled.
 Nor does a precompiled library notice if a test defines a macro of another library anew before it
-is loaded. And if your own code turns assertions off, a precompiled library that is loaded after it
-keeps its own.
+is loaded. Pants notices when a macro asks for another library, but not in every way that it can: a
+macro can read the answer from a `def`, for example, or ask on another thread. And if your own code
+turns assertions off, a precompiled library that is loaded after it keeps its own.
 
 #### Concurrency slots for parallel tests
 

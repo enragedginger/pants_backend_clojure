@@ -84,8 +84,12 @@ def write_libraries(
     first_party: Mapping[str, str],
     *,
     uses: Mapping[str, list[str]] | None = None,
+    depends_on: Mapping[str, list[str]] | None = None,
 ) -> None:
-    """Write `libraries`, one JAR each, and first-party files that depend on all of them, or on those in `uses`."""
+    """Write `libraries`, one JAR each, and first-party files that depend on all of them, or on those in `uses`.
+
+    `depends_on` says for a library which others it always comes with.
+    """
     build = []
     for path in first_party:
         dependencies = [f"3rdparty/local:{name}" for name in (uses or {}).get(path, libraries)]
@@ -97,7 +101,9 @@ def write_libraries(
     write_clojure_project(
         rule_runner,
         {
-            **local_jar_artifacts(libraries, directory="3rdparty/local", lockfile=LOCKFILE, extra_lockfile=CLOJURE_LOCKFILE),  # type: ignore[dict-item]
+            **local_jar_artifacts(
+                libraries, directory="3rdparty/local", lockfile=LOCKFILE, extra_lockfile=CLOJURE_LOCKFILE, depends_on=depends_on
+            ),  # type: ignore[dict-item]
             "BUILD": "".join(build),
             **first_party,
         },

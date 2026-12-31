@@ -308,6 +308,9 @@ Set `[jvm].reproducible_jars`, as for Pants' own `deploy_jar`, and the JAR is wr
 reproducible_jars = true
 ```
 
+Pants does this with a tool of its own, on the JDK that `[jvm].tool_jdk` names. That has to be 17 or
+older, such as the default: on a newer one the build can hang.
+
 Two builds of the same inputs then have the same entries in the same order, with the same times. After
 the manifest, the entries are sorted, and they have one fixed time (1 January 2000, midnight). Only the class of a
 namespace is two seconds later where it is the one to load. Clojure goes by these times: it loads the
