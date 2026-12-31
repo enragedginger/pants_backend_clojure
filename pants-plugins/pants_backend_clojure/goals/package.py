@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import logging
 import os
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass
 
 from pants.core.environments.target_types import EnvironmentField
@@ -56,8 +56,10 @@ from pants_backend_clojure.provided_dependencies import (
     resolve_provided_dependencies,
 )
 from pants_backend_clojure.target_types import (
+    ClojureAotNamespacesField,
     ClojureDirectLinkingField,
     ClojureMainNamespaceField,
+    ClojureManifestField,
     ClojureProvidedDependenciesField,
     ClojureSourceField,
 )
@@ -67,6 +69,7 @@ from pants_backend_clojure.tools_build_uberjar import (
     build_uberjar_with_tools_build,
 )
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
+from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -87,8 +90,10 @@ class ClojureDeployJarFieldSet(PackageFieldSet, RunFieldSet):
     )
 
     main: ClojureMainNamespaceField
+    aot_namespaces: ClojureAotNamespacesField
     provided: ClojureProvidedDependenciesField
     direct_linking: ClojureDirectLinkingField
+    manifest: ClojureManifestField
     jdk: JvmJdkField
     resolve: JvmResolveField
     output_path: OutputPathField
@@ -266,6 +271,56 @@ def _left_out_jars(
     return frozenset(left_out), tuple(compiled_together), tuple(provided_first_party)
 
 
+def _namespaces_to_compile(field_set: ClojureDeployJarFieldSet, kept: Collection[str], provided: Collection[str]) -> tuple[str, ...]:
+    """The namespaces that `aot_namespaces` names, but for the main one.
+
+    `kept` and `provided` are the first-party namespaces that the jar contains and those that it
+    leaves out. A pattern is about the first. A plain name can be any, a library's too: whether
+    there is such a namespace, the build finds out.
+
+    `my_app.core` in the field is the `my-app.core` that a file declares: `require` finds the same
+    file for both, but does not know that they are one, and would load it a second time.
+    """
+
+    def matches(namespace: str, entry: str) -> bool:
+        name, prefix = munge_namespace(namespace), munge_namespace(entry.removesuffix(".**"))
+        return name == prefix or (entry.endswith(".**") and name.startswith(f"{prefix}."))
+
+    field = f"the `{field_set.aot_namespaces.alias}` field of {field_set.address}"
+    entries = field_set.aot_namespaces.value or ()
+    selected: set[str] = set()
+    for entry in entries:
+        if entry.startswith("!"):
+            continue
+        matching = {namespace for namespace in kept if matches(namespace, entry)}
+        left_out = sorted(namespace for namespace in provided if matches(namespace, entry))
+        if matching:
+            selected |= matching
+        elif entry.endswith(".**"):
+            raise ValueError(
+                f"`{entry}` in {field} matches no namespace of the `clojure_source` targets in the jar. "
+                + (
+                    "It does match some that the `provided` field leaves out."
+                    if left_out
+                    else "Pants infers no dependency from that field: put the code in `dependencies`, if `main` does not lead to it. "
+                    "A namespace of a library, or in a `resources` target, has to be named in full."
+                )
+            )
+        elif left_out:
+            raise ValueError(
+                f"`{entry}` in {field} is a namespace that the `provided` field leaves out of the jar. Take it out of one of the two."
+            )
+        else:
+            selected.add(entry)
+    for entry in entries:
+        if entry.startswith("!"):
+            taken_out = {namespace for namespace in selected if matches(namespace, entry[1:])}
+            if not taken_out:
+                logger.warning(f"`{entry}` in {field} takes nothing out: no other entry names such a namespace.")
+            selected -= taken_out
+    return tuple(sorted(namespace for namespace in selected if not matches(namespace, field_set.main.value or "")))
+
+
 @dataclass(frozen=True)
 class _DeployJarClasspaths:
     compile: Classpath  # Every target of the deploy jar, provided or not. The runtime one again when nothing is compiled.
@@ -396,6 +451,7 @@ async def package_clojure_deploy_jar(
 
     # Determine output filename
     output_filename = field_set.output_path.value_or_default(file_ending="jar")
+    manifest = tuple((field_set.manifest.value or {}).items())
 
     # =========================================================================
     # Source-only JAR path (main="clojure.main")
@@ -408,6 +464,11 @@ async def package_clojure_deploy_jar(
                 "compiled when the jar runs, with the compiler options of that JVM; start it with "
                 "`-Dclojure.compiler.direct-linking=true` for direct linking there. Remove the field, or name a main "
                 "namespace to compile."
+            )
+        if field_set.aot_namespaces.value:
+            logger.warning(
+                f'`aot_namespaces` has no effect on {field_set.address}: with `main="clojure.main"` the jar is source-only and '
+                "nothing is compiled. Remove the field, or name a main namespace to compile."
             )
         # Nothing is compiled. The jar is the kept sources and the kept dependencies' JARs, put
         # together by the same tools.build `uber` call as a compiled jar, which merges what
@@ -447,6 +508,7 @@ async def package_clojure_deploy_jar(
                 jar_order=classpaths.jar_order,
                 left_out_jars=classpaths.left_out_jars,
                 reproducible=jvm.reproducible_jars,
+                manifest=manifest,
             ),
             **implicitly(),
         )
@@ -501,6 +563,9 @@ async def package_clojure_deploy_jar(
     provided_source_fields = [tgt[ClojureSourceField] for tgt in clojure_source_targets if tgt.address in provided_deps.addresses]
 
     # Get both sets of stripped sources
+    kept_files: frozenset[str] = frozenset()
+    loadable_kept_files: frozenset[str] = frozenset()
+    loadable_provided_files: frozenset[str] = frozenset()
     if runtime_source_fields:
         runtime_sources = await determine_source_files(
             SourceFilesRequest(
@@ -510,6 +575,8 @@ async def package_clojure_deploy_jar(
         )
         stripped_runtime_sources = await strip_source_roots(runtime_sources)
         runtime_source_digest = stripped_runtime_sources.snapshot.digest
+        kept_files = frozenset(runtime_sources.snapshot.files)
+        loadable_kept_files = frozenset(stripped_runtime_sources.snapshot.files)
     else:
         runtime_source_digest = EMPTY_DIGEST
 
@@ -524,6 +591,7 @@ async def package_clojure_deploy_jar(
         )
         stripped_provided_sources = await strip_source_roots(provided_sources)
         provided_source_digest = stripped_provided_sources.snapshot.digest
+        loadable_provided_files = frozenset(stripped_provided_sources.snapshot.files)
 
         # Analyze provided sources to get their namespace names (for exclusion patterns)
         provided_source_files = await determine_source_files(
@@ -535,6 +603,23 @@ async def package_clojure_deploy_jar(
         provided_namespaces = tuple(provided_ns_analysis.namespaces.values())
     else:
         provided_source_digest = EMPTY_DIGEST
+
+    # Only namespaces that `require` finds: their file has to be at the namespace's path below a
+    # source root. A template in `src/templates/my_app/core.clj` does not provide `my-app.core`.
+    declared = [(file, namespace) for file, namespace in namespace_analysis.namespaces.items() if provides_namespace(file, namespace)]
+
+    def loadable(files: frozenset[str], *, kept: bool) -> set[str]:
+        return {
+            namespace
+            for file, namespace in declared
+            if (file in kept_files) == kept and not files.isdisjoint(namespace_to_paths(namespace))
+        }
+
+    aot_namespaces = _namespaces_to_compile(
+        field_set,
+        kept=loadable(loadable_kept_files, kept=True),
+        provided=loadable(loadable_provided_files, kept=False),
+    )
 
     # A provided library that ships source is compiled along with the application: every
     # namespace the application loads from it gets its classes written beside the application's
@@ -569,6 +654,7 @@ async def package_clojure_deploy_jar(
     result = await build_uberjar_with_tools_build(
         ToolsBuildUberjarRequest(
             main_namespace=main_namespace,
+            aot_namespaces=aot_namespaces,
             compile_classpath=classpaths.compile,
             runtime_classpath=classpaths.runtime,
             source_digest=runtime_source_digest,
@@ -582,6 +668,7 @@ async def package_clojure_deploy_jar(
             jar_order=classpaths.jar_order,
             left_out_jars=classpaths.left_out_jars,
             reproducible=jvm.reproducible_jars,
+            manifest=manifest,
         ),
         **implicitly(),
     )

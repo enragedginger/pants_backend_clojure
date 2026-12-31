@@ -48,6 +48,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A Clojure file of yours among `resources` that replaces a library's namespace is the one that a
   deploy jar loads, also when the library ships that namespace compiled. (A `.clj` file does not
   give way to a `.cljc` one: that is Clojure's own order.)
+- A deploy jar has the Log4j 2 plugins of all its libraries. Each lists them in a file at the same
+  path (`Log4j2Plugins.dat`), and one library's list was kept, so that Log4j did not find, for
+  one, the `JsonTemplateLayout` of `log4j-layout-template-json`. The lists are merged now.
 
 ### Added
 
@@ -57,6 +60,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#31](https://github.com/enragedginger/pants_backend_clojure/issues/31)).
 - `[clj-kondo].library_configs_only` uses the clj-kondo configuration that libraries ship without
   analysing their code, to match a setup that runs `clj-kondo --copy-configs --skip-lint`.
+- `aot_namespaces` on `clojure_deploy_jar` names namespaces to compile besides `main` and what that
+  requires, such as those that the application loads at run time: `["my-app.handlers.**"]`.
+- `manifest` on `clojure_deploy_jar` adds attributes to the JAR's manifest, such as `Add-Opens`.
 - `[clojure-test-runner].precompile_libraries` and `precompile_exclude`: see "Changed".
 - `clojure_git_dep`, a library at a commit of its git repository, and `pants fetch-git-deps`, which
   makes its JAR. See "`clojure_git_dep`" in the README.

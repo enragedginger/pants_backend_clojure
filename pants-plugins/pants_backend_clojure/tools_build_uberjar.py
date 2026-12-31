@@ -28,6 +28,7 @@ from pants.jvm.target_types import JvmJdkField
 from pants.util.logging import LogLevel
 
 from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequest, ToolsBuildSubsystem, get_tools_build_classpath
+from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -60,6 +61,27 @@ def jars_in_precedence_order(
         *(jar for jar in jars if jar in third_party_jars),
     )
 
+
+# The namespaces to compile besides the main one, for the build script and the JVM that compiles.
+# They are in a file and not in the code: thousands of them would be more than the JVM allows a
+# method or a string to have.
+_AOT_NAMESPACES_FILE = "aot-namespaces.edn"
+# A namespace that requires them, and is compiled after the main one. To name them all to
+# `compile` would load each again that is loaded already, which defines its protocols and records
+# anew under those that were compiled against them. `require` loads what is not loaded yet, and
+# what is loaded while `compile` runs is compiled.
+_AOT_ENTRY_DIRECTORY = "aot-entry"
+_AOT_ENTRY = "pants-aot-entry"
+_AOT_ENTRY_SOURCE = f'''\
+(ns {_AOT_ENTRY})
+
+(doseq [namespace (read-string (slurp "{_AOT_NAMESPACES_FILE}"))]
+  (require namespace)
+  (when-not (find-ns namespace)
+    (throw (ex-info (str "`aot_namespaces` names `" namespace "`, and the file that has it declares another namespace. "
+                         "Name it as the file does, with a dash where that has one.")
+                    {{}}))))
+'''
 
 # Lines the build script prints for the rule to pass on: a message for the user, as a Clojure
 # string on the rest of the line. A warning is logged as one. An error is why the build stopped,
@@ -98,13 +120,15 @@ def generate_build_script(
     direct_linking: bool = False,
     compile_jvm_options: tuple[str, ...] = (),
     reproducible: bool = False,
+    manifest: tuple[tuple[str, str], ...] = (),
 ) -> str:
     """Generate a tools.build script that uses Pants-provided classpaths.
 
     This script:
     1. Compiles with `compile_jars` on the classpath (all deps including provided), unless `aot` is off
     2. Packages `uber_jars`: exactly those, chosen by the caller
-    3. Only compiles the main namespace - Clojure handles transitive compilation
+    3. Compiles the main namespace and those of `aot-namespaces.edn`, if there is one. Clojure
+       compiles what they require along with them
     4. Finds the class to start from the main namespace's `:gen-class`, read with Clojure's
        reader, and checks that it can be started (see "The main class" in the script)
     5. No tools.deps resolution needed - Pants already resolved everything
@@ -131,6 +155,7 @@ def generate_build_script(
         compile_jvm_options: JVM options for the JVM that tools.build starts to compile in. That
             JVM is not this script's, and inherits none of its options.
         reproducible: Whether to write the jar with sorted entries and fixed times.
+        manifest: Attributes for the jar's manifest, as names and values.
         class_dir: Directory for compiled classes
         uber_file: Output uberjar filename
 
@@ -143,7 +168,9 @@ def generate_build_script(
     provided_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_namespaces)
     provided_jar_namespaces_vec = " ".join(json.dumps(ns) for ns in provided_jar_namespaces)
     # A source-only jar says what it is in its manifest. A compiled one has tools.build's own.
-    extra_manifest = "" if aot else '"Created-By" "Pants Build System" "X-Source-Only" "true"'
+    # What was asked for replaces either.
+    own_manifest = {} if aot else {"Created-By": "Pants Build System", "X-Source-Only": "true"}
+    extra_manifest = " ".join(f"{json.dumps(name)} {json.dumps(value)}" for name, value in {**own_manifest, **dict(manifest)}.items())
 
     compile_opts = "{:direct-linking true}" if direct_linking else "nil"
 
@@ -170,6 +197,11 @@ def generate_build_script(
 (def provided-jar-namespaces [{provided_jar_namespaces_vec}])
 (def aot? {"true" if aot else "false"})
 (def reproducible? {"true" if reproducible else "false"})
+;; Namespaces to compile besides the main one and what that requires.
+(def aot-namespaces
+  (let [file (io/file "{_AOT_NAMESPACES_FILE}")]
+    (when (.isFile file)
+      (read-string (slurp file)))))
 ;; What compile-clj binds *compiler-options* to around the compile, in the JVM it starts. The
 ;; binding is in force for everything that compile loads, so for the namespaces the main one
 ;; requires as well. nil is the compiler's own defaults.
@@ -590,6 +622,75 @@ def generate_build_script(
       {{:write {{path {{:string (with-out-str (pprint/pprint merged))}}}}}})))
 
 ;; ---------------------------------------------------------------------------
+;; Log4j's plugin files
+;;
+;; A JAR that has plugins for Log4j 2 (layouts, appenders, lookups) lists them in a binary
+;; file, at the same path in every such JAR. Log4j reads all of them from a classpath, and in
+;; one jar finds only one, so they are merged. The format, that of Log4j's PluginCache:
+;;
+;;   int: how many categories, and for each  UTF: its name, int: how many plugins, and for each
+;;     UTF: key, UTF: class name, UTF: name, boolean: printable, boolean: defer children
+;; ---------------------------------------------------------------------------
+
+(def log4j-plugins-path "META-INF/org/apache/logging/log4j/core/config/plugins/Log4j2Plugins.dat")
+
+(defn read-log4j-plugins!
+  "Add the plugins that a stream lists to categories, a map of maps: category -> key -> the
+  rest of the plugin's entry. One that is there already stays, as when Log4j reads several files."
+  [^java.util.Map categories in]
+  (let [data (java.io.DataInputStream. in)]
+    (dotimes [_ (.readInt data)]
+      (let [category (.readUTF data)
+            plugins (or (.get categories category) (java.util.LinkedHashMap.))]
+        (.put categories category plugins)
+        (dotimes [_ (.readInt data)]
+          (let [plugin-key (.readUTF data)]
+            (.putIfAbsent ^java.util.Map plugins
+                          plugin-key
+                          [(.readUTF data) (.readUTF data) (.readBoolean data) (.readBoolean data)])))))))
+
+(defn log4j-plugins-bytes
+  [^java.util.Map categories]
+  (let [out (java.io.ByteArrayOutputStream.)
+        data (java.io.DataOutputStream. out)]
+    (.writeInt data (.size categories))
+    (doseq [[category ^java.util.Map plugins] categories]
+      (.writeUTF data category)
+      (.writeInt data (.size plugins))
+      (doseq [[plugin-key [class-name plugin-name printable? defer-children?]] plugins]
+        (.writeUTF data plugin-key)
+        (.writeUTF data class-name)
+        (.writeUTF data plugin-name)
+        (.writeBoolean data printable?)
+        (.writeBoolean data defer-children?)))
+    (.toByteArray out)))
+
+(defn merge-log4j-plugins
+  "A conflict handler for uber: the plugins of the file already there, and those of the next. Of
+  two files that cannot both be read, the one that can."
+  [{{:keys [path in existing]}}]
+  (let [incoming (java.io.ByteArrayOutputStream.)
+        ;; LinkedHashMap: in the order read, so that the file comes out the same each time.
+        categories (java.util.LinkedHashMap.)
+        read? (fn [file which]
+                (try
+                  (with-open [stream (java.io.BufferedInputStream. (io/input-stream file))]
+                    (read-log4j-plugins! categories stream))
+                  true
+                  (catch java.io.IOException e
+                    (warn! "Several JARs have a list of Log4j plugins, `" path "`, and " which " cannot be read (" (str e) "). "
+                           "Log4j will not find the plugins that it lists.")
+                    false)))]
+    ;; `in` is the stream of the JAR being read: copied here, and not closed.
+    (io/copy in incoming)
+    (cond
+      (not (read? existing "an earlier one"))
+      {{:write {{path {{:stream (java.io.ByteArrayInputStream. (.toByteArray incoming))}}}}}}
+
+      (read? (.toByteArray incoming) "a later one")
+      {{:write {{path {{:stream (java.io.ByteArrayInputStream. (log4j-plugins-bytes categories))}}}}}})))
+
+;; ---------------------------------------------------------------------------
 ;; Licence files
 ;;
 ;; uber unpacks every JAR into one directory and zips that. It merges the licence
@@ -790,6 +891,52 @@ def generate_build_script(
     (when-not (.renameTo written jar)
       (throw (ex-info (str "Could not rename " written " to " jar) {{}})))))
 
+;; ---------------------------------------------------------------------------
+;; Namespaces to compile that the main one does not require
+;; ---------------------------------------------------------------------------
+
+(defn check-aot-namespaces-exist!
+  "Say which of the namespaces are nowhere to be found, before the compile stops at the first."
+  []
+  (let [paths (into {{}} (map (juxt resource-path identity)) aot-namespaces)
+        found (-> (set (mapcat source-paths ["src" "provided-src"]))
+                  (into (namespaces-in-jars (keys paths) compile-jars)))
+        missing (sort (map str (vals (apply dissoc paths found))))]
+    (when (seq missing)
+      (fail! "`aot_namespaces` names " (str/join ", " (map #(str "`" % "`") missing)) ", and neither the code nor the "
+             "libraries that the target depends on have " (if (next missing) "such namespaces" "such a namespace") ".\n\n"
+             "Pants infers no dependency from that field. Check the spelling, and put what `main` does not lead to in "
+             "`dependencies`."))))
+
+(defn delete-aot-entry!
+  "Delete the classes of the namespace that was only there to require the others."
+  [dir]
+  (doseq [file (class-files dir)
+          :when (str/starts-with? file (resource-path "{_AOT_ENTRY}"))]
+    (io/delete-file (io/file dir file))))
+
+(defn check-aot-namespaces-compiled!
+  "Say which of the namespaces the jar will not have compiled. compiled-before are the paths of the
+  namespaces that were compiled, those of provided ones included."
+  [dir compiled-before kept-jars]
+  (let [compiled (-> (set (namespaces-present (class-files dir)))
+                     ;; A library that ships its classes is not compiled here.
+                     (into (for [jar kept-jars
+                                 entry (jar-entry-names jar)
+                                 :when (str/ends-with? entry "__init.class")]
+                             (subs entry 0 (- (count entry) (count "__init.class"))))))
+        missing (sort-by str (remove #(compiled (resource-path %)) aot-namespaces))
+        provided (filter #(compiled-before (resource-path %)) missing)
+        names (fn [namespaces] (str/join ", " (map #(str "`" % "`") namespaces)))]
+    (when (seq provided)
+      (fail! "`aot_namespaces` names " (names provided) ", which the `provided` field leaves out of the jar. "
+             "Take " (if (next provided) "them" "it") " out of one of the two."))
+    (when (seq missing)
+      (fail! "`aot_namespaces` names " (names missing) ", for which the compile wrote no classes. That is so when a "
+             "namespace is loaded before the compile begins, as by a `user.clj` that the target depends on. If a provided "
+             "library has " (if (next missing) "them" "it") " compiled, take " (if (next missing) "them" "it")
+             " out of `aot_namespaces`. An entry with a `!` before the name does that where a pattern matches."))))
+
 (defn check-jars-exist!
   "uber passes over a path that does not exist without a word. A JAR missing here is a bug in
   the layout of this build, and the jar would be built without it."
@@ -806,7 +953,7 @@ def generate_build_script(
           ;; loaded. Loading one compiles it too; its classes are deleted again below.
           ;; The sources come first and the JARs follow in the order the jar itself will use,
           ;; so the copy of a namespace that is compiled is the copy that would be loaded.
-          compile-cp (vec (concat ["src" "provided-src"] [class-dir] compile-jars))
+          compile-cp (vec (concat ["src" "provided-src"] (when (seq aot-namespaces) ["{_AOT_ENTRY_DIRECTORY}"]) [class-dir] compile-jars))
           ;; Construct basis maps with required structure
           ;; compile-clj uses :classpath-roots
           compile-basis {{:classpath-roots compile-cp}}
@@ -840,17 +987,19 @@ def generate_build_script(
         ;; Note: provided-src is on the compile classpath but not in :src-dirs. That keeps its
         ;; source files out of the jar; the namespaces in it are still compiled when loaded.
         (println "Compiling" (str main-ns "..."))
+        (check-aot-namespaces-exist!)
         (b/compile-clj {{:basis compile-basis
                          :src-dirs ["src"]
                          :class-dir class-dir
-                         :ns-compile [main-ns]
+                         :ns-compile (cond-> [main-ns] (seq aot-namespaces) (conj '{_AOT_ENTRY}))
                          :compile-opts compile-opts
                          :java-opts compile-java-opts
                          :java-cmd java-cmd}}))
 
       ;; A source-only jar is started through clojure.main. A compiled one through the class
       ;; that the main namespace generates, found and checked now that it has compiled.
-      (let [main-class (if aot? (validated-main-class class-dir main-ns) 'clojure.main)]
+      (let [main-class (if aot? (validated-main-class class-dir main-ns) 'clojure.main)
+            compiled (when (seq aot-namespaces) (set (namespaces-present (class-files class-dir))))]
 
         ;; The compile also wrote the classes of the provided namespaces it loaded.
         (when (and aot? (or (seq provided-namespaces) (seq provided-jar-namespaces) (seq (source-paths "provided-src"))))
@@ -866,6 +1015,10 @@ def generate_build_script(
                      "(NoClassDefFoundError). Turn `direct_linking` off unless the place the jar runs supplies them "
                      "compiled."))))
 
+        (when (seq aot-namespaces)
+          (delete-aot-entry! class-dir)
+          (check-aot-namespaces-compiled! class-dir compiled uber-jars))
+
         ;; Build the uberjar from the class directory and the JARs that were named. `uber`
         ;; also merges what several JARs have a file for: META-INF/services, data_readers, notices.
         (set-times! class-dir files-by-path)
@@ -879,7 +1032,9 @@ def generate_build_script(
                     ;; is right for a namespace and wrong for a class that :gen-class named
                     ;; with a dash. The class is known exactly here, and what is given here wins.
                     :manifest (assoc extra-manifest "Main-Class" (str main-class))
-                    :conflict-handlers (merge {{"^data_readers.clj[c]?$" merge-data-readers}} (:handlers licences))
+                    :conflict-handlers (merge {{"^data_readers.clj[c]?$" merge-data-readers
+                                               (java.util.regex.Pattern/quote log4j-plugins-path) merge-log4j-plugins}}
+                                              (:handlers licences))
                     ;; Only the licence files that cannot be unpacked as they are. The patterns
                     ;; are applied to every JAR and to the class directory.
                     :exclude (:exclude licences)}}))
@@ -939,6 +1094,8 @@ class ToolsBuildUberjarRequest:
     # The file names of the JARs on the runtime classpath that `provided` leaves out of the jar.
     left_out_jars: frozenset[str] = frozenset()
     reproducible: bool = False  # Whether the entries have to be sorted and to have fixed times
+    aot_namespaces: tuple[str, ...] = ()  # Namespaces to compile besides the main one and what that requires
+    manifest: tuple[tuple[str, str], ...] = ()  # More attributes for the jar's manifest
 
 
 @dataclass(frozen=True)
@@ -1030,6 +1187,7 @@ async def build_uberjar_with_tools_build(
         aot=request.aot,
         direct_linking=request.direct_linking,
         reproducible=request.reproducible,
+        manifest=request.manifest,
         compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
         uber_jars=tuple(f"uber-libs/{jar}" for jar in uber_jars),
         own_jars_count=sum(jar not in request.third_party_jars for jar in uber_jars),
@@ -1040,11 +1198,20 @@ async def build_uberjar_with_tools_build(
     #   build.clj           <- Generated build script
     #   src/                <- Runtime source files (to be compiled and packaged)
     #   provided-src/       <- Provided source files (available for compilation, not packaged)
+    #   aot-namespaces.edn, aot-entry/  <- More namespaces to compile, and one that requires them
     #   compile-libs/       <- All JARs including provided (for AOT)
     #   uber-libs/          <- The runtime classpath's JARs (for packaging; the script is told which)
 
+    aot_files = (
+        [
+            FileContent(_AOT_NAMESPACES_FILE, f"[{'\n '.join(request.aot_namespaces)}]\n".encode()),
+            FileContent(f"{_AOT_ENTRY_DIRECTORY}/{munge_namespace(_AOT_ENTRY)}.clj", _AOT_ENTRY_SOURCE.encode()),
+        ]
+        if request.aot_namespaces
+        else []
+    )
     build_script_digest = await create_digest(
-        CreateDigest([FileContent("build.clj", build_script.encode()), Directory(_TEMPORARY_DIRECTORY)]),
+        CreateDigest([FileContent("build.clj", build_script.encode()), *aot_files, Directory(_TEMPORARY_DIRECTORY)]),
     )
 
     # Put runtime sources under src/ (these get compiled and packaged)
@@ -1131,8 +1298,8 @@ async def build_uberjar_with_tools_build(
             raise Exception(
                 f"Building the jar for {request.main_namespace} did not finish within {timeout} seconds and was stopped.\n\n"
                 + (
-                    "Compiling loads the main namespace and every namespace it requires. A form at the top level of "
-                    "one of them probably never returns: one that starts a server, waits for input or sleeps. Such a "
+                    "Compiling loads the main namespace, those of `aot_namespaces` and every namespace they require. A form at "
+                    "the top level of one of them probably never returns: one that starts a server, waits for input or sleeps. Such a "
                     "form belongs inside a function that `-main` calls. "
                     if request.aot
                     else ""
