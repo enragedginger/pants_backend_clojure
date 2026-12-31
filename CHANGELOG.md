@@ -13,13 +13,19 @@ No option, field or target was renamed or removed. What can change without a cha
 
 - **Tests load third-party libraries compiled ahead**, and no longer from source. The first run
   takes a little longer, and fetches every JAR of the resolve's lockfile. A test can behave
-  differently in two cases. One is a test that loads a library again, with `:reload` or after
-  `remove-ns`: that does nothing to a precompiled library. The other is a library with a macro that
-  looks at its surroundings, such as an environment variable of the test or a file of yours: the
-  macro sees those of when the library was compiled. Name such a library in
-  `[clojure-test-runner].precompile_exclude`. See "Precompiled libraries" in the README.
+  differently, for example:
+  - if it loads a library again, with `:reload` or after `remove-ns`, which does nothing to a
+    precompiled library;
+  - if a macro of a library looks at its surroundings, such as an environment variable of the test
+    or a file of yours, as it sees those of when the library was compiled;
+  - if your own code turns assertions off, as a precompiled library that is loaded after it keeps
+    its own.
+
+  Name such a library in `[clojure-test-runner].precompile_exclude`. See "Precompiled libraries" in
+  the README.
 - **Lint uses the nearest clj-kondo configuration.** Findings change if a module has a
-  `.clj-kondo/config.edn` of its own that Pants sees. See "Changed".
+  `.clj-kondo/config.edn` of its own that Pants sees. Other changes to `pants lint` can change them
+  as well, in rarer cases. See "Fixed" and "Changed".
 - **More dependencies are inferred**: Java classes that used to be left out as ambiguous. See
   "Fixed".
 
