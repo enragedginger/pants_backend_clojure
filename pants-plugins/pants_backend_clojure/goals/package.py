@@ -62,7 +62,6 @@ from pants_backend_clojure.target_types import (
 )
 from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarRequest,
-    ToolsBuildUberjarResult,
     build_uberjar_with_tools_build,
 )
 from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
@@ -113,24 +112,23 @@ async def _third_party_jars(classpath: Classpath) -> frozenset[str]:
     return frozenset(entry.file_name for entry in lockfile.entries)
 
 
-def _jar_order(targets_in_order: Iterable[Address], roots: CoarsenedTargets, classpath: Classpath) -> tuple[str, ...]:
-    """JAR file names in the order of the classpath that `test`, `check` and `repl` give one target.
+async def _classpath_of(addresses: Iterable[Address], targets_in_order: Iterable[Address]) -> tuple[Classpath, CoarsenedTargets]:
+    """The classpath of many targets at once, and its roots: it has one entry for each, in step.
 
-    That order is breadth-first from the target, a target's dependencies by address, and an
-    artifact followed by its own dependencies from the lockfile. It is the order in which a
-    deploy jar takes files from JARs: see `jars_in_precedence_order`.
-
-    `classpath` cannot say it by itself. It was asked for with `roots`, many targets of the
-    deploy jar at once, and the roots of a classpath come in an order of Pants' convenience. But its
-    entries are one per root, in step with `roots`, so each target's own JARs can be picked
-    out; and `targets_in_order`, from `transitive_targets`, is breadth-first with dependencies
-    by address. Each target's JARs in that order is the order wanted.
+    Its JARs are in the order of the classpath that `test`, `check` and `repl` give one target that
+    depends on these: breadth-first, a target's dependencies by address, and an artifact followed by its
+    own dependencies from the lockfile. That order is the one of `targets_in_order`, from
+    `transitive_targets`. Pants would put the roots in an order of its convenience.
     """
-    own_jars: dict[Address, tuple[str, ...]] = {}
-    for component, entry in zip(roots, classpath.entries, strict=True):
-        for member in component.members:
-            own_jars[member.address] = entry.filenames
-    return tuple(dict.fromkeys(name for address in targets_in_order for name in own_jars.get(address, ()) if name.endswith(".jar")))
+    position = {address: index for index, address in enumerate(targets_in_order)}
+
+    def first_of(root: CoarsenedTarget) -> int:
+        # A target generator can be in a cycle with what it generates, and is not in `targets_in_order`.
+        return min(position[member.address] for member in root.members if member.address in position)
+
+    unordered = await resolve_coarsened_targets(**implicitly({Addresses(addresses): Addresses}))
+    roots = CoarsenedTargets(sorted(unordered, key=first_of))
+    return await classpath_get(roots, **implicitly()), roots
 
 
 def _is_file_only(component: CoarsenedTarget) -> bool:
@@ -362,14 +360,13 @@ class _DeployJarClasspaths:
     compile: Classpath  # Every target of the deploy jar, provided or not. The runtime one again when nothing is compiled.
     runtime: Classpath  # The targets the jar keeps. What they depend on is on it too, provided or not.
     third_party_jars: frozenset[str]
-    jar_order: tuple[str, ...]
     left_out_jars: frozenset[str]
 
 
 async def _deploy_jar_classpaths(
     deploy_jar: Address,
-    all_addresses: Addresses,
-    targets_in_order: Iterable[Address],
+    all_addresses: Collection[Address],
+    targets_in_order: Collection[Address],
     provided: ProvidedDependencies,
     factory: ClasspathEntryRequestFactory,
     *,
@@ -380,20 +377,9 @@ async def _deploy_jar_classpaths(
     The compile classpath, of every target, is only asked for when something is compiled: a
     source-only jar has no use for targets that only provided ones lead to.
     """
-    runtime_addresses = Addresses(address for address in all_addresses if address not in provided.addresses)
-    # The roots of a classpath are asked for as well: they say which entry of the classpath is
-    # which target's. (Pants has them already; the classpath is built from them.)
-    runtime_classpath, runtime_roots = await concurrently(
-        classpath_get(**implicitly({runtime_addresses: Addresses})),
-        resolve_coarsened_targets(**implicitly({runtime_addresses: Addresses})),
-    )
-    if aot:
-        compile_classpath, compile_roots = await concurrently(
-            classpath_get(**implicitly({all_addresses: Addresses})),
-            resolve_coarsened_targets(**implicitly({all_addresses: Addresses})),
-        )
-    else:
-        compile_classpath, compile_roots = runtime_classpath, runtime_roots
+    kept = [address for address in all_addresses if address not in provided.addresses]
+    runtime_classpath, runtime_roots = await _classpath_of(kept, targets_in_order)
+    compile_classpath = (await _classpath_of(all_addresses, targets_in_order))[0] if aot else runtime_classpath
 
     third_party_jars, entries = await concurrently(
         _third_party_jars(runtime_classpath),
@@ -411,18 +397,16 @@ async def _deploy_jar_classpaths(
         compile=compile_classpath,
         runtime=runtime_classpath,
         third_party_jars=third_party_jars,
-        jar_order=_jar_order(targets_in_order, compile_roots, compile_classpath),
         left_out_jars=left_out_jars,
     )
 
 
-async def _built_package(result: ToolsBuildUberjarResult, output_filename: str) -> BuiltPackage:
+async def _built_package(jar_digest: Digest, output_filename: str) -> BuiltPackage:
     """The jar tools.build wrote, at the path the target asks for.
 
     tools.build wrote it under its final name; here it is moved into its directory, which is a
     matter of digests and does not bring the jar's bytes into this process.
     """
-    jar_digest = result.digest
     directory = os.path.dirname(output_filename)
     if directory:
         jar_digest = await add_prefix(AddPrefix(jar_digest, directory))
@@ -478,7 +462,7 @@ async def package_clojure_deploy_jar(
     # Pants says here if the targets are not all in one resolve.
     classpaths = await _deploy_jar_classpaths(
         field_set.address,
-        Addresses(tgt.address for tgt in (*clojure_targets, *others_with_classpath)),
+        [tgt.address for tgt in (*clojure_targets, *others_with_classpath)],
         [tgt.address for tgt in trans_targets.dependencies],
         provided,
         classpath_entry_request_factory,
@@ -514,7 +498,7 @@ async def package_clojure_deploy_jar(
         )
 
     output_filename = field_set.output_path.value_or_default(file_ending="jar")
-    result = await build_uberjar_with_tools_build(
+    jar = await build_uberjar_with_tools_build(
         ToolsBuildUberjarRequest(
             main_namespace=main_namespace,
             aot=compiles,
@@ -527,14 +511,13 @@ async def package_clojure_deploy_jar(
             jar_name=os.path.basename(output_filename),
             jdk=field_set.jdk,
             third_party_jars=classpaths.third_party_jars,
-            jar_order=classpaths.jar_order,
             left_out_jars=classpaths.left_out_jars,
             reproducible=jvm.reproducible_jars,
             manifest=tuple((field_set.manifest.value or {}).items()),
         ),
         **implicitly(),
     )
-    return await _built_package(result, output_filename)
+    return await _built_package(jar, output_filename)
 
 
 def rules():

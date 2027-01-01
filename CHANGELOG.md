@@ -81,6 +81,9 @@ No option, field or target was renamed or removed. What can change without a cha
 - A deploy jar has the Log4j 2 plugins of all its libraries. Each lists them in a file at the same
   path (`Log4j2Plugins.dat`), and one library's list was kept, so that Log4j did not find, for
   one, the `JsonTemplateLayout` of `log4j-layout-template-json`. The lists are merged now.
+- On Pants 2.34, what an artifact depends on comes right after it in the order of a deploy jar's
+  libraries, as on 2.33, also if it has no `jvm_artifact` of its own. Such JARs used to come last. This
+  decides whose copy goes into the jar of a file that several libraries have.
 
 ### Added
 
