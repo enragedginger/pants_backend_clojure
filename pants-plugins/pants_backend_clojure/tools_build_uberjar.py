@@ -105,6 +105,7 @@ def build_settings(
     aot: bool = True,
     compile_jars: tuple[str, ...] = (),
     uber_jars: tuple[str, ...] = (),
+    left_out_jars: tuple[str, ...] = (),
     own_jars_count: int = 0,
     direct_linking: bool = False,
     compile_jvm_options: tuple[str, ...] = (),
@@ -134,6 +135,7 @@ def build_settings(
             leaves out are not among them), in order of precedence:
             of a file that several have, the first one's copy is kept. The application's own
             sources and compiled classes come before all of them.
+        left_out_jars: Those of `compile_jars` that `provided` leaves out. What is compiled from them goes too.
         own_jars_count: How many of `uber_jars`, from the first, are built from this repository.
         direct_linking: Whether to compile with Clojure's `:direct-linking`. It holds for every
             namespace the compile reaches, not the main one alone.
@@ -161,6 +163,7 @@ def build_settings(
         manifest=attributes,
         compile_jars=compile_jars,
         uber_jars=uber_jars,
+        left_out_jars=left_out_jars,
         own_jars_count=own_jars_count,
         warning_marker=SCRIPT_WARNING,
         error_marker=SCRIPT_ERROR,
@@ -283,6 +286,11 @@ async def build_uberjar_with_tools_build(
         for jar in jars_in_precedence_order(request.runtime_classpath.args(), request.third_party_jars, request.jar_order)
         if jar not in request.left_out_jars
     )
+    # A JAR that is only on the compile classpath is not always provided: a lockfile can lack a link, and then the classes
+    # compiled from the JAR are all that the jar has of it. A first-party one is: only provided targets lead to it.
+    left_out_jars = [
+        jar for jar in compile_jars if jar in request.left_out_jars or not (jar in uber_jars or jar in request.third_party_jars)
+    ]
     settings = build_settings(
         main_ns=request.main_namespace,
         java_cmd=java_cmd,
@@ -295,6 +303,7 @@ async def build_uberjar_with_tools_build(
         manifest=request.manifest,
         compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
         uber_jars=tuple(f"uber-libs/{jar}" for jar in uber_jars),
+        left_out_jars=tuple(f"compile-libs/{jar}" for jar in left_out_jars),
         own_jars_count=sum(jar not in request.third_party_jars for jar in uber_jars),
     )
 

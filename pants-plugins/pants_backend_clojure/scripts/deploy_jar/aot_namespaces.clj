@@ -10,7 +10,8 @@
 (defn check-aot-namespaces-exist!
   "Say which of the namespaces are nowhere to be found, before the compile stops at the first."
   []
-  (let [found (into #{} (keep namespace-path) (concat (files-in "src") (files-in "provided-src") (names-in (:compile-jars settings))))
+  (let [found (when (seq aot-namespaces)
+                (into #{} (keep namespace-path) (concat (files-in "src") (files-in "provided-src") (names-in (:compile-jars settings)))))
         missing (sort (map str (remove (comp found resource-path) aot-namespaces)))]
     (when (seq missing)
       (fail! "`aot_namespaces` names " (str/join ", " (map #(str "`" % "`") missing)) ", and neither the code nor the "

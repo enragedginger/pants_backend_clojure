@@ -1,8 +1,7 @@
 """Listing the entries of a JAR.
 
 Which namespaces a JAR provides is read from its entry paths (see `utils.jar_analyzer`).
-Dependency inference needs that for the JARs of a resolve, and packaging for the JARs that
-`provided` leaves out.
+Dependency inference needs that for the JARs of a resolve, and so does compiling libraries ahead.
 """
 
 from __future__ import annotations

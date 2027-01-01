@@ -63,18 +63,15 @@
                 false)]
     (subs file 0 end)))
 
-(defn- file-name [path] (str/replace path #".*/" ""))
-
 (defn- compiled-from-left-out-jars
-  "Of the paths of compiled namespaces, those in the JARs that are compiled against and do not go into the jar, but for
-  those that the jar has from elsewhere."
+  "Of the paths of compiled namespaces, those in the JARs that `provided` leaves out, but for those that the jar has
+  from elsewhere."
   [compiled]
-  (let [{:keys [compile-jars uber-jars]} settings
-        kept-jars (set (map file-name uber-jars))
+  (let [{:keys [left-out-jars uber-jars]} settings
         kept (into (set (source-paths (files-in "src"))) (keep namespace-path) (names-in uber-jars))]
     (into #{}
           (comp (keep namespace-path) (filter compiled) (remove kept))
-          (names-in (remove (comp kept-jars file-name) compile-jars)))))
+          (names-in left-out-jars))))
 
 (defn delete-provided-classes!
   "Delete from dir the class files that belong to a provided namespace. Returns how many."

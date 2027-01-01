@@ -144,6 +144,7 @@
   [dir jars]
   (let [in-dir (sort (files-in dir))
         aside (licence-files-to-set-aside (concat in-dir (names-in jars)))
+        aside? (set aside)
         ;; META-INF/license -> META-INF/LICENSE.txt: the name in capitals, as such files are
         ;; mostly written, so that it meets a LICENSE.txt that some JAR has. Paths that differ only in
         ;; case go to one file, under the directory of the first.
@@ -153,12 +154,12 @@
                                    targets)))
                         {}
                         aside)
-        target-of (fn [path] (targets (str/lower-case path)))
-        texts (concat (for [path in-dir :when ((set aside) path)]
-                        [(target-of path) (slurp (io/file dir path))])
+        target-of (fn [path] (when (aside? path) (targets (str/lower-case path))))
+        texts (concat (for [path in-dir :let [target (target-of path)] :when target]
+                        [target (slurp (io/file dir path))])
                       ;; In the order of the JARs, so that what follows comes out the same each time.
-                      (for [jar jars, {:keys [name] :as entry} (entries-of jar) :when ((set aside) name)]
-                        [(target-of name) (read-entry entry slurp)]))]
+                      (for [jar jars, {:keys [name] :as entry} (entries-of jar) :let [target (target-of name)] :when target]
+                        [target (read-entry entry slurp)]))]
     (doseq [[target texts] (group-by first texts)
             :let [file (io/file dir target)
                   texts (distinct (remove str/blank? (map (comp str/trim second) texts)))]

@@ -108,7 +108,7 @@ def test_build_script_reads_every_setting_that_there_is() -> None:
 
     assert f'(slurp "{BUILD_SETTINGS_FILE}")' in script
     written = set(re.findall(r"^[{ ](:[a-z-]+) ", build_settings(main_ns="a.b", java_cmd="java"), re.MULTILINE))
-    assert len(written) == 14
+    assert len(written) == 15
     destructured = [f":{name}" for names in re.findall(r"\{:keys \[(.+?)\]\} settings", script) for name in names.split()]
     assert written == {*re.findall(r"\((:[a-z-]+) settings\)", script), *destructured}
 
