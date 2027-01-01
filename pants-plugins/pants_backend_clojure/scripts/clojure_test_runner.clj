@@ -15,8 +15,7 @@
 ;; test case of their own that failed, so that a report never says that nothing failed when
 ;; something did; and the exception is then thrown on, to be printed and exited on as before.
 
-;; It runs in `user`, as code that it loads may expect. clj-kondo takes all scripts that do for one namespace.
-#_{:clj-kondo/ignore [:duplicate-require]}
+;; It runs in `user`, as code that it loads may expect.
 (require 'clojure.test 'clojure.stacktrace 'clojure.string 'clojure.java.io)
 
 (let [[ns-name report-path no-tests-message] *command-line-args*

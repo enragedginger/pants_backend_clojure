@@ -8,11 +8,19 @@ from __future__ import annotations
 
 import importlib.resources
 
+from pants.engine.fs import CreateDigest, FileContent
+
 from pants_backend_clojure.utils.edn import EdnValue, edn
 
 
 def read_script(file_name: str) -> bytes:
     return importlib.resources.files(__name__).joinpath(file_name).read_bytes()
+
+
+def script_namespaces(directory: str) -> CreateDigest:
+    """The files of a script that has several namespaces, to put on the classpath. `a.b` is in `a/b.clj`."""
+    files = importlib.resources.files(__name__).joinpath(directory).iterdir()
+    return CreateDigest(FileContent(f"{directory}/{file.name}", file.read_bytes()) for file in files if file.name.endswith(".clj"))
 
 
 def settings_edn(**settings: EdnValue) -> str:

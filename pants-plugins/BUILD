@@ -11,7 +11,7 @@ resources(
 # The Clojure code that the plugin runs, which it reads the same way.
 resources(
     name="scripts",
-    sources=["pants_backend_clojure/scripts/*.clj"],
+    sources=["pants_backend_clojure/scripts/**/*.clj"],
 )
 
 # The same files once more, so that `pants lint` and `pants fmt` see them. `pants check` would run
@@ -19,7 +19,7 @@ resources(
 # in that of the examples, the scripts would be in the paths of their `deps.edn` and in their REPL.
 clojure_sources(
     name="scripts-to-lint",
-    sources=["pants_backend_clojure/scripts/*.clj"],
+    sources=["pants_backend_clojure/scripts/**/*.clj"],
     resolve="plugin-scripts",
     skip_clojure_check=True,
 )
