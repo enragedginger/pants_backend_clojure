@@ -7,12 +7,10 @@ make that result wrong for every other machine.
 
 from __future__ import annotations
 
-from pants.core.util_rules import config_files, external_tool, source_files
 from pants.engine.rules import QueryRule
-from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.namespace_analysis import ClojureNamespaceAnalysis, ClojureNamespaceAnalysisRequest
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourceTarget
+from tests.clojure_test_fixtures import clojure_rule_runner
 
 
 def test_clj_kondo_directory_above_the_one_it_runs_in_is_neither_read_nor_written(tmp_path) -> None:
@@ -28,16 +26,10 @@ def test_clj_kondo_directory_above_the_one_it_runs_in_is_neither_read_nor_writte
     # A config that would change what is analysed: comment blocks are left out of the analysis
     # unless a namespace's own config says otherwise, as this does for the namespace below.
     (outside / "config.edn").write_text("{:config-in-ns {analysed.anywhere {:config-in-comment {:skip-comments false}}}}\n")
-    rule_runner = RuleRunner(
+    rule_runner = clojure_rule_runner(
+        *namespace_analysis_rules(),
+        QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]),
         bootstrap_args=[f"--local-execution-root-dir={execution_root}"],
-        rules=[
-            *config_files.rules(),
-            *external_tool.rules(),
-            *source_files.rules(),
-            *namespace_analysis_rules(),
-            QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]),
-        ],
-        target_types=[ClojureSourceTarget],
     )
     # A file of this test's own, so that the analysis is run here and not handed back from an
     # earlier run of the same file.

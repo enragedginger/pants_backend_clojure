@@ -377,6 +377,4 @@ async def analyze_clojure_namespaces(request: ClojureNamespaceAnalysisRequest) -
 
 
 def rules():
-    return [
-        *collect_rules(),
-    ]
+    return collect_rules()

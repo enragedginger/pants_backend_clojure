@@ -10,7 +10,6 @@ from pants.engine.internals.graph import _TargetParametrizations, _TargetParamet
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import Target
-from pants.jvm import jvm_common
 from pants.jvm.target_types import (
     JvmDependenciesField,
     JvmJdkField,
@@ -38,33 +37,17 @@ from pants_backend_clojure.target_types import (
     SkipCljKondoField,
     SkipClojureCheckField,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
+from tests.clojure_test_fixtures import clojure_rule_runner
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            ClojureTestsGeneratorTarget,
-            ClojureDeployJarTarget,
-        ],
-        rules=[
-            *target_types_rules(),
-            *jvm_common.rules(),
-            QueryRule(_TargetParametrizations, [_TargetParametrizationsRequest]),
+    return clojure_rule_runner(
+        QueryRule(_TargetParametrizations, [_TargetParametrizationsRequest]),
+        options=[
+            "--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock', 'java17': 'java17.lock', 'java21': 'java21.lock'}",
         ],
     )
-    return rule_runner
-
-
-_JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-    "java17": "locks/jvm/java17.lock.jsonc",
-    "java21": "locks/jvm/java21.lock.jsonc",
-}
 
 
 def assert_generated(
@@ -75,13 +58,6 @@ def assert_generated(
     expected_targets: set[Target],
 ) -> None:
     rule_runner.write_files({"BUILD": build_content})
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     parametrizations = rule_runner.request(
         _TargetParametrizations,
         [
@@ -124,13 +100,6 @@ def test_generate_clojure_source_targets(rule_runner: RuleRunner) -> None:
             "src/clj/shared.cljc": "(ns example.shared)",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     # Request the generator target
     parametrizations = rule_runner.request(
         _TargetParametrizations,
@@ -224,13 +193,6 @@ def test_clojure_sources_excludes_test_files(rule_runner: RuleRunner) -> None:
             "src/clj/example_test.clj": "(ns example.core-test)",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     parametrizations = rule_runner.request(
         _TargetParametrizations,
         [
@@ -288,13 +250,6 @@ def test_generate_clojure_test_targets(rule_runner: RuleRunner) -> None:
             "test/clj/util_test.clj": "(ns example.util-test)",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     parametrizations = rule_runner.request(
         _TargetParametrizations,
         [
@@ -425,13 +380,6 @@ def test_clojure_deploy_jar_with_minimal_config(rule_runner: RuleRunner) -> None
             "src/core.clj": "(ns my.app.core (:gen-class))",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("src", target_name="app"))
 
     # Check that it's the right type
@@ -460,13 +408,6 @@ def test_clojure_deploy_jar_with_resolve(rule_runner: RuleRunner) -> None:
             "src/core.clj": "(ns my.app.core (:gen-class))",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("src", target_name="app"))
 
     # Check resolve field
@@ -492,13 +433,6 @@ def test_clojure_deploy_jar_with_jdk(rule_runner: RuleRunner) -> None:
             "src/core.clj": "(ns my.app.core (:gen-class))",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("src", target_name="app"))
 
     # Check JDK field
@@ -539,13 +473,6 @@ def test_clojure_test_field_set_surfaces_environment(rule_runner: RuleRunner) ->
             "test/clj/example_test.clj": "(ns example.core-test)",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("test/clj", target_name="t"))
     field_set = ClojureTestFieldSet.create(target)
     assert EnvironmentNameRequest.from_field_set(field_set).raw_value == "some_env"
@@ -563,13 +490,6 @@ def test_clojure_test_field_set_defaults_to_local(rule_runner: RuleRunner) -> No
             "test/clj/example_test.clj": "(ns example.core-test)",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("test/clj", target_name="t"))
     field_set = ClojureTestFieldSet.create(target)
     assert EnvironmentNameRequest.from_field_set(field_set).raw_value == LOCAL_ENVIRONMENT_MATCHER
@@ -598,13 +518,6 @@ def test_clojure_deploy_jar_field_set_surfaces_environment(rule_runner: RuleRunn
             "src/core.clj": "(ns my.app.core (:gen-class))",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("src", target_name="app"))
     field_set = ClojureDeployJarFieldSet.create(target)
     assert EnvironmentNameRequest.from_field_set(field_set).raw_value == "some_env"
@@ -628,13 +541,6 @@ def test_clojure_deploy_jar_field_set_defaults_to_local(rule_runner: RuleRunner)
             "src/core.clj": "(ns my.app.core (:gen-class))",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("src", target_name="app"))
     field_set = ClojureDeployJarFieldSet.create(target)
     assert EnvironmentNameRequest.from_field_set(field_set).raw_value == LOCAL_ENVIRONMENT_MATCHER
@@ -663,13 +569,6 @@ def test_generators_pass_skip_fields_to_generated_targets(rule_runner: RuleRunne
             f"src/clj/{file_name}": "",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("src/clj", target_name="lib", relative_file_path=file_name))
 
     assert target[SkipCljfmtField].value is True
@@ -693,13 +592,6 @@ def test_generated_targets_are_formatted_and_linted_by_default(rule_runner: Rule
             f"src/clj/{file_name}": "",
         }
     )
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ]
-    )
-
     target = rule_runner.get_target(Address("src/clj", target_name="lib", relative_file_path=file_name))
 
     assert target[SkipCljfmtField].value is False
@@ -724,16 +616,13 @@ def test_skip_clojure_check_takes_a_target_out_of_check(rule_runner: RuleRunner,
     On a generator the field must reach the targets it generates, which is where `check` looks.
     """
     files = {"src/clj/example.clj": "", "src/clj/example_test.clj": ""}
-    options = [f"--jvm-resolves={repr(_JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default"]
 
     rule_runner.write_files({**files, "src/clj/BUILD": build.format(field="") + "\n"})
-    rule_runner.set_options(options)
     target = rule_runner.get_target(address)
     assert target[SkipClojureCheckField].value is False
     assert ClojureCheckFieldSet.is_applicable(target)
 
     rule_runner.write_files({**files, "src/clj/BUILD": build.format(field=", skip_clojure_check=True") + "\n"})
-    rule_runner.set_options(options)
     target = rule_runner.get_target(address)
     assert target[SkipClojureCheckField].value is True
     assert not ClojureCheckFieldSet.is_applicable(target)

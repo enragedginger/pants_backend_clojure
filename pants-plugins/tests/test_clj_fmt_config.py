@@ -8,7 +8,6 @@ from __future__ import annotations
 
 import pytest
 from pants.core.goals.fmt import FmtResult
-from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.source_files import SourceFiles, SourceFilesRequest
 from pants.engine.addresses import Address
 from pants.engine.fs import Digest, DigestContents
@@ -17,8 +16,7 @@ from pants.engine.rules import QueryRule
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.fmt import CljfmtRequest
 from pants_backend_clojure.goals.fmt import rules as fmt_rules
-from pants_backend_clojure.target_types import ClojureSourcesGeneratorTarget, ClojureSourceTarget
-from pants_backend_clojure.target_types import rules as target_types_rules
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options
 
 # cljfmt takes the spaces out from inside the parentheses, unless its config tells it not to.
 _SOURCE = "(ns app.core)\n\n(defn f [x]\n  ( inc x ))\n"
@@ -27,19 +25,12 @@ _KEEP_SURROUNDING_WHITESPACE = "{:remove-surrounding-whitespace? false}\n"
 
 
 def _rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
-    return RuleRunner(
+    return clojure_rule_runner(
+        *fmt_rules(),
+        QueryRule(FmtResult, [CljfmtRequest.Batch]),
+        QueryRule(SourceFiles, [SourceFilesRequest]),
+        QueryRule(DigestContents, [Digest]),
         bootstrap_args=bootstrap_args,
-        rules=[
-            *config_files.rules(),
-            *external_tool.rules(),
-            *fmt_rules(),
-            *source_files.rules(),
-            *target_types_rules(),
-            QueryRule(FmtResult, [CljfmtRequest.Batch]),
-            QueryRule(SourceFiles, [SourceFilesRequest]),
-            QueryRule(DigestContents, [Digest]),
-        ],
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget],
     )
 
 
@@ -51,7 +42,6 @@ def rule_runner() -> RuleRunner:
 def _format(rule_runner: RuleRunner, files: dict[str, str], source: str = _SOURCE) -> str:
     """Format `src/app/core.clj` in a repository that also has `files`, and return the result."""
     rule_runner.write_files({"src/app/BUILD": "clojure_sources()\n", "src/app/core.clj": source, **files})
-    rule_runner.set_options(["--backend-packages=pants_backend_clojure"], env_inherit={"PATH", "PYENV_ROOT", "HOME"})
     field_set = CljfmtRequest.field_set_type.create(rule_runner.get_target(Address("src/app", relative_file_path="core.clj")))
     sources = rule_runner.request(SourceFiles, [SourceFilesRequest([field_set.sources])])
     result = rule_runner.request(FmtResult, [CljfmtRequest.Batch("", (field_set,), snapshot=sources.snapshot, partition_metadata=None)])
@@ -105,9 +95,7 @@ def test_cljfmt_that_was_made_to_print_its_usage_is_not_taken_for_having_formatt
     would pass files that are not formatted.
     """
     rule_runner.write_files({"src/app/BUILD": "clojure_sources()\n", "src/app/core.clj": _SOURCE})
-    rule_runner.set_options(
-        ["--backend-packages=pants_backend_clojure", f"--cljfmt-args={args}"], env_inherit={"PATH", "PYENV_ROOT", "HOME"}
-    )
+    set_options(rule_runner, [f"--cljfmt-args={args}"])
     field_set = CljfmtRequest.field_set_type.create(rule_runner.get_target(Address("src/app", relative_file_path="core.clj")))
     sources = rule_runner.request(SourceFiles, [SourceFilesRequest([field_set.sources])])
 

@@ -6,10 +6,10 @@ from pants.core.goals.run import RunRequest
 from pants.engine.addresses import Address, Addresses
 from pants.engine.target import DependenciesRequest
 from pants.jvm.target_types import JvmDependenciesField
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
+from pants.testutil.rule_runner import QueryRule, RuleRunner
 from pants_backend_clojure import register
 from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_RESOLVES
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, set_options
 
 
 def test_the_backend_loads_without_another_jvm_backend() -> None:
@@ -37,10 +37,7 @@ def test_the_backend_loads_without_another_jvm_backend() -> None:
             "src/app/main.clj": "(ns app.main (:require [app.core :as core]))\n",
         }
     )
-    rule_runner.set_options(
-        [f"--jvm-resolves={repr(JVM_RESOLVES)}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, ["--source-root-patterns=['src']"])
 
     main = rule_runner.get_target(Address("src/app", relative_file_path="main.clj"))
     dependencies = rule_runner.request(Addresses, [DependenciesRequest(main[JvmDependenciesField])])

@@ -7,18 +7,15 @@ from pants.build_graph.address import Address
 from pants.core.environments.rules import rules as environments_rules
 from pants.core.environments.target_types import DockerEnvironmentTarget
 from pants.engine.environment import EnvironmentName
-from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
+from pants.testutil.rule_runner import QueryRule, RuleRunner
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFiles, NamespacesOfFilesRequest
 from pants_backend_clojure.first_party_namespaces import rules as first_party_namespaces_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourcesGeneratorTarget, ClojureSourceTarget
 from tests.clojure_test_fixtures import (
     CLOJURE_3RDPARTY_BUILD,
     CLOJURE_LOCKFILE,
-    JVM_BASE_RULES,
     built_jar_entries,
+    clojure_rule_runner,
     deploy_jar_rule_runner,
     package_deploy_jar,
     set_deploy_jar_options,
@@ -28,20 +25,14 @@ _TWO_RESOLVES = "--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc', 'other
 
 
 def _rule_runner(inherent_environment: EnvironmentName, options: tuple[str, ...] = ()) -> RuleRunner:
-    rule_runner = RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *environments_rules(),
-            *first_party_namespaces_rules(),
-            *namespace_analysis_rules(),
-            QueryRule(NamespacesOfFiles, [NamespacesOfFilesRequest]),
-        ],
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, DockerEnvironmentTarget],
-        objects={"parametrize": Parametrize},
+    return clojure_rule_runner(
+        *environments_rules(),
+        *first_party_namespaces_rules(),
+        QueryRule(NamespacesOfFiles, [NamespacesOfFilesRequest]),
+        extra_target_types=[DockerEnvironmentTarget],
         inherent_environment=inherent_environment,
+        options=[_TWO_RESOLVES, "--jvm-default-resolve=java17", *options],
     )
-    rule_runner.set_options([_TWO_RESOLVES, "--jvm-default-resolve=java17", *options], env_inherit=PYTHON_BOOTSTRAP_ENV)
-    return rule_runner
 
 
 def _namespaces(rule_runner: RuleRunner, *files: str, resolve: str = "java17") -> dict[str, str]:

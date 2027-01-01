@@ -11,32 +11,16 @@ from textwrap import dedent
 
 import pytest
 from pants.core.goals.check import CheckResult, CheckResults
-from pants.core.target_types import FilesGeneratorTarget, FileTarget, RelocatedFiles
-from pants.core.target_types import rules as target_types_rules
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
+from pants.testutil.rule_runner import QueryRule, RuleRunner
 from pants_backend_clojure.goals import check as check_goal
 from pants_backend_clojure.goals.check import ClojureCheckFieldSet, ClojureCheckRequest
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourceTarget
-from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options, write_clojure_project
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *target_types_rules(),
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *check_goal.rules(),
-            QueryRule(CheckResults, [ClojureCheckRequest]),
-        ],
-        target_types=[ClojureSourceTarget, FilesGeneratorTarget, FileTarget, JvmArtifactTarget, RelocatedFiles],
-    )
+    return clojure_rule_runner(*check_goal.rules(), QueryRule(CheckResults, [ClojureCheckRequest]))
 
 
 def check(
@@ -56,10 +40,7 @@ def check(
             **(more_files or {}),
         },
     )
-    rule_runner.set_options(
-        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']", *options],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, ["--source-root-patterns=['src']", *options])
     field_set = ClojureCheckFieldSet.create(rule_runner.get_target(Address("src", target_name="it")))
     (result,) = rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])]).results
     return result

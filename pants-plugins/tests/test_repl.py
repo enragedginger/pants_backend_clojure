@@ -8,15 +8,14 @@ import pytest
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget
 from pants.core.goals.repl import ReplImplementation, ReplRequest
 from pants.core.target_types import GenericTarget
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
-from pants.engine.fs import DigestContents
+from pants.engine.fs import EMPTY_DIGEST, DigestContents
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import Target
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest
 from pants.jvm.target_types import JvmArtifactTarget, JvmJdkField
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.repl import (
     ClojureNRepl,
     ClojureRebelRepl,
@@ -26,492 +25,69 @@ from pants_backend_clojure.goals.repl import (
     _newest_jdk,
 )
 from pants_backend_clojure.goals.repl import rules as repl_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
     ClojureSourceTarget,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
 )
 from pants_backend_clojure.workspace_jvm import java_env
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, clojure_rule_runner, set_options, write_clojure_project
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *repl_rules(),
-            QueryRule(ReplRequest, [ClojureRepl]),
-            QueryRule(ReplRequest, [ClojureNRepl]),
-            QueryRule(ReplRequest, [ClojureRebelRepl]),
-            QueryRule(NReplSubsystem, []),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            ClojureTestsGeneratorTarget,
-            JvmArtifactTarget,
-            JavaSourcesGeneratorTarget,
-        ],
-    )
-    return rule_runner
-
-
-def test_repl_request_includes_clojure_main(rule_runner: RuleRunner) -> None:
-    """Test that REPL request includes clojure.main command."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn greet [name]
-                  (str "Hello, " name "!"))
-                """
-            ),
-        },
+    return clojure_rule_runner(
+        *repl_rules(),
+        QueryRule(ReplRequest, [ClojureRepl]),
+        QueryRule(ReplRequest, [ClojureNRepl]),
+        QueryRule(ReplRequest, [ClojureRebelRepl]),
+        QueryRule(NReplSubsystem, []),
+        extra_target_types=[JavaSourcesGeneratorTarget],
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
 
-    tgt = rule_runner.get_target(Address(spec_path="", target_name="lib", relative_file_path="example.clj"))
+_LIB_ON_CLOJURE = "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])"
 
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
 
-    # Verify command includes clojure.main
-    assert "clojure.main" in request.args
-    assert "--repl" in request.args
+def test_repl_request(rule_runner: RuleRunner) -> None:
+    write_clojure_project(rule_runner, {"BUILD": _LIB_ON_CLOJURE, "example.clj": "(ns example)"})
+    target = rule_runner.get_target(Address("", target_name="lib", relative_file_path="example.clj"))
 
-    # Verify runs in workspace
+    request = rule_runner.request(ReplRequest, [ClojureRepl(targets=(target,))])
+
+    # In the workspace, so that a namespace that is loaded again is loaded as it has been edited.
     assert request.run_in_workspace is True
-
-
-def test_repl_request_includes_source_files(rule_runner: RuleRunner) -> None:
-    """Test that REPL request includes project source files."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn add [x y]
-                  (+ x y))
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="", target_name="lib", relative_file_path="example.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify digest is not empty (contains source files and dependencies)
-    assert request.digest is not None
-    assert request.digest.fingerprint != ""
-
-    # Verify JDK environment is set up
-    assert request.extra_env is not None
-    assert len(request.immutable_input_digests) > 0
-
-
-def test_repl_request_includes_dependencies(rule_runner: RuleRunner) -> None:
-    """Test that REPL request includes dependencies in classpath."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn identity-fn [x] x)
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="", target_name="lib", relative_file_path="example.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify classpath includes current directory
-    assert "." in request.args or any("." in str(arg) for arg in request.args)
-
-    # Verify command structure is correct
-    assert len(request.args) > 0
-    assert request.args[-2] == "clojure.main"
-    assert request.args[-1] == "--repl"
-
-
-def test_repl_request_with_test_sources(rule_runner: RuleRunner) -> None:
-    """Test that REPL request can include test sources."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "src/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "src/example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn greet [name]
-                  (str "Hello, " name "!"))
-                """
-            ),
-            "test/BUILD": dedent(
-                """\
-                clojure_tests(
-                    name='tests',
-                    dependencies=[
-                        'src:lib',
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "test/example_test.clj": dedent(
-                """\
-                (ns example-test
-                  (:require [clojure.test :refer [deftest is]]
-                            [example :refer [greet]]))
-
-                (deftest test-greet
-                  (is (= "Hello, World!" (greet "World"))))
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    # Get test target
-    test_tgt = rule_runner.get_target(Address(spec_path="test", target_name="tests", relative_file_path="example_test.clj"))
-
-    repl = ClojureRepl(targets=(test_tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify REPL request is created successfully
-    assert "clojure.main" in request.args
-    assert "--repl" in request.args
-    assert request.run_in_workspace is True
-
-
-def test_repl_request_with_multiple_targets(rule_runner: RuleRunner) -> None:
-    """Test that REPL request can handle multiple targets."""
-    write_clojure_project(
-        rule_runner,
-        {
-            "foo/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "foo/foo.clj": dedent(
-                """\
-                (ns foo)
-
-                (defn foo-fn [] "foo")
-                """
-            ),
-            "bar/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "bar/bar.clj": dedent(
-                """\
-                (ns bar)
-
-                (defn bar-fn [] "bar")
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    # Get both targets
-    foo_tgt = rule_runner.get_target(Address(spec_path="foo", target_name="lib", relative_file_path="foo.clj"))
-    bar_tgt = rule_runner.get_target(Address(spec_path="bar", target_name="lib", relative_file_path="bar.clj"))
-
-    repl = ClojureRepl(targets=(foo_tgt, bar_tgt))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify REPL request is created successfully with multiple targets
-    assert "clojure.main" in request.args
-    assert "--repl" in request.args
-    assert request.run_in_workspace is True
-    assert request.digest is not None
-
-
-def test_repl_uses_workspace_for_live_reloading(rule_runner: RuleRunner) -> None:
-    """Test that REPL uses run_in_workspace=True to support live file reloading.
-
-    This is critical for Clojure REPL-driven development where you edit files
-    and reload namespaces to see changes immediately.
-    """
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn greet [name]
-                  (str "Hello, " name "!"))
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="", target_name="lib", relative_file_path="example.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Critical: run_in_workspace must be True for live reloading
-    assert request.run_in_workspace is True, "REPL must run in workspace to see live file changes during development"
-
-
-def test_repl_argv_includes_jdk_paths(rule_runner: RuleRunner) -> None:
-    """Test that REPL argv properly handles JDK paths with chroot prefixing.
-
-    This ensures the JDK preparation script can be found when running in workspace.
-    """
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn identity-fn [x] x)
-                """
-            ),
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="", target_name="lib", relative_file_path="example.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify JDK paths are properly handled
-    argv_str = " ".join(request.args)
-
-    # Should contain {chroot} prefix for JDK paths when run_in_workspace=True
-    assert "{chroot}/__jdk/jdk.sh" in request.args, "JDK paths must use {chroot} prefix for run_in_workspace=True"
+    assert request.args[-2:] == ("clojure.main", "--repl")
+    # What a namespace is looked for in is the source root, which for a file at the root is ".".
+    assert "." in request.args[request.args.index("-cp") + 1].split(":")
+    # The JDK is not in the workspace, and neither is anything else that Pants provides.
+    assert "{chroot}/__jdk/jdk.sh" in request.args
     assert "{chroot}/__java_home/bin/java" in request.args
-    assert "{chroot}" in argv_str
-
-    # Should still reference bash and clojure.main
     assert any("bash" in arg for arg in request.args)
-    assert "clojure.main" in request.args
-
-
-def test_repl_environment_includes_chroot_prefix(rule_runner: RuleRunner) -> None:
-    """Test that REPL environment properly configures PANTS_INTERNAL_ABSOLUTE_PREFIX.
-
-    This is required for the JDK preparation script to create correct symlinks.
-    """
-    write_clojure_project(
-        rule_runner,
-        {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "example.clj": "(ns example)",
-        },
-    )
-
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="", target_name="lib", relative_file_path="example.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify environment setup
+    assert request.digest not in (None, EMPTY_DIGEST)
+    assert request.immutable_input_digests
     assert request.extra_env is not None
     assert request.extra_env["PANTS_INTERNAL_ABSOLUTE_PREFIX"] == "{chroot}/"
     # And Coursier's cache, which the JDK preparation script reads the JDK from, is Pants' too.
     assert request.extra_env["COURSIER_CACHE"].startswith("{chroot}/.cache/")
 
 
-def test_repl_classpath_includes_source_roots(rule_runner: RuleRunner) -> None:
-    """Test that REPL classpath includes source roots for namespace resolution.
-
-    This is critical - Clojure needs the source root directories in the classpath
-    to resolve namespaces. For example, if you have:
-    - File: src/example/core.clj
-    - Namespace: (ns example.core)
-    Then 'src' must be in the classpath, not 'src/example'.
-    """
+def test_repl_for_a_test_and_for_several_targets(rule_runner: RuleRunner) -> None:
     write_clojure_project(
         rule_runner,
         {
-            "BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            # File at root with simple namespace
-            "example.clj": "(ns example)",
+            "src/BUILD": _LIB_ON_CLOJURE,
+            "src/example.clj": "(ns example)",
+            "test/BUILD": "clojure_tests(name='tests', dependencies=['src:lib', '3rdparty/jvm:org.clojure_clojure'])",
+            "test/example_test.clj": "(ns example-test (:require [example]))",
         },
     )
+    source = rule_runner.get_target(Address("src", target_name="lib", relative_file_path="example.clj"))
+    test = rule_runner.get_target(Address("test", target_name="tests", relative_file_path="example_test.clj"))
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
-    tgt = rule_runner.get_target(Address(spec_path="", target_name="lib", relative_file_path="example.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Find the -cp argument and verify it contains the source root
-    argv = request.args
-    for i, arg in enumerate(argv):
-        if arg == "-cp" and i + 1 < len(argv):
-            classpath = argv[i + 1]
-            classpath_entries = classpath.split(":")
-
-            # For a file at the root with namespace 'example', the source root should be "."
-            assert "." in classpath_entries, f"Classpath must include source root '.'. Got: {classpath_entries}"
-            break
-    else:
-        pytest.fail("-cp argument not found in argv")
+    for targets in ((test,), (source, test)):
+        request = rule_runner.request(ReplRequest, [ClojureRepl(targets=targets)])
+        assert request.args[-2:] == ("clojure.main", "--repl")
+        assert request.run_in_workspace is True
+        assert request.digest not in (None, EMPTY_DIGEST)
 
 
 def test_repl_env_only_prefixes_coursier_cache_paths() -> None:
@@ -567,10 +143,7 @@ def _repl_request(rule_runner: RuleRunner, repl_type: type[ReplImplementation], 
             "src/app/core.clj": "(ns app.core)\n",
         },
     )
-    rule_runner.set_options(
-        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']", _CLOJARS, *options],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, ["--source-root-patterns=['src']", _CLOJARS, *options])
     tgt = rule_runner.get_target(Address(spec_path="src/app", target_name="lib", relative_file_path="core.clj"))
     return rule_runner.request(ReplRequest, [repl_type(targets=(tgt,))])
 
@@ -685,15 +258,7 @@ def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
-        "--source-marker-filenames=['BUILD']",
-        # Note: NOT setting --no-clojure-repl-load-resolve-sources
-        # Default should be True
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, ["--source-marker-filenames=['BUILD']"])
 
     # Run REPL for project A only
     tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
@@ -772,14 +337,7 @@ def test_repl_load_resolve_sources_disabled_hermetic_mode(rule_runner: RuleRunne
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
-        "--source-marker-filenames=['BUILD']",
-        "--no-clojure-repl-load-resolve-sources",  # Disable resolve-wide loading
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, ["--source-marker-filenames=['BUILD']", "--no-clojure-repl-load-resolve-sources"])
 
     # Run REPL for project A only
     tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
@@ -885,7 +443,7 @@ def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunne
         "--source-marker-filenames=['BUILD']",
         # load_resolve_sources is enabled by default
     ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, args)
 
     # Run REPL for project A (resolve-a)
     tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
@@ -918,16 +476,7 @@ def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
         "https://maven-central.storage-download.googleapis.com/maven2",
         "https://repo1.maven.org/maven2",
     ]
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-            # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
-            "--source-marker-filenames=['BUILD']",
-            f"--coursier-repos={repr(coursier_repos)}",
-        ],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, ["--source-marker-filenames=['BUILD']", f"--coursier-repos={repr(coursier_repos)}"])
     tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="project_a.clj"))
 
     request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
@@ -956,15 +505,9 @@ def test_nrepl_host_and_port_are_arguments_of_nrepls_own_command_line(rule_runne
         },
     )
     host = 'odd") (System/exit 1) ("'
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-            "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']",
-            f"--nrepl-host={host}",
-            "--nrepl-port=0",
-        ],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    set_options(
+        rule_runner,
+        ["--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.org/maven2']", f"--nrepl-host={host}", "--nrepl-port=0"],
     )
     tgt = rule_runner.get_target(Address(spec_path="app", target_name="lib", relative_file_path="app.clj"))
 
@@ -1029,12 +572,12 @@ def test_nrepl_extra_artifacts_append_on_the_command_line(rule_runner: RuleRunne
     This looks at the option only, so nothing is downloaded. The test above checks that an extra
     artifact gets onto the classpath.
     """
-    rule_runner.set_options(
+    set_options(
+        rule_runner,
         [
             "--nrepl-extra-artifacts=['org.clojure:data.json:2.5.1']",
             f"--nrepl-extra-artifacts={_CIDER_NREPL}",
         ],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
 
     requirements = rule_runner.request(NReplSubsystem, []).extra_artifact_requirements()
@@ -1139,18 +682,7 @@ def _two_project_repl(
         }
 
     write_clojure_project(rule_runner, {**project("a", jdk_of_a), **project("z", jdk_of_z)})
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-            # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
-            "--source-marker-filenames=['BUILD']",
-            # Where preparing the missing JDK does not fail, the nREPL and Rebel jars are fetched too.
-            _CLOJARS,
-            *extra_args,
-        ],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, ["--source-marker-filenames=['BUILD']", _CLOJARS, *extra_args])
     return {name: rule_runner.get_target(Address(name, target_name="lib")) for name in ("a", "z")}
 
 
@@ -1257,10 +789,7 @@ _LIB = "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_cloj
 
 def _source_roots_of_repl(rule_runner: RuleRunner, files: dict[str, str], address: Address, options: Iterable[str] = ()) -> list[str]:
     write_clojure_project(rule_runner, files)
-    rule_runner.set_options(
-        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", *options],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, options)
     request = rule_runner.request(ReplRequest, [ClojureRepl(targets=(rule_runner.get_target(address),))])
     classpath = request.args[request.args.index("-cp") + 1].split(":")
     return [entry for entry in classpath if not entry.startswith("{chroot}/")]
@@ -1327,14 +856,10 @@ def test_repl_source_roots_are_those_of_pants(
 def test_repl_does_not_analyse_the_code_to_start() -> None:
     """A REPL is put together without an analysis of anybody's namespaces.
 
-    Here the rules that analyse namespaces, and those that fetch clj-kondo for them, are not
-    there to be asked. Finding the source roots used to run clj-kondo on every file that the REPL
-    could reach, which is every Clojure file of the resolve.
+    Here the rules that analyse namespaces are not there to be asked. Finding the source roots used
+    to run clj-kondo on every file that the REPL could reach, which is every Clojure file of the resolve.
     """
-    rule_runner = RuleRunner(
-        rules=[*JVM_BASE_RULES, *repl_rules(), QueryRule(ReplRequest, [ClojureRepl])],
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, JvmArtifactTarget],
-    )
+    rule_runner = clojure_rule_runner(*repl_rules(), QueryRule(ReplRequest, [ClojureRepl]))
 
     roots = _source_roots_of_repl(
         rule_runner,

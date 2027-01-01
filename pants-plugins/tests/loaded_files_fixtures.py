@@ -9,8 +9,6 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
-from pants.jvm import resources
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
     CLOJURE_3RDPARTY_BUILD,
@@ -53,7 +51,7 @@ def make_jar(entries: dict[str, tuple[EntryTime, str]]) -> bytes:
 
 
 def loaded_files_rule_runner() -> RuleRunner:
-    return deploy_jar_rule_runner(extra_rules=resources.rules(), extra_target_types=[ResourceTarget, ResourcesGeneratorTarget])
+    return deploy_jar_rule_runner()
 
 
 def package(

@@ -10,7 +10,6 @@ import pytest
 from pants.backend.adhoc import adhoc_tool
 from pants.backend.adhoc.target_types import AdhocToolTarget
 from pants.build_graph.address import Address
-from pants.core.goals import package
 from pants.core.goals.run import RunRequest
 from pants.core.util_rules import adhoc_process_support
 from pants.engine.internals.scheduler import ExecutionError
@@ -44,14 +43,11 @@ _MAIN = """\
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     return deploy_jar_rule_runner(
-        extra_rules=[
-            *package.rules(),
-            *run_rules(),
-            *adhoc_process_support.rules(),
-            *adhoc_tool.rules(),
-            QueryRule(RunRequest, [ClojureDeployJarFieldSet]),
-            QueryRule(GeneratedSources, [adhoc_tool.GenerateFilesFromAdhocToolRequest]),
-        ],
+        *run_rules(),
+        *adhoc_process_support.rules(),
+        *adhoc_tool.rules(),
+        QueryRule(RunRequest, [ClojureDeployJarFieldSet]),
+        QueryRule(GeneratedSources, [adhoc_tool.GenerateFilesFromAdhocToolRequest]),
         extra_target_types=[AdhocToolTarget],
     )
 

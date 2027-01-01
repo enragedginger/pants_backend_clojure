@@ -10,13 +10,8 @@ import logging
 from textwrap import dedent
 
 import pytest
-from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
-from pants.core.goals.test import rules as core_test_rules
-from pants.core.target_types import FilesGeneratorTarget, FileTarget, GenericTarget, ResourcesGeneratorTarget, ResourceTarget
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address, Addresses
-from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import (
@@ -26,13 +21,8 @@ from pants.engine.target import (
     InferredDependencies,
 )
 from pants.engine.unions import UnionMembership
-from pants.jvm import jdk_rules
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.resolve import jvm_tool
-from pants.jvm.target_types import JvmArtifactTarget, JvmDependenciesField
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
+from pants.jvm.target_types import JvmDependenciesField
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.dependency_inference import (
     ClojureResourceDependencyInferenceFieldSet,
     ClojureSourceDependenciesInferenceFieldSet,
@@ -43,56 +33,21 @@ from pants_backend_clojure.dependency_inference import rules as dependency_infer
 from pants_backend_clojure.first_party_namespaces import FirstPartyClojureNamespaces, FirstPartyClojureNamespacesRequest
 from pants_backend_clojure.goals.test import ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
-)
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, EMPTY_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, EMPTY_LOCKFILE, clojure_rule_runner, set_options
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    """Set up a RuleRunner for Clojure dependency inference tests."""
-    rule_runner = RuleRunner(
-        objects={"parametrize": Parametrize},
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *dependency_inference_rules(),
-            *clojure_symbol_mapping_rules(),
-            *namespace_analysis_rules(),
-            *clojure_test_rules(),
-            *core_test_rules(),
-            *package_rules(),
-            *jdk_rules.rules(),
-            *artifact_mapper.rules(),
-            *jvm_symbol_mapper.rules(),
-            QueryRule(Addresses, [DependenciesRequest]),
-            QueryRule(ExplicitlyProvidedDependencies, [DependenciesRequest]),
-            QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
-            QueryRule(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest]),
-            QueryRule(InferredDependencies, [InferClojureResourceDependencyRequest]),
-            QueryRule(TestResult, [ClojureTestRequest.Batch]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            ClojureTestsGeneratorTarget,
-            JvmArtifactTarget,
-            ResourcesGeneratorTarget,
-            ResourceTarget,
-            FilesGeneratorTarget,
-            FileTarget,
-            GenericTarget,
-        ],
+    return clojure_rule_runner(
+        *dependency_inference_rules(),
+        *clojure_test_rules(),
+        QueryRule(Addresses, [DependenciesRequest]),
+        QueryRule(ExplicitlyProvidedDependencies, [DependenciesRequest]),
+        QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
+        QueryRule(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest]),
+        QueryRule(InferredDependencies, [InferClojureResourceDependencyRequest]),
+        QueryRule(TestResult, [ClojureTestRequest.Batch]),
     )
-    rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
-    return rule_runner
 
 
 def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
@@ -138,14 +93,6 @@ def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
 
     # Point the default resolve at the non-empty lockfile so the namespace-mapping
     # build runs (the fixture default sets no resolves).
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(JVM_RESOLVES)}",
-            "--jvm-default-resolve=jvm-default",
-        ],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
-
     app_target = rule_runner.get_target(Address("", target_name="app", relative_file_path="app.clj"))
 
     with pytest.raises(ExecutionError) as exc_info:
@@ -1020,7 +967,7 @@ def test_no_inference_across_resolves(rule_runner: RuleRunner) -> None:
             "src/my/app.clj": "(ns my.app (:require [my.util :as util]))\n",
         }
     )
-    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _TWO_RESOLVES)
 
     assert _infer_source_dependencies(rule_runner, Address("src", target_name="app")) == InferredDependencies(
         [Address("3rdparty/jvm", target_name="my")]
@@ -1046,7 +993,7 @@ def test_target_in_each_resolve_is_inferred_within_its_resolve(rule_runner: Rule
             "src/my/app.clj": "(ns my.app (:require [my.util :as util]))\n",
         }
     )
-    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _TWO_RESOLVES)
 
     for resolve in ("one", "two"):
         inferred = _infer_source_dependencies(rule_runner, Address("src", target_name=f"app_{resolve}"))

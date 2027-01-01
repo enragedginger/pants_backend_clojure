@@ -8,27 +8,14 @@ this file's name.
 from __future__ import annotations
 
 import pytest
-from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import Test, TestDebugRequest, TestResult
-from pants.core.goals.test import rules as core_test_rules
-from pants.core.util_rules import distdir, external_tool
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner, mock_console
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
-)
-from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
+from tests.clojure_test_fixtures import clojure_rule_runner, write_clojure_project
 
-_OPTIONS = [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default"]
 _CLOJURE = "3rdparty/jvm:org.clojure_clojure"
 _TESTS = f"clojure_tests(name='tests', dependencies=['{_CLOJURE}'])\n"
 _REQUIRES_CLOJURE_TEST = "(:require [clojure.test :refer [deftest is]])"
@@ -38,33 +25,16 @@ _FAILS = "\n\n(deftest fails\n  (is (= 5 (+ 2 2))))\n"
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *artifact_mapper.rules(),
-            *distdir.rules(),
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *package_rules(),
-            *clojure_test_rules(),
-            *core_test_rules(),
-            QueryRule(TestResult, [ClojureTestRequest.Batch]),
-            QueryRule(TestDebugRequest, [ClojureTestRequest.Batch]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            ClojureTestsGeneratorTarget,
-            JvmArtifactTarget,
-        ],
+    return clojure_rule_runner(
+        *clojure_test_rules(),
+        QueryRule(TestResult, [ClojureTestRequest.Batch]),
+        QueryRule(TestDebugRequest, [ClojureTestRequest.Batch]),
     )
 
 
 def _run(rule_runner: RuleRunner, path: str) -> TestResult:
     """Run the tests of the file at `path`, which belongs to the `tests` target of its directory."""
     directory, _, name = path.rpartition("/")
-    rule_runner.set_options(_OPTIONS, env_inherit=PYTHON_BOOTSTRAP_ENV)
     target = rule_runner.get_target(Address(directory, target_name="tests", relative_file_path=name))
     return rule_runner.request(TestResult, [ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(target),), None)])
 
@@ -154,7 +124,7 @@ def test_file_with_no_namespace_fails_its_own_target_and_lets_the_others_run(rul
         },
     )
 
-    result = rule_runner.run_goal_rule(Test, global_args=_OPTIONS, args=["::"], env_inherit=PYTHON_BOOTSTRAP_ENV)
+    result = rule_runner.run_goal_rule(Test, args=["::"], env_inherit=PYTHON_BOOTSTRAP_ENV)
 
     assert result.exit_code == 1
     assert "fine_test.clj:tests succeeded" in result.stderr
@@ -189,7 +159,6 @@ def test_cljc_file_that_only_clojurescript_reads_a_namespace_from_fails(rule_run
 def test_debugging_a_file_with_no_namespace_says_so_and_fails(rule_runner: RuleRunner) -> None:
     """`pants test --debug` runs what it is handed in the foreground: here, the same report."""
     write_clojure_project(rule_runner, {"BUILD": _TESTS, "no_namespace_test.clj": _NO_NAMESPACE})
-    rule_runner.set_options(_OPTIONS, env_inherit=PYTHON_BOOTSTRAP_ENV)
     target = rule_runner.get_target(Address("", target_name="tests", relative_file_path="no_namespace_test.clj"))
 
     debug = rule_runner.request(TestDebugRequest, [ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(target),), None)])

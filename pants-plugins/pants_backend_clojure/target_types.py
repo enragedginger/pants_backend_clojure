@@ -12,7 +12,6 @@ from pants.core.goals.test import (
     TestTimeoutField,
 )
 from pants.engine.addresses import Address
-from pants.engine.rules import collect_rules
 from pants.engine.target import (
     COMMON_TARGET_FIELDS,
     BoolField,
@@ -477,9 +476,3 @@ class ClojureDeployJarTarget(Target):
         "To create a source-only JAR (no AOT compilation), use 'clojure.main' as the "
         "main namespace."
     )
-
-
-def rules():
-    return [
-        *collect_rules(),
-    ]

@@ -7,73 +7,37 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import external_tool
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.jvm.resolve import jvm_tool
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.package import (
     ClojureDeployJarFieldSet,
 )
 from pants_backend_clojure.goals.package import rules as package_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
-from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
 from pants_backend_clojure.target_types import (
     ClojureDeployJarTarget,
     ClojureMainNamespaceField,
     ClojureProvidedDependenciesField,
-    ClojureSourceTarget,
 )
-from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
 from tests.clojure_test_fixtures import (
     CLOJURE_3RDPARTY_BUILD,
     CLOJURE_LOCKFILE,
     CLOJURE_VERSION,
-    JVM_BASE_RULES,
     LOCKFILE_WITH_JSR305,
+    clojure_rule_runner,
     open_built_jar,
 )
 
-_JVM_RESOLVES = {
-    "java17": "locks/jvm/java17.lock.jsonc",
-}
+_JAVA17 = ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17"]
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        target_types=[ClojureSourceTarget, ClojureDeployJarTarget, JvmArtifactTarget],
-        rules=[
-            *JVM_BASE_RULES,
-            *package_rules(),
-            *tools_build_rules(),
-            *tools_build_uberjar_rules(),
-            *namespace_analysis_rules(),
-            *provided_dependencies_rules(),
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
-        ],
-    )
-    return rule_runner
-
-
-def setup_rule_runner(rule_runner: RuleRunner) -> None:
-    """Configure rule_runner with JVM options."""
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=java17",
-        ],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    return clojure_rule_runner(*package_rules(), QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]), options=_JAVA17)
 
 
 def test_package_simple_deploy_jar(rule_runner: RuleRunner) -> None:
     """Test packaging a simple clojure_deploy_jar."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -122,7 +86,6 @@ def test_package_deploy_jar_includes_source_files(rule_runner: RuleRunner) -> No
     Source files should be included in the uberjar so they're available at runtime
     for debugging, stack traces with source info, and dynamic code loading.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -176,7 +139,6 @@ def test_package_deploy_jar_includes_source_files(rule_runner: RuleRunner) -> No
 
 def test_package_deploy_jar_validates_gen_class(rule_runner: RuleRunner) -> None:
     """Test that packaging fails if main namespace doesn't have gen-class."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -241,7 +203,6 @@ def test_clojure_deploy_jar_target_has_required_fields() -> None:
 
 def test_package_deploy_jar_multiple_gen_class_names(rule_runner: RuleRunner) -> None:
     """Test that multiple (:gen-class :name) declarations all get included."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -306,7 +267,6 @@ def test_package_deploy_jar_with_defrecord_deftype(rule_runner: RuleRunner) -> N
     These generate classes in subdirectories (e.g., my/app/core/MyRecord.class)
     rather than using the $ convention for inner classes.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -373,7 +333,6 @@ def test_package_deploy_jar_with_defrecord_deftype(rule_runner: RuleRunner) -> N
 
 def test_package_deploy_jar_missing_main_namespace(rule_runner: RuleRunner) -> None:
     """Test that packaging fails if main namespace source is not found."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -412,7 +371,6 @@ def test_package_deploy_jar_missing_main_namespace(rule_runner: RuleRunner) -> N
 
 def test_package_deploy_jar_with_transitive_dependencies(rule_runner: RuleRunner) -> None:
     """Test packaging with transitive dependencies."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -472,7 +430,6 @@ def test_package_deploy_jar_with_transitive_dependencies(rule_runner: RuleRunner
 
 def test_provided_field_can_be_parsed(rule_runner: RuleRunner) -> None:
     """Test that provided field can be parsed and accessed."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -537,7 +494,6 @@ def test_provided_field_can_be_parsed(rule_runner: RuleRunner) -> None:
 
 def test_provided_dependencies_excluded_from_jar(rule_runner: RuleRunner) -> None:
     """Test that provided dependencies are excluded from the final JAR."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -637,7 +593,6 @@ def test_provided_jvm_artifact_excluded_from_jar(rule_runner: RuleRunner) -> Non
 
     The artifact's JAR is found by the file name its lockfile entry gives it.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": LOCKFILE_WITH_JSR305,
@@ -712,7 +667,6 @@ def test_transitive_maven_deps_included_in_jar(rule_runner: RuleRunner) -> None:
 
     This test is the positive counterpart to test_provided_maven_transitives_excluded_from_jar.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -785,7 +739,6 @@ def test_provided_maven_transitives_excluded_from_jar(rule_runner: RuleRunner) -
     caused a deadlock because both the tool classpath and user classpath tried to
     resolve org.clojure:clojure. Now we rely solely on the user's classpath.
     """
-    setup_rule_runner(rule_runner)
     # Test Maven transitive exclusion by having clojure_source depend on clojure directly
     # This used to cause a Pants scheduler hang, but should now work correctly
     rule_runner.write_files(
@@ -864,7 +817,6 @@ def test_provided_deps_available_for_compilation_excluded_from_jar(rule_runner: 
     1. AOT compilation succeeds (can resolve the annotation class)
     2. The JAR does not contain the annotation classes
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": LOCKFILE_WITH_JSR305,
@@ -936,7 +888,6 @@ def test_provided_deps_available_for_compilation_excluded_from_jar(rule_runner: 
 
 def test_project_classes_and_dependency_classes_are_both_in_the_jar(rule_runner: RuleRunner) -> None:
     """The classes compiled here and the classes the dependencies ship are both in the final JAR."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -995,7 +946,6 @@ def test_transitive_first_party_classes_included(rule_runner: RuleRunner) -> Non
 
     When app depends on lib, the compiled classes from lib must be included.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1081,7 +1031,6 @@ def test_deeply_nested_transitive_deps_included(rule_runner: RuleRunner) -> None
     Tests a chain: app -> lib-a -> lib-b -> lib-c
     All intermediate library classes must be in the final JAR.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1196,7 +1145,6 @@ def test_no_duplicate_entries_in_jar(rule_runner: RuleRunner) -> None:
     path can only be there once; which copy that is, when several sources have the file, is
     the subject of test_package_jar_order.py.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1267,7 +1215,6 @@ def test_hyphenated_namespace_classes_included(rule_runner: RuleRunner) -> None:
     - Namespace: my-lib.core
     - Class file: my_lib/core.class
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1341,7 +1288,6 @@ def test_hyphenated_main_namespace(rule_runner: RuleRunner) -> None:
     class name should use underscores (my_app.core). This test ensures the
     main class name is correctly munged.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1398,7 +1344,6 @@ def test_hyphenated_main_namespace(rule_runner: RuleRunner) -> None:
 
 def test_package_deploy_jar_clojure_main_source_only(rule_runner: RuleRunner) -> None:
     """Test that main='clojure.main' creates a source-only JAR."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1462,7 +1407,6 @@ def test_package_deploy_jar_clojure_main_source_only(rule_runner: RuleRunner) ->
 
 def test_package_deploy_jar_clojure_main_no_gen_class_required(rule_runner: RuleRunner) -> None:
     """Test that clojure.main mode doesn't require (:gen-class)."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1504,7 +1448,6 @@ def test_package_deploy_jar_clojure_main_no_gen_class_required(rule_runner: Rule
 
 def test_package_deploy_jar_clojure_main_includes_cljc(rule_runner: RuleRunner) -> None:
     """Test that clojure.main mode includes .cljc files."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1567,7 +1510,6 @@ def test_package_deploy_jar_clojure_main_includes_cljc(rule_runner: RuleRunner) 
 
 def test_package_deploy_jar_clojure_main_with_transitive_deps(rule_runner: RuleRunner) -> None:
     """Test that clojure.main mode includes transitive first-party dependencies as source."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -1647,7 +1589,6 @@ def test_transitive_macro_generated_classes_included(rule_runner: RuleRunner) ->
     Scenario: app -> mid-lib -> deep-lib (with defrecord/defprotocol)
     All generated classes must be in the final JAR.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,

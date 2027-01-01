@@ -14,53 +14,27 @@ from typing import Any
 
 import pytest
 from pants.core.goals.lint import LintResult
-from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.partitions import Partitions
 from pants.engine.addresses import Address
 from pants.engine.fs import EMPTY_DIGEST, Digest
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.process import Process
 from pants.engine.rules import QueryRule
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure import clj_kondo_analysis
 from pants_backend_clojure.clj_kondo_analysis import clj_kondo_process, may_configure_macros
 from pants_backend_clojure.clj_kondo_user_config import libraries_configured_in
-from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
 from pants_backend_clojure.goals.lint import CljKondoRequest
 from pants_backend_clojure.goals.lint import rules as lint_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestTarget,
-)
-from pants_backend_clojure.target_types import rules as target_types_rules
-from tests.clojure_test_fixtures import EMPTY_LOCKFILE, local_jar_artifacts
+from tests.clojure_test_fixtures import EMPTY_LOCKFILE, clojure_rule_runner, local_jar_artifacts, set_options
 
 
 def _rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
-    return RuleRunner(
+    return clojure_rule_runner(
+        *lint_rules(),
+        QueryRule(Partitions, [CljKondoRequest.PartitionRequest]),
+        QueryRule(LintResult, [CljKondoRequest.Batch]),
         bootstrap_args=bootstrap_args,
-        rules=[
-            *classpath.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
-            *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
-            *lint_rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *target_types_rules(),
-            QueryRule(Partitions, [CljKondoRequest.PartitionRequest]),
-            QueryRule(LintResult, [CljKondoRequest.Batch]),
-        ],
-        target_types=[ClojureGitDepTarget, ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureTestTarget, JvmArtifactTarget],
     )
 
 
@@ -91,14 +65,13 @@ def lint(
     a process of its own, as a small `--lint-batch-size` would.
     """
     resolves = resolves or {"jvm-default": "3rdparty/jvm/default.lock"}
-    rule_runner.set_options(
+    set_options(
+        rule_runner,
         [
-            "--backend-packages=pants_backend_clojure",
             f"--jvm-resolves={resolves!r}",
             f"--jvm-default-resolve={next(iter(resolves))}",
             *options,
         ],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
     )
     field_sets = []
     for path in files:

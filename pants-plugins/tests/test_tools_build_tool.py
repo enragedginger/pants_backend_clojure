@@ -29,7 +29,7 @@ _JAR = Address("src/myapp", target_name="jar")
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return deploy_jar_rule_runner(extra_rules=[QueryRule(ToolClasspath, [ToolsBuildClasspathRequest])])
+    return deploy_jar_rule_runner(QueryRule(ToolClasspath, [ToolsBuildClasspathRequest]))
 
 
 def _write(rule_runner: RuleRunner, core: str) -> None:

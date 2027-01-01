@@ -19,9 +19,6 @@ from pants.backend.java.compile.javac import rules as javac_rules
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget, JavaSourceTarget
 from pants.backend.java.target_types import rules as java_target_types_rules
 from pants.build_graph.address import Address
-from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
-from pants.jvm import resources
-from pants.jvm.util_rules import rules as jvm_util_rules
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
     CLOJURE_3RDPARTY_BUILD,
@@ -39,8 +36,9 @@ _MODES = pytest.mark.parametrize("main", ["myapp.core", "clojure.main"], ids=["c
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     return deploy_jar_rule_runner(
-        extra_rules=[*javac_rules(), *java_target_types_rules(), *jvm_util_rules(), *resources.rules()],
-        extra_target_types=[JavaSourceTarget, JavaSourcesGeneratorTarget, ResourceTarget, ResourcesGeneratorTarget],
+        *javac_rules(),
+        *java_target_types_rules(),
+        extra_target_types=[JavaSourceTarget, JavaSourcesGeneratorTarget],
     )
 
 

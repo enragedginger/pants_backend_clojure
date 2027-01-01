@@ -8,6 +8,7 @@ from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.jvm.jdk_rules import JdkRequest, prepare_jdk_environment
 from pants.util.logging import LogLevel
 
+from pants_backend_clojure.goals import package
 from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet, package_clojure_deploy_jar
 from pants_backend_clojure.workspace_jvm import CHROOT, java_command, java_env
 
@@ -40,5 +41,6 @@ async def run_clojure_deploy_jar(field_set: ClojureDeployJarFieldSet, bash: Bash
 def rules():
     return [
         *collect_rules(),
+        *package.rules(),
         *ClojureDeployJarFieldSet.rules(),
     ]

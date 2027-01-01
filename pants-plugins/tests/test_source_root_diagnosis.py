@@ -14,32 +14,17 @@ from __future__ import annotations
 import logging
 
 import pytest
-from pants.core.util_rules import external_tool
 from pants.engine.rules import QueryRule
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.first_party_namespaces import FirstPartyClojureNamespaces, FirstPartyClojureNamespacesRequest
 from pants_backend_clojure.first_party_namespaces import rules as first_party_namespaces_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
-)
-from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *first_party_namespaces_rules(),
-            *namespace_analysis_rules(),
-            QueryRule(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest]),
-        ],
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureTestTarget, ClojureTestsGeneratorTarget],
+    return clojure_rule_runner(
+        *first_party_namespaces_rules(), QueryRule(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest])
     )
 
 
@@ -62,10 +47,7 @@ def _project(name: str) -> dict[str, str]:
 def _warnings(rule_runner: RuleRunner, caplog, files: dict[str, str], options: tuple[str, ...] = ()) -> list[str]:
     """What is warned of source roots when the namespaces of `files` are mapped."""
     rule_runner.write_files(files)
-    rule_runner.set_options(
-        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", *options],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, options)
     caplog.clear()
     rule_runner.request(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest("jvm-default")])
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING and "source root" in record.getMessage()]

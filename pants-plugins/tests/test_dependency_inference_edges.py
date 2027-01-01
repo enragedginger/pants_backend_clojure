@@ -10,18 +10,11 @@ from __future__ import annotations
 import logging
 
 import pytest
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import InferredDependencies
-from pants.jvm import jdk_rules
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.resolve import jvm_tool
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.dependency_inference import (
     ClojureRuntimeDependencyInferenceFieldSet,
     ClojureSourceDependenciesInferenceFieldSet,
@@ -29,31 +22,16 @@ from pants_backend_clojure.dependency_inference import (
     InferClojureSourceDependencies,
 )
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourceTarget, ClojureTestTarget
-from tests.clojure_test_fixtures import EMPTY_LOCKFILE, JVM_BASE_RULES, local_jar_artifacts
+from tests.clojure_test_fixtures import EMPTY_LOCKFILE, clojure_rule_runner, local_jar_artifacts, set_options
 
 
 def _make_rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
-    rule_runner = RuleRunner(
+    return clojure_rule_runner(
+        *dependency_inference_rules(),
+        QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
+        QueryRule(InferredDependencies, [InferClojureRuntimeDependencyRequest]),
         bootstrap_args=bootstrap_args,
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *dependency_inference_rules(),
-            *clojure_symbol_mapping_rules(),
-            *namespace_analysis_rules(),
-            *jdk_rules.rules(),
-            *artifact_mapper.rules(),
-            *jvm_symbol_mapper.rules(),
-            QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
-            QueryRule(InferredDependencies, [InferClojureRuntimeDependencyRequest]),
-        ],
-        target_types=[ClojureSourceTarget, ClojureTestTarget, JvmArtifactTarget],
     )
-    rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
-    return rule_runner
 
 
 @pytest.fixture
@@ -114,7 +92,7 @@ def test_clojure_artifact_is_taken_from_the_target_s_own_resolve(rule_runner: Ru
             "src/my/b.clj": "(ns my.b)\n",
         }
     )
-    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _TWO_RESOLVES)
 
     assert _infer_runtime(rule_runner, Address("src", target_name="a")) == InferredDependencies([_artifact("clojure-one")])
     assert _infer_runtime(rule_runner, Address("src", target_name="b")) == InferredDependencies([_artifact("clojure-two")])
@@ -133,7 +111,7 @@ def test_resolve_without_a_clojure_artifact_is_an_error(rule_runner: RuleRunner)
             "src/my/a.clj": "(ns my.a)\n",
         }
     )
-    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _TWO_RESOLVES)
 
     with pytest.raises(ExecutionError) as raised:
         _infer_runtime(rule_runner, Address("src", target_name="a"))

@@ -10,29 +10,15 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 
 import pytest
-from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import Test, TestDebugRequest, TestResult
-from pants.core.goals.test import rules as core_test_rules
-from pants.core.util_rules import distdir, external_tool
 from pants.engine.addresses import Address
 from pants.engine.fs import Digest, DigestContents
-from pants.engine.internals.parametrize import Parametrize
 from pants.engine.rules import QueryRule
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner, mock_console
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
-)
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, CLOJURE_VERSION, JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, CLOJURE_VERSION, clojure_rule_runner, set_options, write_clojure_project
 
-_OPTIONS = [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default"]
 _CLOJURE = "3rdparty/jvm:org.clojure_clojure"
 _TESTS = f"clojure_tests(name='tests', dependencies=['{_CLOJURE}'])\n"
 _REQUIRES = "(:require [clojure.test :refer [deftest is testing use-fixtures]])"
@@ -101,34 +87,16 @@ _DOES_NOT_LOAD = f"""\
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *artifact_mapper.rules(),
-            *distdir.rules(),
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *package_rules(),
-            *clojure_test_rules(),
-            *core_test_rules(),
-            QueryRule(TestResult, [ClojureTestRequest.Batch]),
-            QueryRule(TestDebugRequest, [ClojureTestRequest.Batch]),
-            QueryRule(DigestContents, [Digest]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            ClojureTestsGeneratorTarget,
-            JvmArtifactTarget,
-        ],
-        objects={"parametrize": Parametrize},
+    return clojure_rule_runner(
+        *clojure_test_rules(),
+        QueryRule(TestResult, [ClojureTestRequest.Batch]),
+        QueryRule(TestDebugRequest, [ClojureTestRequest.Batch]),
+        QueryRule(DigestContents, [Digest]),
     )
 
 
 def _batch(rule_runner: RuleRunner, path: str) -> ClojureTestRequest.Batch:
     directory, _, name = path.rpartition("/")
-    rule_runner.set_options(_OPTIONS, env_inherit=PYTHON_BOOTSTRAP_ENV)
     target = rule_runner.get_target(Address(directory, target_name="tests", relative_file_path=name))
     return ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(target),), None)
 
@@ -573,7 +541,7 @@ def test_reports_of_one_run_are_written_side_by_side(rule_runner: RuleRunner) ->
 
     result = rule_runner.run_goal_rule(
         Test,
-        global_args=[f"--jvm-resolves={resolves!r}", "--jvm-default-resolve=jvm-default", "--test-report", "--test-report-dir=reports"],
+        global_args=[f"--jvm-resolves={resolves!r}", "--test-report", "--test-report-dir=reports"],
         args=["::"],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
     )
@@ -620,10 +588,7 @@ def test_debug_request_has_the_debug_args_of_the_jvm_and_no_execution_slot(rule_
     it runs in the foreground no slot, so there is nothing of it to look for in the request.)
     """
     write_clojure_project(rule_runner, {"app/BUILD": _TESTS, "app/passes_test.clj": _PASSES})
-    rule_runner.set_options(
-        [*_OPTIONS, "--jvm-debug-args=['-Dfrom.debug.args=1']", "--clojure-test-runner-execution-slot-var=PANTS_EXECUTION_SLOT"],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, ["--jvm-debug-args=['-Dfrom.debug.args=1']", "--clojure-test-runner-execution-slot-var=PANTS_EXECUTION_SLOT"])
     target = rule_runner.get_target(Address("app", target_name="tests", relative_file_path="passes_test.clj"))
 
     debug = rule_runner.request(TestDebugRequest, [ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(target),), None)])

@@ -13,21 +13,12 @@ import logging
 from textwrap import dedent
 
 import pytest
-from pants.core.target_types import GenericTarget
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
-from pants.jvm import jdk_rules
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.resolve import jvm_tool
 from pants.jvm.resolve.coordinate import Coordinate, Coordinates
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, CoursierResolvedLockfile
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.provided_dependencies import (
     ProvidedDependencies,
     ResolveProvidedDependenciesRequest,
@@ -36,34 +27,24 @@ from pants_backend_clojure.provided_dependencies import (
 )
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
 from pants_backend_clojure.target_types import (
-    ClojureDeployJarTarget,
     ClojureProvidedDependenciesField,
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
 )
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, LOCKFILE_WITH_DATA_JSON, LOCKFILE_WITH_JSR305, local_jar_artifacts
+from tests.clojure_test_fixtures import (
+    CLOJURE_LOCKFILE,
+    LOCKFILE_WITH_DATA_JSON,
+    LOCKFILE_WITH_JSR305,
+    clojure_rule_runner,
+    local_jar_artifacts,
+)
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureDeployJarTarget, JvmArtifactTarget, GenericTarget],
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *provided_dependencies_rules(),
-            *dependency_inference_rules(),
-            *clojure_symbol_mapping_rules(),
-            *namespace_analysis_rules(),
-            *jdk_rules.rules(),
-            *artifact_mapper.rules(),
-            *jvm_symbol_mapper.rules(),
-            QueryRule(ProvidedDependencies, [ResolveProvidedDependenciesRequest]),
-        ],
+    return clojure_rule_runner(
+        *provided_dependencies_rules(),
+        *dependency_inference_rules(),
+        QueryRule(ProvidedDependencies, [ResolveProvidedDependenciesRequest]),
     )
-    rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
-    return rule_runner
 
 
 # The Clojure runtime as Coursier locks it: clojure, spec.alpha and core.specs.alpha, which
