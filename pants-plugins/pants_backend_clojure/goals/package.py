@@ -205,7 +205,7 @@ def _own_jars(entries: _ClasspathEntries) -> dict[CoarsenedTarget, tuple[str, ..
         if any(dependency not in entries.entry_of for dependency in dependencies):
             continue
         brought = {name for dependency in dependencies for name in entries.entry_of[dependency].filenames}
-        own[component] = tuple(name for name in entry.filenames if name.endswith(".jar") and name not in brought)
+        own[component] = tuple(name for name in entry.filenames if name not in brought)
     return own
 
 

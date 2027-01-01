@@ -300,10 +300,7 @@ async def _repl_request(
     prints the file's name), then `jvm_options`: a JVM takes the last of two settings of one thing.
     """
     jdk = setup.jdk
-    # Pants' classpath for a Clojure target has its source files as entries, which is how they
-    # reach the goals that run in a sandbox. A source file is no entry of a JVM's classpath, though.
-    jars = [entry for entry in setup.classpath.args(prefix=CHROOT) if entry.endswith(".jar")]
-    classpath = [*sorted(setup.source_roots), *jars, *(tool.classpath_entries(CHROOT) if tool else ())]
+    classpath = [*sorted(setup.source_roots), *setup.classpath.args(prefix=CHROOT), *(tool.classpath_entries(CHROOT) if tool else ())]
     return ReplRequest(
         digest=await merge_digests(MergeDigests([*setup.classpath.digests(), *([tool.digest] if tool else [])])),
         args=(

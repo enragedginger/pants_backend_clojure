@@ -40,15 +40,7 @@ class CompileClojureSourceRequest(ClasspathEntryRequest):
 async def compile_clojure_source(
     request: CompileClojureSourceRequest,
 ) -> FallibleClasspathEntry:
-    """Provide classpath entry for Clojure sources.
-
-    Since Clojure supports runtime compilation, we don't need AOT compilation.
-    Instead, we:
-    1. Pass through all dependencies
-    2. Include the raw .clj source files in the classpath
-
-    This allows clojure.main to load and compile the sources at runtime.
-    """
+    """The sources as they are, and what they depend on: Clojure compiles them when it loads them."""
     # Get compiled dependencies
     fallible_result = await compile_classpath_entries(**implicitly(ClasspathDependenciesRequest(request)))
 
@@ -87,28 +79,11 @@ async def compile_clojure_source(
         ),
     )
 
-    # Strip source roots so files are at proper paths for Clojure's namespace resolution
-    # e.g., projects/example/project-a/test/example/project_a/core_test.clj
-    # becomes example/project_a/core_test.clj
+    # By their source roots, where Clojure looks for a namespace: example/core_test.clj, and not
+    # projects/example/test/example/core_test.clj. They are in the digest alone: a classpath holds JARs, and whoever
+    # takes this into a sandbox puts the directory of the sources on the classpath.
     stripped_sources = await strip_source_roots(source_files)
-
-    # Merge stripped source files with dependency digests
-    merged_digest = await merge_digests(
-        MergeDigests(
-            [
-                stripped_sources.snapshot.digest,
-                *(cpe.digest for cpe in direct_dependency_classpath_entries),
-            ]
-        ),
-    )
-
-    # Create classpath entry with sources and dependencies
-    # The sources will be available at runtime for dynamic compilation
-    classpath_entry = ClasspathEntry(
-        merged_digest,
-        filenames=stripped_sources.snapshot.files,
-        dependencies=direct_dependency_classpath_entries,
-    )
+    classpath_entry = ClasspathEntry(stripped_sources.snapshot.digest, dependencies=direct_dependency_classpath_entries)
 
     return FallibleClasspathEntry(
         description=str(request.component),

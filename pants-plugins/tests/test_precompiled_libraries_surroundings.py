@@ -204,7 +204,7 @@ def test_library_that_expands_to_a_java_class_if_it_is_there(rule_runner: RuleRu
 
 
 def test_library_that_names_a_class_and_gives_java_a_function(rule_runner: RuleRunner, caplog) -> None:
-    """Clojure 1.12 has an instruction for the function that its older versions, and the oldest visitors of ASM, do not know."""
+    """The name of a class is only a text here. For the function, Clojure 1.12 has an instruction that older versions do not know."""
     library = """\
         (ns asks.core)
         (defn answer []
@@ -229,6 +229,9 @@ def test_library_that_names_a_class_and_gives_java_a_function(rule_runner: RuleR
         '(def answered (delay (try (Class/forName "com.example.Backend") true (catch ClassNotFoundException _ false))))\n'
         "(defn there? [] @answered)",
         "(def there? (memoize (fn [] (some? (find-ns 'another.core)))))",
+        # A record of another library. What the macro expands to does not name its class.
+        '(def answered (delay (try (Class/forName "another.core.Thing") true (catch ClassNotFoundException _ false))))\n'
+        "(defn there? [] @answered)",
     ],
 )
 def test_libraries_that_ask_by_way_of_another(rule_runner: RuleRunner, caplog, helper: str) -> None:
@@ -281,6 +284,37 @@ def test_class_of_a_library_that_always_comes_along(rule_runner: RuleRunner) -> 
 
 
 _STARTS_THREADS = {"threads/core.clj": "(ns threads.core)\n(def counter (agent 0))\n(send-off counter inc)\n(defn f [] 1)\n"}
+
+
+@pytest.mark.parametrize("use", ["(instance? Rec r)", "(try (if (instance? Rec r) true :no) (catch Throwable _ :unknown))"])
+def test_library_that_imports_a_record_it_does_not_require(rule_runner: RuleRunner, use: str) -> None:
+    """The test has the library of the record from source, for that was compiled against a JAR that the test lacks. Classes
+    of the one that imports it would not see that record."""
+    other = (
+        '(ns another.core)\n(defmacro fast? [] (try (Class/forName "com.example.Backend") true (catch ClassNotFoundException _ false)))\n'
+        "(defn fast [] (fast?))\n(defrecord Rec [a])\n"
+    )
+    libraries: dict[str, dict[str, str] | bytes] = {
+        "another": {"another/core.clj": other},
+        "backend": _jar_with_java_class("com.example.Backend"),
+        "user": {"user/core.clj": f"(ns user.core (:import (another.core Rec)))\n(defn x [r] {use})\n"},
+    }
+    test = (
+        "(ns a-test (:require [clojure.test :refer [deftest is]] [another.core :as a] [user.core :as u]))\n"
+        "(deftest works (is (= true (u/x (a/->Rec 1)))))\n"
+    )
+    write_libraries(rule_runner, libraries, {"a_test.clj": test}, uses={"a_test.clj": ["another", "user"]})
+    run_test_file(rule_runner, "a_test")
+
+
+def test_library_that_uses_an_interface_whose_name_does_not_say_who_made_it(rule_runner: RuleRunner) -> None:
+    libraries = {
+        "another": {"another/core.clj": "(ns another.core)\n(gen-interface :name made.up.Face)\n"},
+        "user": {"user/core.clj": "(ns user.core)\n(defn x [r] (instance? made.up.Face r))\n"},
+        "requires": {"requires/core.clj": "(ns requires.core (:require [another.core]))\n(defn x [r] (instance? made.up.Face r))\n"},
+    }
+    write_libraries(rule_runner, libraries, {"a_test.clj": "(ns a-test (:require [another.core] [user.core] [requires.core]))\n"})
+    assert names_of(precompile(rule_runner)) == {"another", "requires"}
 
 
 def test_library_that_takes_the_class_loader_away(rule_runner: RuleRunner, caplog) -> None:

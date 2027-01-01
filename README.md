@@ -265,7 +265,8 @@ when the classes of a library that it uses change.
 
 Your own code is not compiled ahead, and these libraries are loaded from source as before:
 
-- One that does not compile, or that compiles and then does not load. A warning names it.
+- One that does not compile, or that compiles and then does not load. A warning names it, or the one
+  that it needs if that failed first.
 - One that your code replaces, with a file of its own for the same namespace, among `resources` as
   well.
 - One that needs a namespace or a Java class that no library of the resolve has, for instance
@@ -278,6 +279,7 @@ Your own code is not compiled ahead, and these libraries are loaded from source 
   loads all libraries from source, because assertions stay off for whatever is loaded next.
 - One whose macros ask whether a library is loaded that it does not itself require, or that has a
   `case` on classes.
+- One that uses a record or type of a library that it does not require.
 - One whose macros found a Java class of a library that it does not depend on, in tests that do not
   have that library.
 - One that you name in `precompile_exclude`.

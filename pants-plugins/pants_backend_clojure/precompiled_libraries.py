@@ -22,8 +22,8 @@ What stays as source:
   used, and nothing is compiled against them);
 - one that turns assertions off (a test that has such a library on its classpath is given no classes at all, because
   assertions then stay off for whatever it loads next);
-- one that asks whether a namespace is loaded that it does not itself require, for the answer depends on what a test
-  loads, and in which order;
+- one that asks whether a namespace is loaded that it does not itself require, or uses a record or type of it, for that
+  depends on what a test loads, and in which order;
 - one with a `case` on classes, whose hash codes are other ones in each JVM;
 - every namespace that needs one of these. Classes are loaded by the JVM's class loader, and what
   Clojure compiles as it runs by a child of that one: compiled code cannot see a protocol, record

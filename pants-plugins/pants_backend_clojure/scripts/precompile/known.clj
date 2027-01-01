@@ -13,7 +13,7 @@
   :shipped        true if its JAR has its classes already
   :source         why it stays as source, if it does
   :expected       true if that is nothing to warn of
-  :cause          what was thrown, if it does not load
+  :failed         true if it does not load, from source either
   :assertions-off true if it turns assertions off"
   (atom {}))
 

@@ -142,6 +142,25 @@ def test_library_that_changes_another_with_classes_in_its_jar(rule_runner: RuleR
     assert not warnings_in(caplog)
 
 
+def test_library_that_defines_a_record_of_another_anew(rule_runner: RuleRunner, caplog) -> None:
+    """The JAR has the class of the first one, and code that was compiled against that would use it."""
+    orig = {"orig/core.clj": "(ns orig.core)\n(defrecord Rec [a])\n"}
+    write_libraries(rule_runner, {"orig": orig}, {"a_test.clj": "(ns a-test (:require [orig.core]))\n"})
+    libraries: dict[str, dict[str, str] | bytes] = {
+        "orig": with_classes(rule_runner, "orig", orig),
+        "patch": {"patch/core.clj": "(ns patch.core (:require [orig.core]))\n(in-ns 'orig.core)\n(defrecord Rec [b])\n"},
+        "user": {"user/core.clj": "(ns user.core (:require [orig.core]) (:import (orig.core Rec)))\n(defn fields [] (keys (Rec. 1)))\n"},
+    }
+    test = (
+        "(ns {}-test (:require [clojure.test :refer [deftest is]] {}[user.core :as user]))\n(deftest works (is (= [{}] (user/fields))))\n"
+    )
+    tests = {"orig_test.clj": test.format("orig", "", ":a"), "patch_test.clj": test.format("patch", "[patch.core] ", ":b")}
+    write_libraries(rule_runner, libraries, tests)
+    run_test_file(rule_runner, "orig_test")
+    run_test_file(rule_runner, "patch_test")
+    assert not warnings_in(caplog)
+
+
 def test_library_that_changes_another_in_other_ways(rule_runner: RuleRunner, caplog) -> None:
     """Also if what makes the change is source for another reason, so that there is no second class of one name."""
     original = "(ns {0}.orig)\n(def ^:const c :original)\n(defn f [] :original)\n(defmacro m [] (f))\n(defprotocol P (p [_]))\n"
