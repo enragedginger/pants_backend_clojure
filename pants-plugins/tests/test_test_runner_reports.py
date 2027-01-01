@@ -634,4 +634,4 @@ def test_debug_request_has_the_debug_args_of_the_jvm_and_no_execution_slot(rule_
     assert process.argv.index("-Dfrom.debug.args=1") < process.argv.index("clojure.main")
     runner = process.argv.index("__clojure_test_runner.clj")
     assert process.argv[runner - 1] == "clojure.main"
-    assert process.argv[runner + 1] == "app.passes-test"
+    assert process.argv[runner + 1 : runner + 3] == ("run", "app.passes-test")
