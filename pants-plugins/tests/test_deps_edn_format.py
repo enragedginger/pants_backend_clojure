@@ -66,21 +66,20 @@ def test_edn_string(text: str, written: str) -> None:
 
 
 @pytest.mark.parametrize(
-    "group, artifact, classifier, symbol",
+    "group, artifact, symbol",
     [
-        ("org.clojure", "clojure", None, "org.clojure/clojure"),
-        ("com.google.errorprone", "error_prone_annotations", None, "com.google.errorprone/error_prone_annotations"),
-        ("org.lwjgl", "lwjgl", "natives-linux", "org.lwjgl/lwjgl$natives-linux"),
-        ("cheshire", "cheshire", None, "cheshire/cheshire"),
+        ("org.clojure", "clojure", "org.clojure/clojure"),
+        ("com.google.errorprone", "error_prone_annotations", "com.google.errorprone/error_prone_annotations"),
+        ("cheshire", "cheshire", "cheshire/cheshire"),
         # Maven allows these names and EDN does not: the Clojure CLI stops at "Invalid token".
-        ("org.webjars.npm", "3d-force-graph", None, None),
-        ("7zip", "sevenzip", None, None),
-        ("org.example", "-1st", None, None),
-        ("org example", "thing", None, None),
+        ("org.webjars.npm", "3d-force-graph", None),
+        ("7zip", "sevenzip", None),
+        ("org.example", "-1st", None),
+        ("org example", "thing", None),
     ],
 )
-def test_lib_symbol(group: str, artifact: str, classifier: str | None, symbol: str | None) -> None:
-    assert lib_symbol(group, artifact, classifier) == symbol
+def test_lib_symbol(group: str, artifact: str, symbol: str | None) -> None:
+    assert lib_symbol(group, artifact) == symbol
 
 
 # -----------------------------------------------------------------------------------------------

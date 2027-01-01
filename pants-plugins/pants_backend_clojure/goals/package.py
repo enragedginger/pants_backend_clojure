@@ -141,24 +141,17 @@ def _is_file_only(component: CoarsenedTarget) -> bool:
     )
 
 
-@dataclass(frozen=True)
-class _ClasspathEntries:
-    """The classpath entry of every target that a classpath reaches, by target.
-
-    `unknown` are the targets that belong on the classpath but whose entry could not be had
-    here. What their JARs are called is then not known, and nothing is concluded from it.
-    """
-
-    entry_of: Mapping[CoarsenedTarget, ClasspathEntry]
-    unknown: frozenset[CoarsenedTarget]
-
-
-async def _classpath_entries(roots: CoarsenedTargets, classpath: Classpath, factory: ClasspathEntryRequestFactory) -> _ClasspathEntries:
+async def _classpath_entries(
+    roots: CoarsenedTargets, classpath: Classpath, factory: ClasspathEntryRequestFactory
+) -> dict[CoarsenedTarget, ClasspathEntry]:
     """The classpath entries of the roots of `classpath` and of everything they depend on.
 
     `classpath` has one entry per root, in step with `roots`. The entries of what the roots
     depend on are asked for here in the way Pants asked for them when it built the classpath
     (see `classpath_dependency_requests` in pants.jvm.compile), so they are already made.
+
+    A target that belongs on the classpath but whose entry could not be had here is not in the
+    result. What its JARs are called is then not known, and nothing is concluded from it.
     """
     entry_of = dict(zip(roots, classpath.entries, strict=True))
     others: list[CoarsenedTarget] = []
@@ -172,23 +165,20 @@ async def _classpath_entries(roots: CoarsenedTargets, classpath: Classpath, fact
         others.append(component)
         pending.extend(component.dependencies)
 
-    unknown: set[CoarsenedTarget] = set()
     requests = []
     for component in others:
         try:
             requests.append((component, factory.for_targets(component=component, resolve=classpath.resolve)))
         except (ClasspathSourceMissing, ClasspathSourceAmbiguity, ClasspathRootOnlyWasInner):
-            unknown.add(component)
+            continue
     results = await concurrently(get_fallible_classpath_entry(**implicitly({request: ClasspathEntryRequest})) for _, request in requests)
     for (component, _), result in zip(requests, results, strict=True):
-        if result.output is None:
-            unknown.add(component)
-        else:
+        if result.output is not None:
             entry_of[component] = result.output
-    return _ClasspathEntries(entry_of, frozenset(unknown))
+    return entry_of
 
 
-def _own_jars(entries: _ClasspathEntries) -> dict[CoarsenedTarget, tuple[str, ...]]:
+def _own_jars(entry_of: Mapping[CoarsenedTarget, ClasspathEntry]) -> dict[CoarsenedTarget, tuple[str, ...]]:
     """For each target with a classpath entry, the JARs that are that target's own.
 
     The entry of a target can name more than the JAR built from it: a `resources` target's
@@ -196,15 +186,15 @@ def _own_jars(entries: _ClasspathEntries) -> dict[CoarsenedTarget, tuple[str, ..
     files it generates targets for. Those are other targets' JARs, and are taken off here, so
     that leaving a target out does not leave out what it depends on.
 
-    A target with a dependency whose entry is unknown is not in the result: which of the JARs
+    A target with a dependency that has no entry here is not in the result: which of the JARs
     it names are its own cannot be told.
     """
     own: dict[CoarsenedTarget, tuple[str, ...]] = {}
-    for component, entry in entries.entry_of.items():
+    for component, entry in entry_of.items():
         dependencies = [dependency for dependency in component.dependencies if not _is_file_only(dependency)]
-        if any(dependency not in entries.entry_of for dependency in dependencies):
+        if any(dependency not in entry_of for dependency in dependencies):
             continue
-        brought = {name for dependency in dependencies for name in entries.entry_of[dependency].filenames}
+        brought = {name for dependency in dependencies for name in entry_of[dependency].filenames}
         own[component] = tuple(name for name in entry.filenames if name not in brought)
     return own
 
@@ -219,7 +209,7 @@ class _CompiledTogether:
 
 
 def _left_out_jars(
-    entries: _ClasspathEntries, provided: ProvidedDependencies, third_party_jars: frozenset[str]
+    entry_of: Mapping[CoarsenedTarget, ClasspathEntry], provided: ProvidedDependencies, third_party_jars: frozenset[str]
 ) -> tuple[frozenset[str], tuple[_CompiledTogether, ...]]:
     """The file names of the JARs that are left out of a deploy jar, each named exactly.
 
@@ -236,12 +226,12 @@ def _left_out_jars(
     value says so, for a warning. Keeping too much is the safe direction, and for the same
     reason a JAR that none of the above accounts for stays.
 
-    `entries` are those of the classpath of the targets the jar keeps. A provided target that
+    `entry_of` has those of the classpath of the targets the jar keeps. A provided target that
     kept code depends on is on that classpath too, which is why this is needed at all.
     """
     left_out = {entry.file_name for entry in provided.lockfile_entries}
     compiled_together = []
-    for component, jars in _own_jars(entries).items():
+    for component, jars in _own_jars(entry_of).items():
         # A third-party JAR is the lockfile's business, above: an artifact's entry names its
         # dependencies' JARs too, and whether those go is not decided by who names them.
         first_party = tuple(jar for jar in jars if jar not in third_party_jars)
@@ -437,7 +427,8 @@ async def package_clojure_deploy_jar(
 
     # Non-Clojure targets that register a ClasspathEntryRequest (e.g., tailwind_css) must be explicit
     # root addresses, because Pants resource generators use moved_fields, which hides dependencies
-    # from the CoarsenedTarget graph.
+    # from the CoarsenedTarget graph. This has to hold for the target types of any plugin. The tests only
+    # have those of Pants.
     field_sets_with_classpath = [fs for impl in classpath_entry_request_factory.impls if not impl.root_only for fs in impl.field_sets]
     others_with_classpath = [
         tgt
@@ -464,8 +455,7 @@ async def package_clojure_deploy_jar(
     aot_namespaces: tuple[str, ...] = ()
     if compiles:
         # Whether the main namespace has a `:gen-class`, which class that makes and whether the class
-        # can be started is for the build to say, after compiling: it has Clojure's reader to read
-        # the source with.
+        # can be started is for the build to say: it sees each class that Clojure makes as it compiles.
         if main_namespace not in {*kept_sources.namespaces.values(), *provided_sources.namespaces.values()}:
             raise ValueError(
                 f"Could not find source file for main namespace '{main_namespace}'.\n\n"

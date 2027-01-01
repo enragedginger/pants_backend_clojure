@@ -112,13 +112,12 @@ async def check_clojure_field_set(
 
     loader_digest = await create_digest(CreateDigest([FileContent(_LOADER, read_script("pants_clojure_check.clj"))]))
 
-    # Merge loader script with sources and classpath digests
+    # The file itself is in the classpath's digests, like the sources that it needs.
     input_digest = await merge_digests(
         MergeDigests(
             [
                 loader_digest,
                 file_sources.snapshot.digest,
-                stripped_source.snapshot.digest,
                 *clspath.digests(),
             ]
         )

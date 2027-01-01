@@ -14,7 +14,7 @@ from pants.engine.rules import QueryRule
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner, mock_console
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
-from tests.clojure_test_fixtures import clojure_rule_runner, write_clojure_project
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options, write_clojure_project
 
 _CLOJURE = "3rdparty/jvm:org.clojure_clojure"
 _TESTS = f"clojure_tests(name='tests', dependencies=['{_CLOJURE}'])\n"
@@ -167,3 +167,29 @@ def test_debugging_a_file_with_no_namespace_says_so_and_fails(rule_runner: RuleR
     with mock_console(rule_runner.options_bootstrapper) as (_, stdio):
         assert rule_runner.run_interactive_process(debug.process).exit_code == 1
         assert stdio.get_stderr().startswith("no_namespace_test.clj declares no Clojure namespace")
+
+
+def test_sources_are_at_their_paths_in_the_repository_too(rule_runner: RuleRunner) -> None:
+    """Some tests search a source directory for what no file may have. If it were empty, they would pass."""
+    write_clojure_project(
+        rule_runner,
+        {
+            "app/src/my/BUILD": "clojure_sources()\n",
+            "app/src/my/core.clj": "(ns my.core)\n\n(defn answer [] 42)\n",
+            "app/test/my/BUILD": f"clojure_tests(name='tests', dependencies=['{_CLOJURE}', 'app/src/my'])\n",
+            "app/test/my/core_test.clj": (
+                "(ns my.core-test\n"
+                "  (:require [clojure.java.io :as io] [clojure.test :refer [deftest is]] [my.core :as core]))\n\n"
+                "(deftest by-source-root-and-by-path\n"
+                "  (is (= 42 (core/answer)))\n"
+                '  (is (some? (io/resource "my/core.clj")))\n'
+                '  (is (= ["app/src/my/core.clj"] (mapv str (filter #(.isFile %) (file-seq (io/file "app/src")))))))\n'
+            ),
+        },
+    )
+    set_options(rule_runner, ["--source-root-patterns=['src', 'test']"])
+
+    result = _run(rule_runner, "app/test/my/core_test.clj")
+
+    assert "Ran 1 tests containing 3 assertions.\n0 failures, 0 errors." in result.stdout_bytes.decode()
+    assert result.exit_code == 0
