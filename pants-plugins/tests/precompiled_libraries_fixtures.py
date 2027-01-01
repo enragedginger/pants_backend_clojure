@@ -135,8 +135,11 @@ def precompile(
     return rule_runner.request(PrecompiledLibraries, [PrecompiledLibrariesRequest(key, JdkRequest.SOURCE_DEFAULT, jvm_options, exclude)])
 
 
-def with_classes(rule_runner: RuleRunner, name: str, sources: Mapping[str, str]) -> bytes:
-    """A JAR that ships the classes of `sources` as well, taken from the library `name` as it is precompiled now."""
+def with_classes(rule_runner: RuleRunner, name: str, sources: Mapping[str, str], *, but_not: str | None = None) -> bytes:
+    """A JAR that ships the classes of `sources` as well, taken from the library `name` as it is precompiled now.
+
+    It lacks those with `but_not` in their path.
+    """
     classes = precompile(rule_runner).libraries[f"com.example_{name}_1.0.jar"].digest
     [jar_of_classes] = rule_runner.request(DigestContents, [classes])
     # Dated as a library's are: its classes later than its source, and both before the project's own files.
@@ -145,6 +148,8 @@ def with_classes(rule_runner: RuleRunner, name: str, sources: Mapping[str, str])
         for path, source in sources.items():
             shipped.writestr(zipfile.ZipInfo(path, (2019, 1, 1, 0, 0, 0)), source)
         for path in classes_only.namelist():
+            if but_not and but_not in path:
+                continue
             shipped.writestr(zipfile.ZipInfo(path, (2020, 1, 1, 0, 0, 0)), classes_only.read(path))
     return jar.getvalue()
 

@@ -55,7 +55,7 @@ jobs:
       - name: Check that the wheel has the lockfiles and the Clojure scripts
         run: |
           for wheel in dist/pants_backend_clojure-*.whl; do
-            diff <(cd pants-plugins && ls pants_backend_clojure/subsystems/*.lock pants_backend_clojure/scripts/*.clj | sort) \
+            diff <(cd pants-plugins && find pants_backend_clojure -name '*.lock' -o -name '*.clj' | sort) \
               <(unzip -Z1 "$wheel" | grep -E '\.(lock|clj)$' | sort)
           done
 

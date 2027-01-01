@@ -3,11 +3,12 @@
 Libraries ship as source, and a JVM that loads one compiles it. A test file runs in a JVM of its
 own, so without this it compiles every library it uses, each time it runs.
 
-The libraries of a resolve are compiled together, in two processes:
+The libraries of a resolve are compiled together. That takes three processes, with the code in `scripts/precompile/`:
 
-1. "compile" compiles the library namespaces that first-party code requires, and what those
+1. `change_compiler.clj` makes the changes to Clojure's compiler that the next one needs.
+2. `compile.clj` compiles the library namespaces that first-party code requires, and what those
    require, each into a directory of its own.
-2. "check" loads each of them again from its classes, in a fresh JVM. Some libraries compile and
+3. `check.clj` loads each of them again from its classes, in a fresh JVM. Some libraries compile and
    then do not load. What is left is written out as one JAR for each library JAR.
 
 What stays as source:
@@ -17,6 +18,8 @@ What stays as source:
 - one that needs a namespace or a class that no library of the resolve has;
 - one that several JARs have, with files that differ;
 - one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
+- one that has classes in its JAR and makes more as it is loaded, for a test would not have those (its own classes are
+  used, and nothing is compiled against them);
 - one that turns assertions off (a test that has such a library on its classpath is given no classes at all, because
   assertions then stay off for whatever it loads next);
 - one that asks whether a namespace is loaded that it does not itself require, for the answer depends on what a test
@@ -77,7 +80,7 @@ from pants_backend_clojure.first_party_namespaces import (
 from pants_backend_clojure.first_party_namespaces import rules as first_party_namespaces_rules
 from pants_backend_clojure.jar_entries import JarEntries, JarEntriesRequest, list_jar_entries
 from pants_backend_clojure.jar_entries import rules as jar_entries_rules
-from pants_backend_clojure.scripts import read_script
+from pants_backend_clojure.scripts import script_namespaces
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
 from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
@@ -92,9 +95,7 @@ _TIMEOUT_SECONDS = 15 * 60
 
 _AGENTS = ("-agentlib:", "-agentpath:", "-javaagent:", "-Xrun")
 
-_COMPILER_SCRIPT = "__change_compiler.clj"
-
-_SCRIPT = "__precompile.clj"
+_SCRIPTS = "__scripts"
 
 
 @dataclass(frozen=True)
@@ -243,13 +244,79 @@ def _failed_namespaces_message(resolve: str, failed: Mapping[str, str]) -> str:
     )
 
 
-async def _output_of(process: JvmProcess, resolve: str, what: str) -> Digest | None:
-    """What a step of precompiling wrote. If it fails, nothing, and a warning that says so."""
+class _StepFailed(Exception):
+    pass
+
+
+async def _output_of(process: JvmProcess, resolve: str, what: str) -> Digest:
     result = await execute_process(await jvm_process(**implicitly({process: JvmProcess})), **implicitly())
     if result.exit_code != 0:
-        logger.warning(_process_failed_message(resolve, what, result))
-        return None
+        raise _StepFailed(_process_failed_message(resolve, what, result))
     return result.output_digest
+
+
+async def _compile_and_check(
+    request: PrecompiledLibrariesRequest, requested: CreateDigest, library_entries: tuple[ClasspathEntry, ...]
+) -> Digest:
+    """What the last of the three steps wrote, in `checked`."""
+    jdk, scripts, requested_digest = await concurrently(
+        prepare_jdk_environment(**implicitly({request.jdk: JdkRequest})),
+        create_digest(script_namespaces("precompile")),
+        create_digest(requested),
+    )
+    libraries = dict(ClasspathEntry.immutable_inputs(library_entries, prefix="__libraries"))
+    library_jars = tuple(ClasspathEntry.immutable_inputs_args(library_entries, prefix="__libraries"))
+
+    def step(name: str, *args: str, first_on_classpath: tuple[str, ...] = (), inputs: Mapping[str, Digest], **outputs) -> JvmProcess:
+        return JvmProcess(
+            jdk=jdk,
+            argv=["clojure.main", "-m", f"precompile.{name}", *args],
+            # With every JAR, for the one that has Clojure's compiler can be a fork with a name of its own.
+            classpath_entries=(_SCRIPTS, *first_on_classpath, *library_jars),
+            input_digest=EMPTY_DIGEST,
+            extra_immutable_input_digests={**libraries, _SCRIPTS: scripts, **inputs},
+            extra_jvm_options=(
+                # A library that draws would otherwise open a window, or fail where there is no display.
+                "-Djava.awt.headless=true",
+                # One that waits for a debugger would wait for ever. No other agent is loaded either: its
+                # file may be one that only the tests are given.
+                *(option for option in request.jvm_options if not option.startswith(_AGENTS)),
+            ),
+            description=f"Precompile the Clojure libraries of the resolve `{request.resolve.name}` ({name})",
+            level=LogLevel.DEBUG if name == "change-compiler" else LogLevel.INFO,
+            timeout_seconds=_TIMEOUT_SECONDS,
+            use_nailgun=False,
+            **outputs,
+        )
+
+    compiler = await _output_of(
+        step("change-compiler", "changed", inputs={}, output_directories=("changed",)), request.resolve.name, "prepare to compile"
+    )
+    compiled = await _output_of(
+        step(
+            "compile",
+            "__requested",
+            "compiled",
+            first_on_classpath=("__compiler/changed",),
+            inputs={"__compiler": compiler, "__requested": requested_digest},
+            output_files=("compiled/classes.jar", "compiled/compiled.edn"),
+        ),
+        request.resolve.name,
+        "compile",
+    )
+    return await _output_of(
+        step(
+            "check",
+            "__compiled/compiled",
+            "checked",
+            first_on_classpath=("__compiled/compiled/classes.jar",),
+            inputs={"__compiled": compiled},
+            output_directories=("checked/jars",),
+            output_files=("checked/precompiled.json",),
+        ),
+        request.resolve.name,
+        "load",
+    )
 
 
 @rule(desc="Precompile Clojure libraries", level=LogLevel.DEBUG)
@@ -283,84 +350,17 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest, local: Chos
         list_jar_entries(JarEntriesRequest(entry.digest, entry.filenames[0]), **implicitly()) for entry in library_entries
     )
     first_party_names = (*first_party.mapping, *among_resources.namespaces)
-    jdk, script = await concurrently(
-        prepare_jdk_environment(**implicitly({request.jdk: JdkRequest})),
-        create_digest(
-            CreateDigest(
-                [
-                    FileContent(_SCRIPT, read_script("precompile.clj")),
-                    FileContent("requested/wanted", _lines(wanted)),
-                    FileContent("requested/dependencies", _dependencies_of_jars(entries, library_entries)),
-                    FileContent("requested/source", _lines(names_to_leave_as_source(request.exclude, first_party_names, jar_entries))),
-                ]
-            )
-        ),
+    requested = CreateDigest(
+        [
+            FileContent("wanted", _lines(wanted)),
+            FileContent("dependencies", _dependencies_of_jars(entries, library_entries)),
+            FileContent("source", _lines(names_to_leave_as_source(request.exclude, first_party_names, jar_entries))),
+        ]
     )
-    libraries = dict(ClasspathEntry.immutable_inputs(library_entries, prefix="__libraries"))
-    library_jars = tuple(ClasspathEntry.immutable_inputs_args(library_entries, prefix="__libraries"))
-    # A library that draws would otherwise open a window, or fail where there is no display.
-    # And one that waits for a debugger would wait for ever. No other agent is loaded either: its
-    # file may be one that only the tests are given.
-    jvm_options = (
-        "-Djava.awt.headless=true",
-        *(option for option in request.jvm_options if not option.startswith(_AGENTS)),
-    )
-    # With every JAR, for the one that has Clojure's compiler can be a fork with a name of its own.
-    changing = JvmProcess(
-        jdk=jdk,
-        argv=["clojure.main", _COMPILER_SCRIPT],
-        classpath_entries=library_jars,
-        input_digest=await create_digest(CreateDigest([FileContent(_COMPILER_SCRIPT, read_script("change_compiler.clj"))])),
-        extra_immutable_input_digests=libraries,
-        extra_jvm_options=jvm_options,
-        description="Prepare Clojure's compiler to compile libraries",
-        output_directories=("changed",),
-        level=LogLevel.DEBUG,
-        timeout_seconds=_TIMEOUT_SECONDS,
-        use_nailgun=False,
-    )
-    compiler = await _output_of(changing, resolve, "prepare to compile")
-    if compiler is None:
-        return _NOTHING_PRECOMPILED
-
-    def step(name: str, argv: tuple[str, ...], digest: Digest, **kwargs) -> JvmProcess:
-        return JvmProcess(
-            jdk=jdk,
-            argv=["clojure.main", _SCRIPT, name, *argv],
-            input_digest=digest,
-            extra_immutable_input_digests={**libraries, **kwargs.pop("inputs", {})},
-            description=f"Precompile the Clojure libraries of the resolve `{resolve}` ({name})",
-            level=LogLevel.INFO,
-            timeout_seconds=_TIMEOUT_SECONDS,
-            use_nailgun=False,
-            **kwargs,
-        )
-
-    compiling = step(
-        "compile",
-        ("requested", "compiled"),
-        script,
-        classpath_entries=("__compiler/changed", *library_jars),
-        inputs={"__compiler": compiler},
-        extra_jvm_options=jvm_options,
-        output_files=("compiled/classes.jar", "compiled/compiled.edn"),
-    )
-    compiled = await _output_of(compiling, resolve, "compile")
-    if compiled is None:
-        return _NOTHING_PRECOMPILED
-
-    checking = step(
-        "check",
-        ("__compiled/compiled", "checked"),
-        script,
-        classpath_entries=("__compiled/compiled/classes.jar", *library_jars),
-        inputs={"__compiled": compiled},
-        extra_jvm_options=jvm_options,
-        output_directories=("checked/jars",),
-        output_files=("checked/precompiled.json",),
-    )
-    checked = await _output_of(checking, resolve, "load")
-    if checked is None:
+    try:
+        checked = await _compile_and_check(request, requested, library_entries)
+    except _StepFailed as e:
+        logger.warning(str(e))
         return _NOTHING_PRECOMPILED
 
     [report_file] = await get_digest_contents(await digest_subset_to_digest(DigestSubset(checked, PathGlobs(["checked/precompiled.json"]))))

@@ -6,15 +6,17 @@ them, and load them in another order. It has to get what it would get from their
 
 from __future__ import annotations
 
+import dataclasses
 import io
 import struct
 import zipfile
 from collections.abc import Iterable
 
 import pytest
+from pants.engine.fs import CreateDigest, FileContent
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure import precompiled_libraries
-from pants_backend_clojure.scripts import read_script
+from pants_backend_clojure.scripts import script_namespaces
 from tests.precompiled_libraries_fixtures import (
     LOADED_FROM,
     SHAPES,
@@ -292,15 +294,14 @@ def test_library_that_takes_the_class_loader_away(rule_runner: RuleRunner, caplo
 
 
 def test_script_that_fails_ends_although_a_library_has_started_threads(rule_runner: RuleRunner, caplog, monkeypatch) -> None:
-    def failing_script(name: str) -> bytes:
-        script = read_script(name)
-        if name != "precompile.clj":
-            return script
+    def failing_script(directory: str) -> CreateDigest:
         last_step = b'(write-jar (io/file out-dir "classes.jar")'
-        assert script.count(last_step) == 1
-        return script.replace(last_step, b'(throw (IllegalStateException. "as a test")) ' + last_step)
+        files = [file for file in script_namespaces(directory) if isinstance(file, FileContent)]
+        assert sum(file.content.count(last_step) for file in files) == 1
+        failing = b'(throw (IllegalStateException. "as a test")) ' + last_step
+        return CreateDigest(dataclasses.replace(file, content=file.content.replace(last_step, failing)) for file in files)
 
-    monkeypatch.setattr(precompiled_libraries, "read_script", failing_script)
+    monkeypatch.setattr(precompiled_libraries, "script_namespaces", failing_script)
     monkeypatch.setattr(precompiled_libraries, "_TIMEOUT_SECONDS", 90)
     test = "(ns uses-test (:require [clojure.test :refer [deftest is]] [threads.core]))\n(deftest a (is true))\n"
     write_libraries(rule_runner, {"threads": _STARTS_THREADS}, {"uses_test.clj": test})
