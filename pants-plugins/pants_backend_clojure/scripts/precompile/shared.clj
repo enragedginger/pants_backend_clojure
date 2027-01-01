@@ -1,4 +1,4 @@
-;; What both steps of precompiling need, "compile" and "check". `precompiled_libraries.py` runs them, and says
+;; What the steps of precompiling need. `precompiled_libraries.py` runs them, and says
 ;; there what is compiled and what stays as source.
 ;;
 ;; A namespace is known here by its munged name, which is also what its files are named by.

@@ -11,11 +11,11 @@
            (java.util.function Function)
            (java.util.stream Stream)))
 
-(def ^:private namespace-named
+(def ^:private original-find-ns
   "`find-ns` as it is before `watch-questions!` replaces it, for what is asked here."
   find-ns)
 
-(defn namespace-of [n] (namespace-named (unmunged n)))
+(defn namespace-of [n] (original-find-ns (unmunged n)))
 
 ;; ---------------------------------------------------------------------------
 ;; Who asks
@@ -27,7 +27,7 @@
 
 (defn- caller-of
   "The namespace that has the code of a stack frame. The class of a function has the namespace before a `$`, and that
-  of a record before a `.`."
+  of a record before a `.`. Code of Java has none: what comes back then is no namespace, and not in `known`."
   [^StackWalker$StackFrame frame]
   (let [caller (str/replace (.getClassName frame) #"\$.*" "")]
     (if (@known caller) caller (str/replace caller #"\.[^.]*$" ""))))
@@ -98,7 +98,7 @@
 
 (defn- asks-for-var [in sym]
   (when-let [n (and (symbol? sym) (namespace sym))]
-    (let [in (if (symbol? in) (namespace-named in) in)
+    (let [in (if (symbol? in) (original-find-ns in) in)
           aliased (when in (get (ns-aliases in) (symbol n)))]
       (asks-for (if aliased (ns-name aliased) (symbol n))))))
 

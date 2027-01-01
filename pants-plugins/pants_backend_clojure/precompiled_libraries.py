@@ -254,7 +254,7 @@ async def _output_of(process: JvmProcess, resolve: str, what: str) -> Digest:
 
 
 async def _compile_and_check(
-    request: PrecompiledLibrariesRequest, requested: CreateDigest, library_entries: Iterable[ClasspathEntry]
+    request: PrecompiledLibrariesRequest, requested: CreateDigest, library_entries: tuple[ClasspathEntry, ...]
 ) -> Digest:
     """What the last of the three steps wrote, in `checked`."""
     jdk, scripts, requested_digest = await concurrently(

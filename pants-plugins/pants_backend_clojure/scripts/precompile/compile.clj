@@ -81,8 +81,8 @@
              (clojure.lang.RT/lastModified source (str/replace (str source) #".*!/" "")))))))
 
 (defn- differs-between-jars?
-  "Which of several is loaded is for the classpath of a test to say, and that is not this one. In one JAR it is the
-  `.clj` before the `.cljc`."
+  "Whether several JARs have a namespace, and not with the same source. Which of them is loaded is for the classpath of a
+  test to say, and that is not this one. In one JAR it is the `.clj` before the `.cljc`."
   [n]
   (let [all-of (fn [suffix] (enumeration-seq (.getResources (clojure.lang.RT/baseLoader) (str (path-of n) suffix))))
         one-of-each-jar (map first (vals (group-by jar-of (mapcat all-of [".clj" ".cljc"]))))]
@@ -139,13 +139,13 @@
 
 (def ^:private load-file-of "As it is before `-main` replaces it." load)
 
-(def ^:private assertions?
+(def ^:private assertions-at-start
   "A file can turn assertions off, and Clojure then leaves them off for whatever is loaded next. What that is depends on
   the test. So here each namespace begins with them as they are at first, and a test that has such a file on its
   classpath is given no classes."
   *assert*)
 
-(defn- turned-off? [] (not= *assert* assertions?))
+(defn- turned-off? [] (not= *assert* assertions-at-start))
 
 (defn- load-as-it-is! [^String path n]
   (with-own-names n #(binding [*compile-files* false] (load-file-of path))))
@@ -154,6 +154,18 @@
   (.mkdirs dir)
   (when-not (with-own-names n #(binding [*compile-files* true, *compile-path* (str dir)] (load-file-of path)))
     (throw (Exception. "it makes so many names that some may be those of another namespace"))))
+
+(defn- load-shipped!
+  "Loads a namespace whose JAR has its classes. It can make more classes as it is loaded, by `eval` say, and its names must
+  not be those of the namespace that requires it: so it has names and a directory of its own too. If anything is
+  written there, nothing may be compiled against it, for a test would not have those classes."
+  [^String path n ^File dir]
+  (set-known! n :shipped true)
+  (set-known! n :jar (jar-of (class-of n)))
+  (.mkdirs dir)
+  (with-own-names n #(binding [*compile-files* true, *compile-path* (str dir)] (load-file-of path)))
+  (when (@written (str dir))
+    (leave-as-source! n "it makes classes as it is loaded that its JAR does not have")))
 
 (defn- compile-or-load! [path n dir]
   (let [fresh? (nil? (watch/namespace-of n))
@@ -183,7 +195,7 @@
     (when-not again? (add-namespace! n))
     (with-being-loaded n
       (fn []
-        (binding [*assert* assertions?]
+        (binding [*assert* assertions-at-start]
           (try
             (cond
               ;; With `:reload`. Its code can be other code the second time, and classes are loaded only once, so that
@@ -194,7 +206,7 @@
               ;; Even with classes in its JAR, one to be left as source is no sure ground for others: first-party code may
               ;; have another version of it.
               (and (shipped? n) (not (left-as-source? n)))
-              (do (set-known! n :shipped true) (set-known! n :jar (jar-of (class-of n))) (load-as-it-is! path n))
+              (load-shipped! path n dir)
 
               :else
               (if-let [why (why-left-as-source n left-as-source?)]
@@ -235,7 +247,7 @@
     (set-context-loader! noting-loader)
     (binding [*out* printed *err* printed]
       (doseq [n wanted :when (or (source-of (munged n)) (class-of (munged n)))]
-        (with-bindings {#'*assert* assertions?, clojure.lang.Compiler/LOADER noting-loader}
+        (with-bindings {#'*assert* assertions-at-start, clojure.lang.Compiler/LOADER noting-loader}
           (try (require n) (catch Throwable _)))
         ;; A library can set another, or none.
         (set-context-loader! noting-loader)))
@@ -303,7 +315,7 @@
 (defn- leave-more-as-source! []
   (let [makers (makers-of-classes)
         compiled? (fn [n] (let [{:keys [dir source]} (@known n)] (and dir (not source))))
-        clashing (clashing makers)]
+        defined-twice (doall (clashing makers))]
     (doseq [n (filter compiled? (keys @known))]
       (try
         (when-let [other (class-not-required n makers)]
@@ -311,7 +323,7 @@
         ;; Only this one is in doubt then, and not all of them.
         (catch Exception thrown (set-known! n :source (str "its classes cannot be read: " (root-message thrown))))))
     ;; Not one that stays for another reason: that may be one to warn of.
-    (doseq [n clashing :when (and (@known n) (not (:source (@known n))))]
+    (doseq [n defined-twice :when (and (@known n) (not (:source (@known n))))]
       (leave-as-source! n "it has something that is defined twice"))))
 
 ;; ---------------------------------------------------------------------------
