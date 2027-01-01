@@ -227,7 +227,9 @@ async def setup_clojure_test_for_target(
         classpath_get(**implicitly({addresses: Addresses})),
     )
 
-    # Get all source files (both production and test code) and file targets concurrently
+    # The sources are in the classpath's digests too, by their source roots. Here they are at their
+    # paths in the repository, for tests that read the files of a source directory, search it for
+    # something that no file may have, or write into it. Those would fail, or find nothing and pass.
     all_source_files, file_sources = await concurrently(
         determine_source_files(
             SourceFilesRequest(

@@ -55,8 +55,8 @@ class ClojureReplSubsystem(Subsystem):
             "When disabled (hermetic mode), only transitive dependencies of the specified "
             "target are loaded. This is faster but requires explicit dependencies in BUILD files.\n\n"
             "Example:\n"
-            "  pants repl projects/foo/src/foo.clj  # All java21 sources available\n"
-            "  pants repl --no-clojure-repl-load-resolve-sources projects/foo/src/foo.clj  # Only foo's deps"
+            "  pants repl --shell=clojure projects/foo/src/foo.clj  # All sources of its resolve\n"
+            "  pants repl --shell=clojure --no-clojure-repl-load-resolve-sources projects/foo/src/foo.clj  # Only foo's deps"
         ),
     )
 
