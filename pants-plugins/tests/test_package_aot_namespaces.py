@@ -12,11 +12,9 @@ from pants.engine.target import InvalidFieldException
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.target_types import ClojureAotNamespacesField
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
     built_jar_entries,
+    deploy_jar_libraries,
     deploy_jar_rule_runner,
-    local_jar_artifacts,
     open_built_jar,
     package_deploy_jar,
     run_built_jar,
@@ -75,14 +73,7 @@ def _write(
 ) -> None:
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            **local_jar_artifacts(
-                _LIBRARY,
-                resolve="java17",
-                directory="3rdparty/local",
-                lockfile="locks/jvm/java17.lock.jsonc",
-                extra_lockfile=CLOJURE_LOCKFILE,
-            ),
+            **deploy_jar_libraries(_LIBRARY),
             **_APP,
             **(files or {}),
             "src/my_app/BUILD": dedent(

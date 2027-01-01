@@ -40,8 +40,10 @@ def test_compiled_jar_runs_its_compiled_code(rule_runner: RuleRunner, reproducib
     result = run_built_jar(rule_runner, built, "myapp.core")
     assert result.exit_code == 0, result.stderr.decode()
     assert result.stdout.decode() == "library portable\n"
-    # The times are set, and not left to how long it took to compile.
     with open_built_jar(rule_runner, built) as jar:
+        # A library that only Clojure depends on, and that ships as source.
+        assert "clojure/core/specs/alpha.clj" in jar.namelist()
+        # The times are set, and not left to how long it took to compile.
         source, compiled = (datetime(*jar.getinfo(f"myapp/core{suffix}").date_time) for suffix in (".clj", "__init.class"))
     assert compiled - source == timedelta(seconds=2)
 

@@ -50,26 +50,18 @@ class ProvidedDependencies:
     """What a deploy jar's `provided` field leaves out of the jar.
 
     Attributes:
-        roots: The provided targets themselves. A target generator named in `provided` is here
-            as the targets it generates, which is what other targets depend on; a generic
-            `target` is here with the targets it groups.
-        addresses: Every target left out: the roots, and the targets reachable only through
-            them. First-party targets among these are compiled against but not packaged:
-            Clojure sources as sources, and other targets (Java, resources) as the JARs Pants
-            builds from them.
-        coordinates: The (group, artifact) of every lockfile entry left out. Packaging does not
-            go by these: a JAR is left out by its exact file name, from `lockfile_entries`.
-        lockfile_entries: Those lockfile entries. `file_name` is the name the JAR has on the
-            classpath.
+        addresses: Every target left out: the provided targets themselves, and the targets
+            reachable only through them. A target generator named in `provided` is here as the
+            targets it generates, which is what other targets depend on; a generic `target` is
+            here with the targets it groups. First-party targets among these are compiled
+            against but not packaged: Clojure sources as sources, and other targets (Java,
+            resources) as the JARs Pants builds from them.
+        lockfile_entries: Every lockfile entry left out. `file_name` is the name the JAR has on
+            the classpath.
     """
 
-    roots: FrozenOrderedSet[Address]
     addresses: FrozenOrderedSet[Address]
-    coordinates: FrozenOrderedSet[_Coord]
     lockfile_entries: tuple[CoursierLockfileEntry, ...]
-
-
-_NOTHING_PROVIDED = ProvidedDependencies(FrozenOrderedSet(), FrozenOrderedSet(), FrozenOrderedSet(), ())
 
 
 @dataclass(frozen=True)
@@ -160,7 +152,7 @@ def lockfile_coordinates_left_out(
     a `provided_only` artifact and cannot be reached from a kept artifact without passing
     through a root.
 
-    Lockfiles written by Coursier 2.1.24 and older (Pants 2.33's default) can have holes: an
+    Lockfiles written by Coursier 2.1.24 and older (the default of Pants 2.33 and 2.34) can have holes: an
     entry's `dependencies`, meant to be its whole transitive closure, may lack some. The cost of
     getting this wrong is not even: a JAR kept that could have been left out makes the jar
     bigger, and a JAR left out that was needed makes it fail when it runs. So both fields are
@@ -292,7 +284,7 @@ async def resolve_provided_dependencies(
     lockfile coordinates by `lockfile_coordinates_left_out`.
     """
     if not request.field.value:
-        return _NOTHING_PROVIDED
+        return ProvidedDependencies(FrozenOrderedSet(), ())
 
     provided_addresses = await resolve_unparsed_address_inputs(request.field.to_unparsed_address_inputs(), **implicitly())
     named_by = dict(zip(provided_addresses, await concurrently(_targets_named_by(address) for address in provided_addresses), strict=True))
@@ -319,7 +311,6 @@ async def resolve_provided_dependencies(
     # The artifacts the jar would hold if nothing were provided, before their own dependencies.
     all_coords = coords_of(everything.dependencies)
 
-    coordinates: set[_Coord] = set()
     lockfile_entries: tuple[CoursierLockfileEntry, ...] = ()
     if root_coords or provided_only_coords:
         entries = (await load_lockfile_for_provided(ResolveLockfileRequest(request.resolve), **implicitly())).entries
@@ -342,9 +333,7 @@ async def resolve_provided_dependencies(
     )
 
     return ProvidedDependencies(
-        roots=FrozenOrderedSet(sorted(roots)),
         addresses=FrozenOrderedSet(sorted(roots | {target.address for target in provided_only_targets})),
-        coordinates=FrozenOrderedSet(sorted(coordinates)),
         lockfile_entries=lockfile_entries,
     )
 

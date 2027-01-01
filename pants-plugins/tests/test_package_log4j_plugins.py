@@ -16,10 +16,8 @@ import pytest
 from pants.build_graph.address import Address
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
+    deploy_jar_libraries,
     deploy_jar_rule_runner,
-    local_jar_artifacts,
     open_built_jar,
     package_deploy_jar,
 )
@@ -78,14 +76,7 @@ def _packaged(rule_runner: RuleRunner, *lists: bytes, main: str = "clojure.main"
     names = [f"plugins{index}" for index in range(len(lists))]
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            **local_jar_artifacts(
-                {name: _jar(content) for name, content in zip(names, lists, strict=True)},
-                resolve="java17",
-                directory="3rdparty/local",
-                lockfile="locks/jvm/java17.lock.jsonc",
-                extra_lockfile=CLOJURE_LOCKFILE,
-            ),
+            **deploy_jar_libraries({name: _jar(content) for name, content in zip(names, lists, strict=True)}),
             "src/myapp/core.clj": "(ns myapp.core (:gen-class))\n(defn -main [& _])\n",
             "src/myapp/BUILD": dedent(
                 f"""\

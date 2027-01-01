@@ -15,11 +15,9 @@ import pytest
 from pants.build_graph.address import Address
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
     built_jar_entries,
+    deploy_jar_libraries,
     deploy_jar_rule_runner,
-    local_jar_artifacts,
     open_built_jar,
     package_deploy_jar,
     run_built_jar,
@@ -41,15 +39,7 @@ def _project(
 ) -> dict:
     """An application `src/myapp:jar` (source-only) whose `core.clj` is `core`, with the libraries `jars`."""
     return {
-        "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-        **local_jar_artifacts(
-            jars,
-            resolve="java17",
-            directory="3rdparty/local",
-            lockfile="locks/jvm/java17.lock.jsonc",
-            extra_lockfile=CLOJURE_LOCKFILE,
-            depends_on=depends_on,
-        ),
+        **deploy_jar_libraries(jars, depends_on=depends_on),
         "src/myapp/BUILD": build
         or dedent(
             f"""\
@@ -219,12 +209,13 @@ def test_provided_is_honoured_in_a_source_only_jar(rule_runner: RuleRunner) -> N
                 "only-platform": {"only_platform/core.clj": "(ns only-platform.core)\n"},
                 "kept": {"kept/core.clj": "(ns kept.core)\n"},
             },
-            "(ns myapp.core (:require [platform.core] [kept.core] [myapp.api]))\n",
+            "(ns myapp.core (:require [platform.core] [kept.core] [myapp.api] [myapp.util]))\n",
             build=dedent(
                 """\
                 clojure_source(name="core", source="core.clj")
                 clojure_source(name="api", source="api.clj")
                 clojure_source(name="api_only", source="api_only.clj")
+                clojure_source(name="util", source="util.clj")
                 clojure_deploy_jar(
                     name="jar", main="clojure.main", dependencies=[":core"], provided=[":api", "3rdparty/local:platform"]
                 )
@@ -233,6 +224,7 @@ def test_provided_is_honoured_in_a_source_only_jar(rule_runner: RuleRunner) -> N
             more={
                 "src/myapp/api.clj": "(ns myapp.api (:require [myapp.api-only]))\n",
                 "src/myapp/api_only.clj": "(ns myapp.api-only)\n",
+                "src/myapp/util.clj": "(ns myapp.util)\n",
             },
             # `only-platform` is a dependency of `platform` in the lockfile, and of nothing else.
             depends_on={"platform": ["only-platform"]},
@@ -241,6 +233,6 @@ def test_provided_is_honoured_in_a_source_only_jar(rule_runner: RuleRunner) -> N
 
     entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
 
-    assert {"myapp/core.clj", "kept/core.clj", "clojure/lang/RT.class"} <= entries
+    assert {"myapp/core.clj", "myapp/util.clj", "kept/core.clj", "clojure/lang/RT.class"} <= entries
     left_out = {"myapp/api.clj", "myapp/api_only.clj", "platform/core.clj", "only_platform/core.clj"}
     assert not (left_out & entries), sorted(left_out & entries)
