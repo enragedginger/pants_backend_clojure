@@ -222,6 +222,11 @@ clojure_sources(
 `dependencies` is for what Pants cannot find out from the code. What a file requires or imports,
 and Clojure itself, are found for it.
 
+Files that the code reads with `io/resource` are found only in one layout: targets defined in
+`src/BUILD` or `test/BUILD` itself depend on the target `resources/BUILD` defines under the name
+`resources`, in the directory next to `src` or `test`. Anywhere else, such as in
+`src/my_app/BUILD`, name the `resources` target in `dependencies`.
+
 By default `sources` is every `.clj` and `.cljc` file of the directory except those named
 `*_test.clj` and `*_test.cljc`, which are what `clojure_tests` takes by default. So the two
 target types can share a directory without claiming the same file. If you set `sources`
@@ -292,7 +297,8 @@ classes of those it depends on. This is on by default. It takes a few seconds to
 the first time, and again when the lockfile changes or first-party code requires a library
 namespace that it did not before. Each test file is still cached by itself: it runs again only
 when the classes of a library that it uses change. To compile the libraries, Pants fetches every JAR of
-the resolve's lockfile.
+the resolve's lockfile. It needs Java 9 and Clojure 1.10, or newer: with an older one, tests load
+all libraries from source.
 
 Your own code is not compiled ahead. Some libraries are not either, and are loaded from source as
 before: those that do not compile, and those where the classes could behave otherwise than the
@@ -453,7 +459,8 @@ submodules, two libraries that need each other, and short commit ids.
 
 ### `clojure_deploy_jar`
 
-An executable uberjar with AOT compilation.
+An executable uberjar with AOT compilation. Pants' own `deploy_jar` is for Java and Scala: it fails
+where it leads to Clojure sources.
 
 ```python
 clojure_deploy_jar(
@@ -679,8 +686,9 @@ in `:config-paths`. Some details:
 - If the `sources` of a target match the hooks in a module's `.clj-kondo` directory, such as
   `**/*.clj` does, the hooks are taken for code of the module. Exclude them: `"!**/.clj-kondo/**"`.
 - What the macros of all modules define is worked out in one step, with all configurations
-  combined. So a macro should have the same configuration in every module that configures it, and two
-  different hooks should not have the same namespace.
+  combined. So a macro should have the same configuration in every module that configures it, and in
+  `imports/` the same as in a directory of `:config-paths`. Two different hooks should not have the same
+  namespace.
 
 To lint without any knowledge of third-party dependencies:
 

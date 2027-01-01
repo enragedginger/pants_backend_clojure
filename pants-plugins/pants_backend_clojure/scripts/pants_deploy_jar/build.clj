@@ -9,9 +9,8 @@
 (ns pants-deploy-jar.build
   (:require [pants-deploy-jar.compiling :refer [compile!]]
             [pants-deploy-jar.jar :refer [write-jar!]]
-            [pants-deploy-jar.messages :refer [print-error!]]
-            [pants-deploy-jar.settings :refer [settings]])
-  (:import (clojure.lang ExceptionInfo)))
+            [pants-deploy-jar.messages :refer [print-error! print-thrown!]]
+            [pants-deploy-jar.settings :refer [settings]]))
 
 (defn -main []
   (try
@@ -19,7 +18,8 @@
     (write-jar! (if (:aot settings) (compile!) "clojure.main"))
     ;; The application's code may have started threads.
     (System/exit 0)
-    (catch ExceptionInfo e
-      (when-not (:pants-deploy-jar.messages/for-the-user (ex-data e)) (throw e))
-      (print-error! (.getMessage e))
+    (catch Throwable e
+      (if (:pants-deploy-jar.messages/for-the-user (ex-data e))
+        (print-error! (.getMessage e))
+        (print-thrown! e))
       (System/exit 2))))

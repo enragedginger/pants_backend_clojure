@@ -2,8 +2,7 @@
 ;; content of the one that goes into the jar.
 
 (ns pants-deploy-jar.merging
-  (:require [clojure.pprint :as pprint]
-            [clojure.string :as str]
+  (:require [clojure.string :as str]
             [pants-deploy-jar.messages :refer [warn!]])
   (:import (java.io BufferedInputStream ByteArrayOutputStream DataInputStream DataOutputStream IOException)))
 
@@ -19,11 +18,13 @@
   "Of a tag that several files have, the first one's reader. As files of their own on a classpath, two that declare a tag
   differently stop Clojure from starting."
   [files]
+  ;; Not in the `ns` form: code of the application that uses it and does not require it has to fail as it is compiled.
+  (require 'clojure.pprint)
   (let [readers-of #(binding [*read-eval* false]
                       (read-string {:read-cond :preserve :features #{:clj} :eof nil} (text-of %)))]
     ;; Code of the application may have set how much is printed, and then the rest would be missing.
     (binding [*print-length* nil, *print-level* nil, *print-meta* false]
-      (.getBytes (with-out-str (pprint/pprint (apply merge {} (map readers-of (reverse files))))) "UTF-8"))))
+      (.getBytes (with-out-str ((resolve 'clojure.pprint/pprint) (apply merge {} (map readers-of (reverse files))))) "UTF-8"))))
 
 ;; A JAR that has plugins for Log4j 2 (layouts, appenders, lookups) lists them in a binary file, at the same path in every
 ;; such JAR. Log4j reads all of them from a classpath, and in one jar finds only one. The format, that of Log4j's PluginCache:

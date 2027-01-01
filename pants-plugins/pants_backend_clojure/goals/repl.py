@@ -28,6 +28,7 @@ from pants.util.logging import LogLevel
 from pants.util.meta import classproperty
 from pants.util.strutil import softwrap
 
+from pants_backend_clojure.compile_clj import without_sources
 from pants_backend_clojure.resolves import in_resolve
 from pants_backend_clojure.subsystems.shipped_lockfile import SHIPPED_LOCKFILES, classpath_request_of, shipped_lockfile_url
 from pants_backend_clojure.target_types import (
@@ -282,7 +283,11 @@ async def _repl_request(
         concurrently(prepare_jdk_environment(**implicitly({request: JdkRequest})) for request in _jdk_requests_for(requested)),
     )
     jdk = _newest_jdk(jdks)
-    classpath_entries = [*sorted(source_roots), *classpath.args(prefix=CHROOT), *(tool.classpath_entries(CHROOT) if tool else ())]
+    classpath_entries = [
+        *sorted(source_roots),
+        *without_sources(classpath, prefix=CHROOT),
+        *(tool.classpath_entries(CHROOT) if tool else ()),
+    ]
     return ReplRequest(
         digest=await merge_digests(MergeDigests([*classpath.digests(), *([tool.digest] if tool else [])])),
         args=(

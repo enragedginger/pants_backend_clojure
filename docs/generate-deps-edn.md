@@ -43,10 +43,11 @@ tests depend on, are under the `:test` alias.
 A `resources` target belongs to no resolve. The ones in the file are those the resolve's
 Clojure targets depend on, as Pants works dependencies out: named in a `BUILD` file, or the
 `resources` directory beside a `src` or `test` directory, which this backend takes for a
-dependency of the code there. Working that out means working out the dependencies of every
-Clojure file of the resolve: Pants reads each file, and downloads the JARs of the declared
-artifacts to see which namespaces they have. It keeps what it finds, so it is the first run
-that takes a while in a large repository, and that needs the network.
+dependency of the targets that are defined in that directory's own `BUILD` file. Working
+that out means working out the dependencies of every Clojure file of the resolve: Pants
+reads each file, and downloads the JARs of the declared artifacts to see which namespaces
+they have. It keeps what it finds, so it is the first run that takes a while in a large
+repository, and that needs the network.
 
 The paths are written relative to the directory the file is in, which is where tools.deps
 reads them from.
