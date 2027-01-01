@@ -150,20 +150,20 @@ def test_git_library_that_is_not_ready(rule_runner: RuleRunner, jar_is_there: bo
 
 
 def test_without_use_classpath_nothing_is_known_about_dependencies(rule_runner: RuleRunner) -> None:
+    """The repository's own code is known all the same, a file that is not itself linted included."""
+    calls_both_wrongly = _CALLS_LIBRARY_WRONGLY.replace("(:require ", "(:require [app.own :as own]\n            ") + "\n(own/g 1 2)\n"
     rule_runner.write_files(
         {
             **local_jar_artifacts(_LIBRARY),
             "src/app/BUILD": _SOURCES_BUILD,
-            "src/app/core.clj": _CALLS_LIBRARY_WRONGLY,
+            "src/app/own.clj": "(ns app.own)\n\n(defn g [x] x)\n",
+            "src/app/core.clj": calls_both_wrongly,
         }
     )
 
-    rule_runner.write_files({"src/app/core.clj": _CALLS_LIBRARY_WRONGLY + "\n(defn other [unused] 1)\n"})
-
     output = lint(rule_runner, ["src/app/core.clj"], options=("--no-clj-kondo-use-classpath",))
 
-    # The file is linted, as the finding of its own shows. The call into the library is not judged.
-    assert findings(output) == ["src/app/core.clj:7:14: warning: unused binding unused"]
+    assert findings(output) == ["src/app/core.clj:8:1: error: app.own/g is called with 2 args but expects 1"]
 
 
 def test_each_resolve_is_linted_against_its_own_jars(rule_runner: RuleRunner) -> None:

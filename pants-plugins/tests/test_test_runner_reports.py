@@ -84,6 +84,14 @@ _DOES_NOT_LOAD = f"""\
   (is (= 1 (no-such-function))))
 """
 
+_CANNOT_BE_READ = f"""\
+(ns app.broken-off-test
+  {_REQUIRES})
+
+(deftest not-closed
+  (is (= 1 1))
+"""
+
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
@@ -101,10 +109,10 @@ def _batch(rule_runner: RuleRunner, path: str) -> ClojureTestRequest.Batch:
     return ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(target),), None)
 
 
-def _run(rule_runner: RuleRunner, path: str, source: str) -> TestResult:
-    """Run the tests of `source`, written to `path` as a file of the `tests` target of its directory."""
+def _run(rule_runner: RuleRunner, path: str, source: str, target: str = _TESTS) -> TestResult:
+    """Run the tests of `source`, written to `path` as a file of the `tests` target of its directory, which is `target`."""
     directory = path.rpartition("/")[0]
-    write_clojure_project(rule_runner, {f"{directory}/BUILD": _TESTS, path: source})
+    write_clojure_project(rule_runner, {f"{directory}/BUILD": target, path: source})
     return rule_runner.request(TestResult, [_batch(rule_runner, path)])
 
 
@@ -183,7 +191,8 @@ _TRACE_DOWN_TO_THE_RUNNER = """\
 
 
 def test_passing_run_prints_what_clojure_test_prints(rule_runner: RuleRunner) -> None:
-    result = _run(rule_runner, "app/passes_test.clj", _PASSES)
+    """A `timeout` that is not reached changes nothing about it."""
+    result = _run(rule_runner, "app/passes_test.clj", _PASSES, f"clojure_tests(name='tests', timeout=120, dependencies=['{_CLOJURE}'])\n")
 
     assert result.stdout_bytes.decode() == "\nTesting app.passes-test\n\nRan 2 tests containing 3 assertions.\n0 failures, 0 errors.\n"
     assert result.stderr_bytes == b""
@@ -231,6 +240,13 @@ def test_failing_run_prints_what_clojure_test_prints(rule_runner: RuleRunner) ->
             "Syntax error compiling at (app/broken_test.clj:5:12).\nUnable to resolve symbol: no-such-function in this context\n",
             ':clojure.error/source "app/broken_test.clj"',
             id="a namespace that does not load",
+        ),
+        pytest.param(
+            "app/broken_off_test.clj",
+            _CANNOT_BE_READ,
+            "Syntax error reading source at (app/broken_off_test.clj:6:1).\nEOF while reading, starting at line 4\n",
+            ':clojure.error/source "app/broken_off_test.clj"',
+            id="a file with a parenthesis that is not closed",
         ),
     ],
 )
@@ -491,9 +507,11 @@ def test_run_that_ends_before_the_report_is_written_is_a_failed_test_without_one
 
 
 def test_file_with_no_namespace_has_a_report_that_says_so(rule_runner: RuleRunner) -> None:
-    result = _run(rule_runner, "app/nothing_test.clj", "; No namespace here.\n(println 1)\n")
+    """The comment spells out an `ns` form, which is no declaration of one. Nothing of the file is run."""
+    result = _run(rule_runner, "app/nothing_test.clj", "; This file has no (ns app.nothing-test) form.\n(println 1)\n")
 
     assert result.exit_code == 1
+    assert result.stdout_bytes == b""
     address = Address("app", target_name="tests", relative_file_path="nothing_test.clj")
     assert list(_reports(rule_runner, result)) == [f"{address.path_safe_spec}/TEST-app.nothing_test.xml"]
     suite = _report(rule_runner, result)
@@ -503,6 +521,8 @@ def test_file_with_no_namespace_has_a_report_that_says_so(rule_runner: RuleRunne
     [error] = case.findall("error")
     assert error.text is not None
     assert error.text.startswith("app/nothing_test.clj declares no Clojure namespace")
+    # That is said of a `.cljc` file alone, whose `ns` form can be for ClojureScript only.
+    assert "ClojureScript" not in error.text
     assert result.stderr_bytes.decode() == error.text
 
 
