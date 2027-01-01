@@ -34,9 +34,7 @@ from pants_backend_clojure.utils.namespace_parser import munge_namespace
 logger = logging.getLogger(__name__)
 
 
-def jars_in_precedence_order(
-    classpath_filenames: Iterable[str], third_party_jars: Collection[str], jar_order: Iterable[str] = ()
-) -> tuple[str, ...]:
+def jars_in_precedence_order(classpath_filenames: Iterable[str], third_party_jars: Collection[str]) -> tuple[str, ...]:
     """The JARs of a classpath in the order in which a deploy jar takes files from them.
 
     When several JARs have a file at one path, the jar gets the copy of the JAR that comes
@@ -45,18 +43,13 @@ def jars_in_precedence_order(
     1. JARs built from this repository's own targets (resources, compiled Java and the like),
     2. then third-party JARs: those named in `third_party_jars`, the lockfile's file names,
 
-    and within each of the two, the order of `jar_order`. So a file of yours always beats a
+    and within each of the two, that of the classpath. So a file of yours always beats a
     library's, and between libraries the winner is the same on every machine.
 
-    `classpath_filenames` is `Classpath.args()`, and says which JARs there are. It also names
-    loose files (Clojure sources), which are not JARs and are left out, and may name a JAR more
-    than once. Its own order is not used when `jar_order` knows better: for a classpath asked
-    for with many roots, as a deploy jar's is, it is not the order any other goal would see.
-    A JAR that `jar_order` does not name comes after those it does.
+    `classpath_filenames` is `Classpath.args()`. It also names loose files (Clojure sources),
+    which are not JARs and are left out, and may name a JAR more than once.
     """
-    rank = {name: index for index, name in enumerate(dict.fromkeys(jar_order))}
     jars = [name for name in dict.fromkeys(classpath_filenames) if name.endswith(".jar")]
-    jars.sort(key=lambda name: rank.get(name, len(rank)))  # A stable sort: the rest keep their order.
     return (
         *(jar for jar in jars if jar not in third_party_jars),
         *(jar for jar in jars if jar in third_party_jars),
@@ -97,79 +90,6 @@ def script_messages(stdout: str, marker: str) -> list[str]:
     return messages
 
 
-def build_settings(
-    main_ns: str,
-    java_cmd: str,
-    class_dir: str = "classes",
-    uber_file: str = "app.jar",
-    aot: bool = True,
-    compile_jars: tuple[str, ...] = (),
-    uber_jars: tuple[str, ...] = (),
-    left_out_jars: tuple[str, ...] = (),
-    own_jars_count: int = 0,
-    direct_linking: bool = False,
-    compile_jvm_options: tuple[str, ...] = (),
-    reproducible: bool = False,
-    manifest: tuple[tuple[str, str], ...] = (),
-) -> str:
-    """What the code in `scripts/deploy_jar/` is told, as the text of the file that it reads.
-
-    The script:
-    1. Compiles with `compile_jars` on the classpath (all deps including provided), unless `aot` is off
-    2. Packages `uber_jars`: exactly those, chosen by the caller
-    3. Compiles the main namespace and those of `aot-namespaces.edn`, if there is one. Clojure
-       compiles what they require along with them
-    4. Finds the class to start from the main namespace's `:gen-class`, read with Clojure's
-       reader, and checks that it can be started (see `main_class.clj`)
-    5. No tools.deps resolution needed - Pants already resolved everything
-
-    The script is self-contained and only depends on tools.build being on the classpath.
-
-    Args:
-        main_ns: The main namespace to compile (e.g., my.app.core)
-        java_cmd: Path to the Java executable (tools.build forks a subprocess for AOT)
-        aot: Whether to compile. Without it the jar holds the sources and the dependencies'
-            JARs and nothing compiled here: a source-only jar, started through `clojure.main`.
-        compile_jars: Paths of the JARs to compile against, in classpath order.
-        uber_jars: Paths of the JARs whose contents go into the jar (those that `provided`
-            leaves out are not among them), in order of precedence:
-            of a file that several have, the first one's copy is kept. The application's own
-            sources and compiled classes come before all of them.
-        left_out_jars: Those of `compile_jars` that `provided` leaves out. What is compiled from them goes too.
-        own_jars_count: How many of `uber_jars`, from the first, are built from this repository.
-        direct_linking: Whether to compile with Clojure's `:direct-linking`. It holds for every
-            namespace the compile reaches, not the main one alone.
-        compile_jvm_options: JVM options for the JVM that tools.build starts to compile in. That
-            JVM is not this script's, and inherits none of its options.
-        reproducible: Whether to write the jar with sorted entries and fixed times.
-        manifest: Attributes for the jar's manifest, as names and values.
-        class_dir: Directory for compiled classes
-        uber_file: Output uberjar filename
-
-    """
-    # A source-only jar says what it is in its manifest. A compiled one has tools.build's own.
-    # What was asked for replaces either.
-    own_manifest = {} if aot else {"Created-By": "Pants Build System", "X-Source-Only": "true"}
-    attributes = {**own_manifest, **dict(manifest)}
-    return settings_edn(
-        main_ns=main_ns,
-        java_cmd=java_cmd,
-        class_dir=class_dir,
-        uber_file=uber_file,
-        aot=aot,
-        direct_linking=direct_linking,
-        reproducible=reproducible,
-        compile_jvm_options=compile_jvm_options,
-        manifest=attributes,
-        compile_jars=compile_jars,
-        uber_jars=uber_jars,
-        left_out_jars=left_out_jars,
-        own_jars_count=own_jars_count,
-        warning_marker=SCRIPT_WARNING,
-        error_marker=SCRIPT_ERROR,
-    )
-
-
 # Directories of the build's sandbox, beside `src/`, `classes/` and the rest.
 _SCRIPTS = "__scripts"
 _OUTPUT_DIRECTORY = "__out"
@@ -191,16 +111,14 @@ class ToolsBuildUberjarRequest:
     runtime_classpath: Classpath  # The classpath of what the jar keeps (see `left_out_jars`)
     source_digest: Digest  # Runtime source files to compile (stripped roots)
     provided_source_digest: Digest  # Provided source files (available for compilation, not packaged)
-    jdk: JvmJdkField | None = None
-    aot: bool = True  # False for a source-only jar: nothing is compiled
+    jdk: JvmJdkField
+    aot: bool  # False for a source-only jar: nothing is compiled
     # The file names of the resolve's third-party JARs (the lockfile's). Every other JAR on the
     # classpaths was built from this repository's targets and takes precedence over these.
-    third_party_jars: frozenset[str] = frozenset()
-    direct_linking: bool = False  # Compile with Clojure's `:direct-linking`
-    jar_name: str = "app.jar"  # The file name to give the jar. A name only, with no directory.
-    # JAR file names in the order of the classpath that other goals would run this code with.
-    # See `jars_in_precedence_order`.
-    jar_order: tuple[str, ...] = ()
+    third_party_jars: frozenset[str]
+    jar_name: str  # The file name to give the jar. A name only, with no directory.
+    # Compile with Clojure's `:direct-linking`, every namespace that the compile reaches.
+    direct_linking: bool = False
     # The file names of the JARs on the runtime classpath that `provided` leaves out of the jar.
     left_out_jars: frozenset[str] = frozenset()
     reproducible: bool = False  # Whether the entries have to be sorted and to have fixed times
@@ -208,20 +126,54 @@ class ToolsBuildUberjarRequest:
     manifest: tuple[tuple[str, str], ...] = ()  # More attributes for the jar's manifest
 
 
-@dataclass(frozen=True)
-class ToolsBuildUberjarResult:
-    """Result of building an uberjar with tools.build."""
+def build_settings(request: ToolsBuildUberjarRequest, compile_jvm_options: Iterable[str]) -> str:
+    """What the script in `scripts/deploy_jar/` is told, as the text of the file that it reads.
 
-    digest: Digest  # Contains the uberjar, at its root
-    jar_path: str  # The JAR's file name in the digest
+    `compile_jvm_options` are for the JVM that tools.build starts to compile in. It inherits none of the script's.
+    """
+    jars = jars_in_precedence_order(request.compile_classpath.args(), request.third_party_jars)
+    # Which JARs go into the jar is decided here, by file name: a JAR's name says exactly which
+    # artifact or target it is. A JAR that kept code depends on is on the runtime classpath
+    # whether or not it is provided, so the classpath alone does not decide it.
+    packaged = set(request.runtime_classpath.args()) - request.left_out_jars
+    uber_jars = [jar for jar in jars if jar in packaged]
+    # A JAR that is only on the compile classpath is not always provided: a lockfile can lack a link, and then the classes
+    # compiled from the JAR are all that the jar has of it. A first-party one is: only provided targets lead to it.
+    compile_jars = jars if request.aot else ()
+    left_out_jars = [
+        jar for jar in compile_jars if jar in request.left_out_jars or not (jar in packaged or jar in request.third_party_jars)
+    ]
+    # A source-only jar says what it is in its manifest. A compiled one has tools.build's own.
+    # What was asked for replaces either.
+    about_itself = () if request.aot else (("Created-By", "Pants Build System"), ("X-Source-Only", "true"))
+    return settings_edn(
+        main_ns=request.main_namespace,
+        # tools.build starts a JVM to compile in.
+        java_cmd=f"{JdkEnvironment.java_home}/bin/java",
+        class_dir="classes",
+        uber_file=f"{_OUTPUT_DIRECTORY}/{request.jar_name}",
+        aot=request.aot,
+        direct_linking=request.direct_linking,
+        reproducible=request.reproducible,
+        compile_jvm_options=tuple(compile_jvm_options),
+        manifest=dict((*about_itself, *request.manifest)),
+        compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
+        # Of a file that several have, the copy of the first is kept.
+        uber_jars=tuple(f"uber-libs/{jar}" for jar in uber_jars),
+        left_out_jars=tuple(f"compile-libs/{jar}" for jar in left_out_jars),
+        # How many of `uber_jars`, from the first, are built from this repository.
+        own_jars_count=sum(jar not in request.third_party_jars for jar in uber_jars),
+        warning_marker=SCRIPT_WARNING,
+        error_marker=SCRIPT_ERROR,
+    )
 
 
 @rule(desc="Build uberjar with tools.build", level=LogLevel.DEBUG)
 async def build_uberjar_with_tools_build(
     request: ToolsBuildUberjarRequest,
     tools_build: ToolsBuildSubsystem,
-) -> ToolsBuildUberjarResult:
-    """Build an uberjar using tools.build with Pants-provided classpaths.
+) -> Digest:
+    """Build an uberjar using tools.build with Pants-provided classpaths. The digest has it at its root.
 
     This rule:
     1. Fetches the tools.build classpath (tools.build + Clojure + tools.deps)
@@ -237,7 +189,7 @@ async def build_uberjar_with_tools_build(
     separate from the application's classpath.
     """
     # 1. Get tools.build classpath and JDK in parallel
-    jdk_request = JdkRequest.from_field(request.jdk) if request.jdk else JdkRequest.SOURCE_DEFAULT
+    jdk_request = JdkRequest.from_field(request.jdk)
 
     tools_classpath, jdk = await concurrently(
         get_tools_build_classpath(ToolsBuildClasspathRequest(), **implicitly()),
@@ -270,44 +222,7 @@ async def build_uberjar_with_tools_build(
     compile_jvm_options = (*jdk.global_jvm_options, *tools_build.compile_jvm_options, *time_zone_option, temporary_directory_option)
     timeout = tools_build.timeout
 
-    # 2. Write the settings of the build script
-    # tools.build's compile-clj forks a subprocess, so we need to provide the path
-    # to the Java executable. In the Pants sandbox, Coursier sets up the JDK at
-    # __java_home via a symlink created by the jdk preparation script.
-    java_cmd = f"{JdkEnvironment.java_home}/bin/java"
-    compile_jars = (
-        jars_in_precedence_order(request.compile_classpath.args(), request.third_party_jars, request.jar_order) if request.aot else ()
-    )
-    # Which JARs go into the jar is decided here, by file name: a JAR's name says exactly which
-    # artifact or target it is. A JAR that kept code depends on is on the runtime classpath
-    # whether or not it is provided, so the classpath alone does not decide it.
-    uber_jars = tuple(
-        jar
-        for jar in jars_in_precedence_order(request.runtime_classpath.args(), request.third_party_jars, request.jar_order)
-        if jar not in request.left_out_jars
-    )
-    # A JAR that is only on the compile classpath is not always provided: a lockfile can lack a link, and then the classes
-    # compiled from the JAR are all that the jar has of it. A first-party one is: only provided targets lead to it.
-    left_out_jars = [
-        jar for jar in compile_jars if jar in request.left_out_jars or not (jar in uber_jars or jar in request.third_party_jars)
-    ]
-    settings = build_settings(
-        main_ns=request.main_namespace,
-        java_cmd=java_cmd,
-        class_dir="classes",
-        uber_file=f"{_OUTPUT_DIRECTORY}/{request.jar_name}",
-        compile_jvm_options=compile_jvm_options,
-        aot=request.aot,
-        direct_linking=request.direct_linking,
-        reproducible=request.reproducible,
-        manifest=request.manifest,
-        compile_jars=tuple(f"compile-libs/{jar}" for jar in compile_jars),
-        uber_jars=tuple(f"uber-libs/{jar}" for jar in uber_jars),
-        left_out_jars=tuple(f"compile-libs/{jar}" for jar in left_out_jars),
-        own_jars_count=sum(jar not in request.third_party_jars for jar in uber_jars),
-    )
-
-    # 3. Create working directory structure
+    # 2. Create working directory structure
     # Structure:
     #   __scripts/, build-settings.edn  <- The build script, and what it is told
     #   src/                <- Runtime source files (to be compiled and packaged)
@@ -328,7 +243,7 @@ async def build_uberjar_with_tools_build(
     build_script_digest = await create_digest(
         CreateDigest(
             [
-                FileContent(BUILD_SETTINGS_FILE, settings.encode()),
+                FileContent(BUILD_SETTINGS_FILE, build_settings(request, compile_jvm_options).encode()),
                 *aot_files,
                 Directory(_TEMPORARY_DIRECTORY),
             ]
@@ -365,7 +280,7 @@ async def build_uberjar_with_tools_build(
         ),
     )
 
-    # 4. Run tools.build
+    # 3. Run tools.build
     # NOTE: tools_classpath contains tools.build + ALL its transitive deps:
     #   - org.clojure:clojure (provides clojure.main entry point)
     #   - org.clojure:tools.deps
@@ -445,10 +360,7 @@ async def build_uberjar_with_tools_build(
         raise Exception(
             f"tools.build finished without an error for {request.main_namespace}, and without writing a jar.\n\nStdout:\n{stdout}\n"
         )
-    return ToolsBuildUberjarResult(
-        digest=await remove_prefix(RemovePrefix(result.output_digest, _OUTPUT_DIRECTORY)),
-        jar_path=request.jar_name,
-    )
+    return await remove_prefix(RemovePrefix(result.output_digest, _OUTPUT_DIRECTORY))
 
 
 def rules():

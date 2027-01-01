@@ -1,4 +1,4 @@
-;; What this build is to do: `build_settings` in tools_build_uberjar.py writes it, and says what each setting is.
+;; What this build is to do: `build_settings` in tools_build_uberjar.py writes it.
 
 (ns deploy-jar.settings
   (:require [clojure.java.io :as io]))

@@ -215,6 +215,52 @@ def test_a_first_party_resource_beats_a_librarys_file(rule_runner: RuleRunner, r
     assert _read(rule_runner, built, "myapp/config.edn") == "{:from :application}\n"
 
 
+def test_what_an_artifact_depends_on_comes_right_after_it(rule_runner: RuleRunner) -> None:
+    """`spec.alpha` has no target. It is on the classpath as Clojure depends on it, and so before the library."""
+    libraries, [late] = _libraries({"late": {"clojure/spec/test/alpha.clj": "(ns clojure.spec.test.alpha)\n(def late 1)\n"}})
+    rule_runner.write_files(
+        {
+            **libraries,
+            "src/myapp/core.clj": "(ns myapp.core)\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["3rdparty/jvm:org.clojure_clojure", "{late}"])
+                clojure_deploy_jar(name="jar", main="clojure.main", dependencies=[":core"])
+                """
+            ),
+        }
+    )
+
+    built = package_deploy_jar(rule_runner, _JAR)
+
+    assert "(def late 1)" not in _read(rule_runner, built, "clojure/spec/test/alpha.clj")
+
+
+def test_a_target_generator_in_a_cycle(rule_runner: RuleRunner) -> None:
+    """No code is in a cycle here: all files of `a` need `b`, as its BUILD file says, and a file of `b` needs `a.x`."""
+    libraries, _ = _libraries({})
+    rule_runner.write_files(
+        {
+            **libraries,
+            "src/a/BUILD": 'clojure_sources(name="a", dependencies=["src/b"])\n',
+            "src/a/x.clj": "(ns a.x)\n(def x 1)\n",
+            "src/b/BUILD": 'clojure_sources(name="b")\n',
+            "src/b/y.clj": "(ns b.y (:require [a.x :as x]))\n(def y x/x)\n",
+            "src/myapp/core.clj": "(ns myapp.core (:require [b.y :as y]) (:gen-class))\n(defn -main [& _] (println y/y))\n",
+            "src/myapp/BUILD": dedent(
+                """\
+                clojure_source(name="core", source="core.clj")
+                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"])
+                """
+            ),
+        }
+    )
+
+    built = package_deploy_jar(rule_runner, _JAR)
+
+    assert run_built_jar(rule_runner, built, "myapp.core").stdout.decode().strip() == "1"
+
+
 def test_a_data_reader_tag_declared_twice_goes_to_the_first_declaration(rule_runner: RuleRunner) -> None:
     """`data_readers.clj` files are merged into one map, and a tag can only map to one reader.
 
