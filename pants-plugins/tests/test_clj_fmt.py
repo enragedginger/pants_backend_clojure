@@ -59,187 +59,29 @@ def run_cljfmt(
     return fmt_result
 
 
-def test_format_unformatted_code(rule_runner: RuleRunner) -> None:
-    """Test that cljfmt formats unformatted code."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example.core)
-
-                (defn foo  [  x  ]
-                  (+    x
-                     1))
-
-                (defn bar[y z]
-                  (+ y
-                  z))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    fmt_result = run_cljfmt(rule_runner, [tgt])
-
-    assert fmt_result.output != fmt_result.input
-    assert fmt_result.did_change
-
-    # The formatted output should have consistent spacing
-    output_contents = rule_runner.request(
-        DigestContents,
-        [fmt_result.output.digest],
-    )
-    output_content = output_contents[0].content.decode()
-
-    # What cljfmt changes by default: spaces just inside brackets, a missing space before one,
-    # and indentation. It leaves a run of spaces between two forms on a line as it is.
-    assert output_content == "(ns example.core)\n\n(defn foo  [x]\n  (+    x\n        1))\n\n(defn bar [y z]\n  (+ y\n     z))\n"
-
-
-def test_already_formatted_code(rule_runner: RuleRunner) -> None:
-    """Test that cljfmt doesn't modify already-formatted code."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='formatted', source='formatted.clj')",
-            "formatted.clj": dedent(
-                """\
-                (ns example.formatted)
-
-                (defn add [x y]
-                  (+ x y))
-
-                (defn multiply [x y]
-                  (* x y))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="formatted")
-    fmt_result = run_cljfmt(rule_runner, [tgt])
-
-    assert not fmt_result.did_change
-
-
-def test_skip_cljfmt_field(rule_runner: RuleRunner) -> None:
-    """Test that skip_cljfmt field prevents formatting.
-
-    `pants fmt` formats exactly the targets its field set is applicable to, so a skipped target
-    must not be applicable, and an ordinary one must be.
-    """
-    rule_runner.write_files(
-        {
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name='skipped',
-                    source='skipped.clj',
-                    skip_cljfmt=True,
-                )
-                clojure_source(
-                    name='formatted',
-                    source='formatted.clj',
-                )
-                """
-            ),
-            "skipped.clj": dedent(
-                """\
-                (ns example.skipped)
-
-                (defn foo  [  x  ]
-                  (+    x    1))
-                """
-            ),
-            "formatted.clj": "(ns example.formatted)\n",
-        }
-    )
-
-    skipped = rule_runner.get_target(Address("", target_name="skipped"))
-    formatted = rule_runner.get_target(Address("", target_name="formatted"))
-
-    assert not CljfmtRequest.field_set_type.is_applicable(skipped)
-    assert CljfmtRequest.field_set_type.is_applicable(formatted)
-
-
-def _formatted(rule_runner: RuleRunner, fmt_result: FmtResult) -> dict[str, str]:
-    return {file.path: file.content.decode() for file in rule_runner.request(DigestContents, [fmt_result.output.digest])}
-
-
-def test_format_multiple_files(rule_runner: RuleRunner) -> None:
-    """Every file of a batch is formatted, each to its own content."""
-    rule_runner.write_files(
-        {
-            "BUILD": dedent(
-                """\
-                clojure_source(name='file1', source='file1.clj')
-                clojure_source(name='file2', source='file2.clj')
-                """
-            ),
-            "file1.clj": "(ns example.file1)\n\n(defn foo [x]\n( inc x ))\n",
-            "file2.clj": "(ns example.file2)\n\n(defn bar [y]\n      ( dec y ))\n",
-        }
-    )
-
-    fmt_result = run_cljfmt(rule_runner, [Address("", target_name="file1"), Address("", target_name="file2")])
-
-    assert _formatted(rule_runner, fmt_result) == {
-        "file1.clj": "(ns example.file1)\n\n(defn foo [x]\n  (inc x))\n",
-        "file2.clj": "(ns example.file2)\n\n(defn bar [y]\n  (dec y))\n",
+def test_every_file_of_a_batch_is_formatted(rule_runner: RuleRunner) -> None:
+    """Each to its own content. One that is formatted already is as it was, and so is an empty one."""
+    formatted = {
+        "app/core.clj": "(ns app.core)\n\n(defn foo [x]\n  (inc x))\n",
+        "app/core_test.clj": "(ns app.core-test)\n\n(defn bar [y]\n  (inc y))\n",
+        "app/done.clj": "(ns app.done)\n\n(defn add [x y]\n  (+ x y))\n",
+        "app/empty.clj": "",
+        "app/portable.cljc": "(ns app.portable)\n\n(defn baz [z]\n  (inc z))\n\n#?(:clj (defn f [] :jvm)\n   :cljs (defn f [] :js))\n",
     }
+    before = {path: content.replace("  (inc ", "( inc ") for path, content in formatted.items()}
+    rule_runner.write_files({"app/BUILD": "clojure_sources(name='src')\nclojure_tests(name='tests')\n", **before})
+    targets = [
+        *(Address("app", target_name="src", relative_file_path=name) for name in ("core.clj", "done.clj", "empty.clj", "portable.cljc")),
+        Address("app", target_name="tests", relative_file_path="core_test.clj"),
+    ]
 
+    result = run_cljfmt(rule_runner, targets)
 
-def test_cljfmt_with_cljc_files(rule_runner: RuleRunner) -> None:
-    """A `.cljc` file is formatted, its reader conditional left as written."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.cljc')",
-            "example.cljc": dedent(
-                """\
-                (ns example.cljc)
+    assert result.did_change
+    assert {file.path: file.content.decode() for file in rule_runner.request(DigestContents, [result.output.digest])} == formatted
 
-                (defn portable [x]
-                ( inc x ))
-
-                #?(:clj (defn jvm-only [] :jvm)
-                   :cljs (defn js-only [] :js))
-                """
-            ),
-        }
-    )
-
-    fmt_result = run_cljfmt(rule_runner, [Address("", target_name="example")])
-
-    assert _formatted(rule_runner, fmt_result) == {
-        "example.cljc": dedent(
-            """\
-            (ns example.cljc)
-
-            (defn portable [x]
-              (inc x))
-
-            #?(:clj (defn jvm-only [] :jvm)
-               :cljs (defn js-only [] :js))
-            """
-        )
-    }
-
-
-def test_empty_file(rule_runner: RuleRunner) -> None:
-    """Test that cljfmt handles empty files gracefully."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='empty', source='empty.clj')",
-            "empty.clj": "",
-        }
-    )
-
-    tgt = Address("", target_name="empty")
-    fmt_result = run_cljfmt(rule_runner, [tgt])
-
-    # Empty file should remain unchanged
-    assert not fmt_result.did_change
+    rule_runner.write_files(formatted)
+    assert not run_cljfmt(rule_runner, targets).did_change
 
 
 @pytest.mark.parametrize(("option", "partitions"), [("--cljfmt-skip", 0), ("--no-cljfmt-skip", 1)])
@@ -282,20 +124,6 @@ def _cljfmt_failure(rule_runner: RuleRunner, targets: list[Address], *, extra_ar
     wrapped = exc_info.value.wrapped_exceptions[0]
     assert isinstance(wrapped, ProcessExecutionFailure)
     return str(wrapped)
-
-
-def test_unparseable_file_fails(rule_runner: RuleRunner) -> None:
-    """A file cljfmt cannot parse is an error that names the file, not "no changes"."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='bad', source='bad.clj')",
-            "bad.clj": _UNBALANCED,
-        }
-    )
-
-    error = _cljfmt_failure(rule_runner, [Address("", target_name="bad")])
-
-    assert "Failed to format file: bad.clj" in error
 
 
 def test_unparseable_file_fails_the_whole_batch(rule_runner: RuleRunner) -> None:

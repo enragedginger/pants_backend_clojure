@@ -1,13 +1,16 @@
-"""Tests for what `check` loads when a file's namespace is not obvious.
+"""Tests of `check`: what it loads of a file, and what it says of one that does not load.
 
-A file with one `ns` form at the path that matches it is covered by test_check.py. These are the
-other files: no `ns` form at all, more than one, or one that only ClojureScript reads. All sit
-under a source root, since that is where a path taken at face value goes wrong.
+Besides the ordinary file, with one `ns` form at the path that matches it, there are files with no
+`ns` form at all, with more than one, or with one that only ClojureScript reads. All sit under a
+source root, since that is where a path taken at face value goes wrong.
 """
 
 from __future__ import annotations
 
+import uuid
+from collections.abc import Iterable
 from textwrap import dedent
+from typing import Any
 
 import pytest
 from pants.core.goals.check import CheckResult, CheckResults
@@ -18,19 +21,23 @@ from pants_backend_clojure.goals.check import ClojureCheckFieldSet, ClojureCheck
 from tests.clojure_test_fixtures import clojure_rule_runner, set_options, write_clojure_project
 
 
+def _rule_runner(bootstrap_args: Iterable[str] = ()) -> RuleRunner:
+    return clojure_rule_runner(*check_goal.rules(), QueryRule(CheckResults, [ClojureCheckRequest]), bootstrap_args=bootstrap_args)
+
+
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return clojure_rule_runner(*check_goal.rules(), QueryRule(CheckResults, [ClojureCheckRequest]))
+    return _rule_runner()
 
 
-def check(
+def check_results(
     rule_runner: RuleRunner,
     path: str,
     content: str,
     *,
     more_files: dict[str, str] | None = None,
     options: tuple[str, ...] = (),
-) -> CheckResult:
+) -> tuple[CheckResult, ...]:
     """Run `check` on the file at `src/<path>`, where `src` is a source root."""
     write_clojure_project(
         rule_runner,
@@ -42,7 +49,12 @@ def check(
     )
     set_options(rule_runner, ["--source-root-patterns=['src']", *options])
     field_set = ClojureCheckFieldSet.create(rule_runner.get_target(Address("src", target_name="it")))
-    (result,) = rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])]).results
+    return rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])]).results
+
+
+def check(rule_runner: RuleRunner, path: str, content: str, **kwargs: Any) -> CheckResult:
+    """The one result of `check_results`."""
+    [result] = check_results(rule_runner, path, content, **kwargs)
     return result
 
 
@@ -138,12 +150,19 @@ def test_file_that_continues_another_namespace_is_not_loaded_on_its_own(rule_run
     assert "in-ns" in result.stdout
 
 
-def test_file_that_cannot_be_read_reports_the_reader_error(rule_runner: RuleRunner) -> None:
-    """Looking at a file's first form must not hide what is wrong with the file."""
-    result = check(rule_runner, "my/broken_script.clj", "(def answer (inc 41)\n")
+@pytest.mark.parametrize(
+    "path, ns_form, name",
+    [
+        pytest.param("my/broken_script.clj", "", "my/broken_script.clj", id="a file without an ns form"),
+        pytest.param("my/broken.clj", "(ns my.broken)\n", "my.broken", id="a file with one"),
+    ],
+)
+def test_file_that_cannot_be_read_reports_the_reader_error(rule_runner: RuleRunner, path: str, ns_form: str, name: str) -> None:
+    """Looking for a file's namespace, or at its first form, must not hide what is wrong with the file."""
+    result = check(rule_runner, path, f"{ns_form}(def answer (inc 41)\n")
 
     assert result.exit_code == 1
-    assert "Failed to load my/broken_script.clj" in result.stdout
+    assert f"Failed to load {name}: " in result.stdout
     assert "EOF while reading" in result.stdout
 
 
@@ -247,3 +266,41 @@ def test_jvm_options_reach_the_jvm_that_loads_the_code(rule_runner: RuleRunner) 
 
     assert result.exit_code == 0, result.stdout
     assert "Loaded: my.app" in result.stdout
+
+
+# ===== Whether anything is checked at all =====
+
+
+def test_nothing_is_checked_with_the_skip_option(rule_runner: RuleRunner) -> None:
+    """`[clojure-check].skip`: the file here does not load, and nothing is said of it."""
+    assert check_results(rule_runner, "my/broken.clj", "(ns my.broken)\n(defn broken", options=("--clojure-check-skip",)) == ()
+
+
+def test_edited_file_is_checked_again_under_nailgun() -> None:
+    """A file that passed check and was then broken must fail the next check.
+
+    With nailgun enabled (the Pants default) the check used to run in a JVM that Pants keeps
+    alive and reuses for later runs with the same classpath. In a JVM that has already loaded a
+    namespace, `(require 'my.app)` does nothing, so the edited file was never read and the check
+    passed.
+
+    The test can only catch that while the reused JVM survives the check script's `System/exit`,
+    which nailgun arranges with a security manager. That holds on the JDK the tests use (11); on
+    a JDK without security managers the first check would end the JVM and this test would pass
+    with or without the fix.
+    """
+    # Nailgun is an execution option, read once when the scheduler is created, so it can only be
+    # set through bootstrap args (`set_options` is too late). It is on by default; naming it
+    # keeps this test meaningful if that default ever changes.
+    rule_runner = _rule_runner(bootstrap_args=["--process-execution-local-enable-nailgun"])
+
+    # Unique per run, so neither check can be answered from the process cache: a cache hit on
+    # the first check would leave no JVM holding the namespace, and the bug would not show.
+    source = f'(ns my.app)\n\n(def run-id "{uuid.uuid4().hex}")\n\n(defn greet [name] %s)\n'
+
+    first = check(rule_runner, "my/app.clj", source % '(str "Hello, " name)')
+    assert first.exit_code == 0, first.stdout
+
+    second = check(rule_runner, "my/app.clj", source % "(missing-fn name)")
+    assert second.exit_code == 1
+    assert "missing-fn" in second.stdout

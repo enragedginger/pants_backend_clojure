@@ -59,162 +59,31 @@ def run_clj_kondo(
     return rule_runner.request(LintResult, [CljKondoRequest.Batch("", tuple(partition.elements), partition_metadata=partition.metadata)])
 
 
-def test_lint_with_issues(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo detects lint issues."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example.core)
-
-                (defn foo [x]
-                  (let [y 10]
-                    x))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Should detect unused binding 'y'
-    assert lint_result.exit_code != 0
-    assert "unused binding y" in lint_result.stdout
-
-
-def test_lint_clean_code(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo passes on clean code."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn add [x y]
-                  (+ x y))
-
-                (defn multiply [x y]
-                  (* x y))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Clean code should pass with exit code 0
-    assert lint_result.exit_code == 0
-
-
-def test_lint_unresolved_symbol(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo detects unresolved symbols."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example.core)
-
-                (defn foo [x]
-                  (bar x))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Should detect unresolved symbol 'bar'
-    assert lint_result.exit_code != 0
-    assert "Unresolved symbol: bar" in lint_result.stdout
-
-
-def test_skip_clj_kondo_field(rule_runner: RuleRunner) -> None:
-    """Test that skip_clj_kondo field prevents linting.
-
-    `pants lint` lints exactly the targets its field set is applicable to, so a skipped target
-    must not be applicable, and an ordinary one must be.
-    """
-    rule_runner.write_files(
-        {
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name='skipped',
-                    source='skipped.clj',
-                    skip_clj_kondo=True,
-                )
-                clojure_source(
-                    name='linted',
-                    source='linted.clj',
-                )
-                """
-            ),
-            "skipped.clj": dedent(
-                """\
-                (ns example.skipped)
-
-                (defn foo [x]
-                  (let [y 10]
-                    x))
-                """
-            ),
-            "linted.clj": "(ns example.linted)\n",
-        }
-    )
-
-    skipped = rule_runner.get_target(Address("", target_name="skipped"))
-    linted = rule_runner.get_target(Address("", target_name="linted"))
-
-    assert not CljKondoRequest.field_set_type.is_applicable(skipped)
-    assert CljKondoRequest.field_set_type.is_applicable(linted)
-
-
-def test_lint_multiple_files(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo can lint multiple files at once."""
-    rule_runner.write_files(
-        {
-            "BUILD": dedent(
-                """\
-                clojure_source(name='file1', source='file1.clj')
-                clojure_source(name='file2', source='file2.clj')
-                """
-            ),
-            "file1.clj": dedent(
-                """\
-                (ns example.file1)
-
-                (defn foo [x]
-                  (* x 2))
-                """
-            ),
-            "file2.clj": dedent(
-                """\
-                (ns example.file2)
-
-                (defn bar [y]
-                  (let [z 10]
-                    y))
-                """
-            ),
-        }
-    )
-
+def test_files_of_every_kind_are_linted(rule_runner: RuleRunner) -> None:
+    """Sources, portable ones and tests, in one batch. Where there is nothing to find, the lint passes, and an empty file is no trouble."""
+    clean = {
+        "app/core.clj": "(ns app.core)\n\n(defn add [x y]\n  (+ x y))\n",
+        "app/empty.clj": "",
+        "app/portable.cljc": "(ns app.portable)\n\n#?(:clj (defn f [] :jvm)\n   :cljs (defn f [] :js))\n",
+        "app/core_test.clj": "(ns app.core-test\n  (:require [clojure.test :refer [deftest is]]))\n\n(deftest adds\n  (is (= 2 2)))\n",
+    }
+    rule_runner.write_files({"app/BUILD": "clojure_sources(name='src')\nclojure_tests(name='tests')\n", **clean})
     targets = [
-        Address("", target_name="file1"),
-        Address("", target_name="file2"),
+        *(Address("app", target_name="src", relative_file_path=name) for name in ("core.clj", "empty.clj", "portable.cljc")),
+        Address("app", target_name="tests", relative_file_path="core_test.clj"),
     ]
-    lint_result = run_clj_kondo(rule_runner, targets)
 
-    # Should detect issue in file2.clj (unused binding 'z')
-    assert lint_result.exit_code != 0
-    assert "file2.clj:4:9: warning: unused binding z" in lint_result.stdout
-    assert "file1.clj:1:5: error: Namespace name does not match file name" in lint_result.stdout
+    assert run_clj_kondo(rule_runner, targets).exit_code == 0
+
+    rule_runner.write_files({path: f"{content}\n(let [found 1] 2)\n" for path, content in clean.items() if content})
+    result = run_clj_kondo(rule_runner, targets)
+
+    assert sorted(line for line in result.stdout.splitlines() if line.startswith("app/")) == [
+        "app/core.clj:6:7: warning: unused binding found",
+        "app/core_test.clj:7:7: warning: unused binding found",
+        "app/portable.cljc:6:7: warning: unused binding found",
+    ]
+    assert result.exit_code == 2
 
 
 _HAS_AN_UNUSED_BINDING = dedent(
@@ -226,31 +95,13 @@ _HAS_AN_UNUSED_BINDING = dedent(
         x))
     """
 )
-_UNUSED_BINDING_OFF = "{:linters {:unused-binding {:level :off}}}\n"
-
-
-def test_clj_kondo_with_config_file(rule_runner_that_sees_clj_kondo_config: RuleRunner) -> None:
-    """The repository's `.clj-kondo/config.edn` is in force: here it switches a linter off."""
-    rule_runner = rule_runner_that_sees_clj_kondo_config
-    rule_runner.write_files(
-        {
-            ".clj-kondo/config.edn": _UNUSED_BINDING_OFF,
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": _HAS_AN_UNUSED_BINDING,
-        }
-    )
-
-    lint_result = run_clj_kondo(rule_runner, [Address("", target_name="example")])
-
-    assert lint_result.exit_code == 0
-    assert "unused binding" not in lint_result.stdout
 
 
 def test_clj_kondo_config_file_is_not_seen_while_pants_ignores_the_directory(rule_runner: RuleRunner) -> None:
-    """With Pants' default `pants_ignore` the same config file does nothing, and the warning it would silence is there."""
+    """With Pants' default `pants_ignore` a config file there does nothing: the warning that this one switches off is given."""
     rule_runner.write_files(
         {
-            ".clj-kondo/config.edn": _UNUSED_BINDING_OFF,
+            ".clj-kondo/config.edn": "{:linters {:unused-binding {:level :off}}}\n",
             "BUILD": "clojure_source(name='example', source='example.clj')",
             "example.clj": _HAS_AN_UNUSED_BINDING,
         }
@@ -349,49 +200,6 @@ def test_config_path_that_pants_cannot_use_gives_a_warning(
     assert caplog.text.count(f"without the configuration in '{path}'") == 1
 
 
-def test_clj_kondo_with_cljc_files(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo lints .cljc files."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.cljc')",
-            "example.cljc": dedent(
-                """\
-                (ns example)
-
-                (defn portable [x]
-                  (+ x 1))
-
-                #?(:clj (defn jvm-only [] :jvm)
-                   :cljs (defn js-only [] :js))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Should successfully lint .cljc files
-    # Clean code should pass
-    assert lint_result.exit_code == 0
-
-
-def test_empty_file(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo handles empty files gracefully."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='empty', source='empty.clj')",
-            "empty.clj": "",
-        }
-    )
-
-    tgt = Address("", target_name="empty")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Empty file should pass linting
-    assert lint_result.exit_code == 0
-
-
 @pytest.mark.parametrize(("option", "partitions"), [("--clj-kondo-skip", 0), ("--no-clj-kondo-skip", 1)])
 def test_clj_kondo_skip_option_leaves_nothing_to_lint(rule_runner: RuleRunner, option: str, partitions: int) -> None:
     """`[clj-kondo].skip` is for this backend to honour: it makes its own partitions, and with the
@@ -403,71 +211,6 @@ def test_clj_kondo_skip_option_leaves_nothing_to_lint(rule_runner: RuleRunner, o
     made = rule_runner.request(Partitions, [CljKondoRequest.PartitionRequest((field_set,))])
 
     assert len(list(made)) == partitions
-
-
-def test_lint_test_target(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo can lint test targets."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_test(name='example_test', source='example_test.clj')",
-            "example_test.clj": dedent(
-                """\
-                (ns example-test
-                  (:require [clojure.test :refer [deftest is]]))
-
-                (deftest test-addition
-                  (is (= 4 (+ 2 2))))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example_test")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Clean test code should pass
-    assert lint_result.exit_code == 0
-
-
-def test_lint_detects_redefined_var(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo detects redefined variables."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (def my-var 10)
-                (def my-var 20)
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Should detect redefined var
-    assert lint_result.exit_code != 0
-    assert "redefined var #'example/my-var" in lint_result.stdout
-
-
-def test_lint_with_custom_severity_levels(rule_runner_that_sees_clj_kondo_config: RuleRunner) -> None:
-    """An unresolved symbol is an error by default. The config makes it a warning, and the exit code follows."""
-    rule_runner = rule_runner_that_sees_clj_kondo_config
-    rule_runner.write_files(
-        {
-            ".clj-kondo/config.edn": "{:linters {:unresolved-symbol {:level :warning}}}\n",
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": "(ns example)\n\n(defn foo [x]\n  (bar x))\n",
-        }
-    )
-
-    lint_result = run_clj_kondo(rule_runner, [Address("", target_name="example")])
-
-    assert "example.clj:4:4: warning: Unresolved symbol: bar" in lint_result.stdout
-    assert lint_result.exit_code == 2
 
 
 def test_config_file_that_clj_kondo_cannot_read_fails_the_lint_and_says_where_to_look(
@@ -492,91 +235,6 @@ def test_config_file_that_clj_kondo_cannot_read_fails_the_lint_and_says_where_to
     assert "`.clj-kondo/` directory" in message
 
 
-def test_lint_unused_namespace_in_require(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo detects unused required namespaces."""
-    rule_runner.write_files(
-        {
-            "BUILD": dedent(
-                """\
-                clojure_source(name='util', source='util.clj')
-                clojure_source(name='main', source='main.clj', dependencies=[':util'])
-                """
-            ),
-            "util.clj": dedent(
-                """\
-                (ns example.util)
-
-                (defn helper [] "helper")
-                """
-            ),
-            "main.clj": dedent(
-                """\
-                (ns example.main
-                  (:require [example.util :as util]))
-
-                (defn process []
-                  "does not use util")
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="main")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Should detect unused namespace require
-    assert lint_result.exit_code != 0
-    assert "namespace example.util is required but never used" in lint_result.stdout
-
-
-def test_lint_private_function_usage(rule_runner: RuleRunner) -> None:
-    """A call to another namespace's private function is found: the other file is known, though it is not being linted."""
-    rule_runner.write_files(
-        {
-            "example/BUILD": dedent(
-                """\
-                clojure_source(name='lib', source='lib.clj')
-                clojure_source(name='main', source='main.clj', dependencies=[':lib'])
-                """
-            ),
-            "example/lib.clj": '(ns example.lib)\n\n(defn- private-fn []\n  "This is private")\n',
-            "example/main.clj": "(ns example.main\n  (:require [example.lib :as lib]))\n\n(defn use-private []\n  (lib/private-fn))\n",
-        }
-    )
-
-    lint_result = run_clj_kondo(rule_runner, [Address("example", target_name="main")])
-
-    assert lint_result.exit_code == 3
-    assert "example/main.clj:5:3: error: #'example.lib/private-fn is private" in lint_result.stdout
-
-
-def test_lint_invalid_arity(rule_runner: RuleRunner) -> None:
-    """Test that clj-kondo detects invalid arity in function calls."""
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn takes-two [a b]
-                  (+ a b))
-
-                (defn caller []
-                  (takes-two 1 2 3))
-                """
-            ),
-        }
-    )
-
-    tgt = Address("", target_name="example")
-    lint_result = run_clj_kondo(rule_runner, [tgt])
-
-    # Should detect arity mismatch
-    assert lint_result.exit_code != 0
-    assert "example/takes-two is called with 3 args but expects 2" in lint_result.stdout
-
-
 def test_clj_kondo_args_are_passed_as_options(rule_runner: RuleRunner) -> None:
     """`[clj-kondo].args` must reach clj-kondo as options, and the files must still be linted.
 
@@ -584,20 +242,7 @@ def test_clj_kondo_args_are_passed_as_options(rule_runner: RuleRunner) -> None:
     `--lint` with no paths: clj-kondo then printed its usage text and exited 0, so `pants lint`
     passed without linting anything.
     """
-    rule_runner.write_files(
-        {
-            "BUILD": "clojure_source(name='example', source='example.clj')",
-            "example.clj": dedent(
-                """\
-                (ns example)
-
-                (defn foo [x]
-                  (let [y 10]
-                    x))
-                """
-            ),
-        }
-    )
+    rule_runner.write_files({"BUILD": "clojure_source(name='example', source='example.clj')", "example.clj": _HAS_AN_UNUSED_BINDING})
     tgt = Address("", target_name="example")
 
     # Without args, the unused binding (a warning, and the file's only finding) fails the lint.

@@ -1,11 +1,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
-from pants.backend.java.target_types import JavaSourcesGeneratorTarget
 from pants.core.goals.repl import ReplImplementation, ReplRequest
 from pants.core.target_types import GenericTarget
 from pants.engine.addresses import Address
@@ -29,7 +27,7 @@ from pants_backend_clojure.target_types import (
     ClojureSourceTarget,
 )
 from pants_backend_clojure.workspace_jvm import java_env
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, clojure_rule_runner, set_options, write_clojure_project
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options, write_clojure_project
 
 
 @pytest.fixture
@@ -40,7 +38,6 @@ def rule_runner() -> RuleRunner:
         QueryRule(ReplRequest, [ClojureNRepl]),
         QueryRule(ReplRequest, [ClojureRebelRepl]),
         QueryRule(NReplSubsystem, []),
-        extra_target_types=[JavaSourcesGeneratorTarget],
     )
 
 
@@ -161,7 +158,8 @@ def test_repl_command_line(rule_runner: RuleRunner, repl_type: type[ReplImplemen
     assert len(entries) > 1
     assert all(entry.startswith("{chroot}/") and entry.endswith(".jar") for entry in entries[1:])
     assert any("org.clojure_clojure" in entry for entry in entries)
-    # Then the options of the JVM, and what it is to run.
+    # Then the options of the JVM, and what it is to run. With `[nrepl].middleware` empty nREPL is
+    # told of none: its own config files say what the middleware is.
     assert tuple(rest) == ("-Dclojure.main.report=stderr", *_MAIN[repl_type])
 
 
@@ -207,287 +205,6 @@ def test_which_repls_take_arguments_after_the_targets() -> None:
 
 
 # The Rebel Readline REPL has its tests in test_repl_rebel.py.
-
-
-def test_repl_load_resolve_sources_enabled_by_default(rule_runner: RuleRunner) -> None:
-    """Test that --clojure-repl-load-resolve-sources is enabled by default.
-
-    When enabled, the REPL should include ALL Clojure source roots in the same resolve,
-    not just transitive dependencies. This allows requiring any namespace without
-    explicit BUILD dependencies.
-    """
-    write_clojure_project(
-        rule_runner,
-        {
-            # Project A - will be the target we run REPL for
-            "project_a/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_a/a.clj": dedent(
-                """\
-                (ns project-a)
-
-                (defn a-fn [] "a")
-                """
-            ),
-            # Project B - in same resolve, but NOT a dependency of A
-            "project_b/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_b/b.clj": dedent(
-                """\
-                (ns project-b)
-
-                (defn b-fn [] "b")
-                """
-            ),
-        },
-    )
-
-    set_options(rule_runner, ["--source-marker-filenames=['BUILD']"])
-
-    # Run REPL for project A only
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify REPL was created successfully
-    assert "clojure.main" in request.args
-    assert request.run_in_workspace is True
-
-    # CRITICAL: Verify that BOTH project_a and project_b source roots are in classpath
-    # This is the key behavior - all sources in the resolve should be available
-    argv = request.args
-    for i, arg in enumerate(argv):
-        if arg == "-cp" and i + 1 < len(argv):
-            classpath = argv[i + 1]
-            classpath_entries = classpath.split(":")
-
-            # Both project directories should be source roots in the classpath
-            assert "project_a" in classpath_entries, f"project_a source root must be in classpath. Got: {classpath_entries}"
-            assert "project_b" in classpath_entries, (
-                f"project_b source root must be in classpath (load_resolve_sources=True). Got: {classpath_entries}"
-            )
-            break
-    else:
-        pytest.fail("-cp argument not found in argv")
-
-
-def test_repl_load_resolve_sources_disabled_hermetic_mode(rule_runner: RuleRunner) -> None:
-    """Test that --no-clojure-repl-load-resolve-sources enables hermetic mode.
-
-    When disabled, the REPL should only include transitive dependencies from the
-    BUILD file, not all targets in the resolve. This is "hermetic" - strictly
-    respecting the dependency graph.
-    """
-    write_clojure_project(
-        rule_runner,
-        {
-            # Project A - will be the target we run REPL for
-            "project_a/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_a/a.clj": dedent(
-                """\
-                (ns project-a)
-
-                (defn a-fn [] "a")
-                """
-            ),
-            # Project B - in same resolve, but NOT a dependency of A
-            "project_b/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_b/b.clj": dedent(
-                """\
-                (ns project-b)
-
-                (defn b-fn [] "b")
-                """
-            ),
-        },
-    )
-
-    set_options(rule_runner, ["--source-marker-filenames=['BUILD']", "--no-clojure-repl-load-resolve-sources"])
-
-    # Run REPL for project A only
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Verify REPL was created successfully in hermetic mode
-    assert "clojure.main" in request.args
-    assert request.run_in_workspace is True
-
-    # CRITICAL: Verify that project_b is NOT in the classpath in hermetic mode
-    # Only project_a should be included since it's the target we're running
-    argv = request.args
-    for i, arg in enumerate(argv):
-        if arg == "-cp" and i + 1 < len(argv):
-            classpath = argv[i + 1]
-            classpath_entries = classpath.split(":")
-
-            # project_a should be in classpath (it's the target we're running)
-            assert "project_a" in classpath_entries, f"project_a source root must be in classpath. Got: {classpath_entries}"
-
-            # project_b should NOT be in classpath (hermetic mode, not a dependency)
-            assert "project_b" not in classpath_entries, f"project_b should NOT be in classpath in hermetic mode. Got: {classpath_entries}"
-            break
-    else:
-        pytest.fail("-cp argument not found in argv")
-
-
-def test_repl_load_resolve_sources_with_multiple_resolves(rule_runner: RuleRunner) -> None:
-    """Test that load_resolve_sources only loads targets from the same resolve.
-
-    When multiple resolves exist, loading resolve sources should only include
-    targets from the same resolve, not from other resolves.
-    """
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": dedent(
-                """\
-                jvm_artifact(
-                    name="org.clojure_clojure",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                    resolve="resolve-a",
-                )
-                jvm_artifact(
-                    name="org.clojure_clojure_resolve_b",
-                    group="org.clojure",
-                    artifact="clojure",
-                    version="1.12.3",
-                    resolve="resolve-b",
-                )
-                """
-            ),
-            "3rdparty/jvm/resolve-a.lock": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/resolve-b.lock": CLOJURE_LOCKFILE,
-            # Project A - in resolve-a
-            "project_a/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    resolve='resolve-a',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure',
-                    ],
-                )
-                """
-            ),
-            "project_a/a.clj": dedent(
-                """\
-                (ns project-a)
-
-                (defn a-fn [] "a")
-                """
-            ),
-            # Project B - in resolve-b (different resolve)
-            "project_b/BUILD": dedent(
-                """\
-                clojure_sources(
-                    name='lib',
-                    resolve='resolve-b',
-                    dependencies=[
-                        '3rdparty/jvm:org.clojure_clojure_resolve_b',
-                    ],
-                )
-                """
-            ),
-            "project_b/b.clj": dedent(
-                """\
-                (ns project-b)
-
-                (defn b-fn [] "b")
-                """
-            ),
-        }
-    )
-
-    args = [
-        "--jvm-resolves={'resolve-a': '3rdparty/jvm/resolve-a.lock', 'resolve-b': '3rdparty/jvm/resolve-b.lock'}",
-        "--jvm-default-resolve=resolve-a",
-        # Each project directory is a source root: Pants is told so, as pants.toml would tell it.
-        "--source-marker-filenames=['BUILD']",
-        # load_resolve_sources is enabled by default
-    ]
-    set_options(rule_runner, args)
-
-    # Run REPL for project A (resolve-a)
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="a.clj"))
-
-    repl = ClojureRepl(targets=(tgt,))
-    request = rule_runner.request(ReplRequest, [repl])
-
-    # Only project_a, of resolve-a, is loaded: project_b is of the other resolve.
-    classpath = request.args[request.args.index("-cp") + 1].split(":")
-    assert [entry for entry in classpath if not entry.startswith("{chroot}/")] == ["project_a"]
-    assert any("org.clojure_clojure" in entry for entry in classpath)
-    assert "clojure.main" in request.args
-    assert request.run_in_workspace is True
-
-
-def test_repl_nrepl_load_resolve_sources(rule_runner: RuleRunner) -> None:
-    """Test that nREPL also respects --clojure-repl-load-resolve-sources flag."""
-
-    def project(name: str) -> dict[str, str]:
-        return {
-            f"{name}/BUILD": "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])",
-            f"{name}/{name}.clj": f"(ns {name})\n",
-        }
-
-    write_clojure_project(rule_runner, {**project("project_a"), **project("project_b")})
-    # nREPL is published on Clojars, which is not among Pants' default Coursier repositories, so
-    # the test has to name it (as a repo using the plugin does in pants.toml).
-    coursier_repos = [
-        "https://repo.clojars.org/",
-        "https://maven-central.storage-download.googleapis.com/maven2",
-        "https://repo1.maven.org/maven2",
-    ]
-    set_options(rule_runner, ["--source-marker-filenames=['BUILD']", f"--coursier-repos={repr(coursier_repos)}"])
-    tgt = rule_runner.get_target(Address(spec_path="project_a", target_name="lib", relative_file_path="project_a.clj"))
-
-    request = rule_runner.request(ReplRequest, [ClojureNRepl(targets=(tgt,))])
-
-    # Starts an nREPL server by nREPL's own command line, with the nREPL jar on the classpath.
-    assert request.args[-7:] == ("clojure.main", "-m", "nrepl.cmdline", "--bind", "127.0.0.1", "--port", "0")
-    classpath = request.args[request.args.index("-cp") + 1].split(":")
-    assert any("nrepl" in entry and entry.endswith(".jar") for entry in classpath)
-    assert request.run_in_workspace is True
-    # load_resolve_sources is on by default: project_b comes along with the requested project_a.
-    assert {"project_a", "project_b"} <= set(classpath)
 
 
 def test_nrepl_host_and_port_are_arguments_of_nrepls_own_command_line(rule_runner: RuleRunner) -> None:
@@ -624,13 +341,6 @@ def test_nrepl_middleware_is_one_option_of_nrepls_command_line(rule_runner: Rule
         "--middleware",
         "[cider.nrepl/cider-middleware refactor-nrepl.middleware/wrap-refactor]",
     )
-
-
-def test_nrepl_without_middleware_passes_none(rule_runner: RuleRunner) -> None:
-    """With `[nrepl].middleware` empty, nREPL's own config files say what the middleware is."""
-    request = _repl_request(rule_runner, ClojureNRepl)
-
-    assert "--middleware" not in request.args
 
 
 # -----------------------------------------------------------------------------------------------
@@ -787,10 +497,16 @@ def test_newest_jdk_wins_when_requested_targets_disagree() -> None:
 _LIB = "clojure_sources(name='lib', dependencies=['3rdparty/jvm:org.clojure_clojure'])"
 
 
-def _source_roots_of_repl(rule_runner: RuleRunner, files: dict[str, str], address: Address, options: Iterable[str] = ()) -> list[str]:
+def _source_roots_of_repl(
+    rule_runner: RuleRunner,
+    files: dict[str, str],
+    address: Address,
+    options: Iterable[str] = (),
+    repl_type: type[ReplImplementation] = ClojureRepl,
+) -> list[str]:
     write_clojure_project(rule_runner, files)
     set_options(rule_runner, options)
-    request = rule_runner.request(ReplRequest, [ClojureRepl(targets=(rule_runner.get_target(address),))])
+    request = rule_runner.request(ReplRequest, [repl_type(targets=(rule_runner.get_target(address),))])
     classpath = request.args[request.args.index("-cp") + 1].split(":")
     return [entry for entry in classpath if not entry.startswith("{chroot}/")]
 
@@ -869,3 +585,37 @@ def test_repl_does_not_analyse_the_code_to_start() -> None:
     )
 
     assert roots == ["src"]
+
+
+_TWO_PROJECTS = {
+    "project_a/BUILD": _LIB,
+    "project_a/a.clj": "(ns a)\n",
+    "project_b/BUILD": _LIB,
+    "project_b/b.clj": "(ns b)\n",
+}
+_EACH_PROJECT_IS_A_ROOT = "--source-marker-filenames=['BUILD']"
+
+
+@pytest.mark.parametrize("repl_type", _ALL_REPLS)
+def test_repl_has_the_code_of_the_whole_resolve_unless_told_otherwise(rule_runner: RuleRunner, repl_type: type[ReplImplementation]) -> None:
+    """`[clojure-repl].load_resolve_sources`: a namespace can be required that the target does not depend on.
+
+    Without it, there is only the target and what it depends on.
+    """
+    target = Address("project_a", target_name="lib", relative_file_path="a.clj")
+    options = [_EACH_PROJECT_IS_A_ROOT, _CLOJARS]
+
+    assert _source_roots_of_repl(rule_runner, _TWO_PROJECTS, target, options, repl_type) == ["project_a", "project_b"]
+    options.append("--no-clojure-repl-load-resolve-sources")
+    assert _source_roots_of_repl(rule_runner, _TWO_PROJECTS, target, options, repl_type) == ["project_a"]
+
+
+def test_repl_does_not_have_the_code_of_another_resolve(rule_runner: RuleRunner) -> None:
+    roots = _source_roots_of_repl(
+        rule_runner,
+        {**_TWO_PROJECTS, "project_b/BUILD": "clojure_sources(name='lib', resolve='other')"},
+        Address("project_a", target_name="lib", relative_file_path="a.clj"),
+        [_EACH_PROJECT_IS_A_ROOT, "--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock', 'other': 'other.lock'}"],
+    )
+
+    assert roots == ["project_a"]
