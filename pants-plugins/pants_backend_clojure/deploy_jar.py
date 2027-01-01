@@ -40,8 +40,8 @@ def jars_in_precedence_order(classpath_filenames: Iterable[str], third_party_jar
     and within each of the two, that of the classpath. So a file of yours always beats a
     library's, and between libraries the winner is the same on every machine.
 
-    `classpath_filenames` is `Classpath.args()`. It also names loose files (Clojure sources),
-    which are not JARs and are left out, and may name a JAR more than once.
+    `classpath_filenames` is `Classpath.args()`. It may name a JAR more than once, and also has the
+    artifacts that are not JARs, which are left out.
     """
     jars = [name for name in dict.fromkeys(classpath_filenames) if name.endswith(".jar")]
     return (

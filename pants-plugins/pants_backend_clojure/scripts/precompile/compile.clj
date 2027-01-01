@@ -15,13 +15,13 @@
 (ns precompile.compile
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [precompile.class-files :refer [classes-used with-sorted-methods]]
-            [precompile.known :refer [add-namespace! being-loaded known leave-as-source! need! note! set-known! with-being-loaded]]
+            [precompile.class-files :refer [with-sorted-methods]]
+            [precompile.known :refer [add-namespace! being-loaded known leave-as-source! need! note! required? set-known! with-being-loaded]]
             [precompile.names :refer [with-own-names]]
-            [precompile.shared :refer [causes class-of jar-of munged path-of reaches? root-cause root-message run-step source-of
+            [precompile.shared :refer [at-fault causes class-of jar-of munged path-of root-message run-step source-of
                                        surviving unmunged write-jar]]
             [precompile.watch :as watch])
-  (:import (java.io File FileNotFoundException PushbackReader StringWriter)
+  (:import (java.io File FileNotFoundException StringWriter)
            (java.nio.file Files)
            (java.util Arrays)))
 
@@ -58,19 +58,6 @@
 ;; What the files of a namespace say
 ;; ---------------------------------------------------------------------------
 
-(def ^:private declares-ns?
-  "Whether a source file has an `ns` form. One that has none is part of the namespace that loads it."
-  (memoize
-   (fn [source]
-     (try (with-open [reader (PushbackReader. (io/reader source))]
-            (binding [*read-eval* false, *default-data-reader-fn* (fn [_ value] value)]
-              (loop []
-                (let [form (read {:read-cond :allow :features #{:clj} :eof nil} reader)]
-                  (cond (nil? form) false
-                        (and (seq? form) (= 'ns (first form))) true
-                        :else (recur))))))
-          (catch Throwable _ false)))))
-
 (defn- shipped?
   "Whether a JAR has the classes of a namespace, and Clojure loads those and not the source."
   [n]
@@ -93,45 +80,18 @@
 ;; Who is at fault when a namespace does not load
 ;; ---------------------------------------------------------------------------
 
-(def ^:private failures
-  "How often one failed, and not which: where many require one that fails, each has to see it."
-  (atom 0))
-
-(def ^:private kept-from-loading
-  "What was thrown -> the namespaces that it kept from loading."
-  (atom {}))
-
 (defn- lacks-another? [thrown]
   (some #(or (instance? ClassNotFoundException %)
              (instance? NoClassDefFoundError %)
              (and (instance? FileNotFoundException %) (str/includes? (str %) "Could not locate")))
         (causes thrown)))
 
-(defn- lacks-failed?
-  "Whether what was thrown says that there is no such namespace as one that failed before. When that is required once
-  more, Clojure may not load it again, and what comes next misses it."
-  [^Throwable cause]
-  (let [[_ quoted plain] (re-matches #"namespace '(.+)' not found|No (?:such )?namespace: (\S+)(?: found)?" (str (.getMessage cause)))
-        other (or quoted plain)]
-    (boolean (and other (:cause (@known (munged other)))))))
-
-(defn- fault-of-another?
-  "Whether a namespace failed only for one that it needs, which what was thrown had kept from loading before. Those that
-  need each other in a circle are all at fault."
-  [n]
-  (let [threw (get @kept-from-loading (:cause (@known n)) #{})
-        needed (fn [n] (filter threw (:needs (@known n))))]
-    (boolean (some #(not (reaches? needed % n)) (needed n)))))
-
 (defn- note-failure! [n thrown]
-  (swap! failures inc)
-  (let [cause (root-cause thrown)]
-    (swap! kept-from-loading update cause (fnil conj #{}) n)
-    (set-known! n :cause cause)
-    (when-not (:source (@known n)) (set-known! n :source (root-message thrown)))
-    ;; Not a library that cannot be compiled, but one that lacks another: one that the resolve leaves out, a namespace
-    ;; that first-party code has, or one that failed, which is then the one to name.
-    (when (or (lacks-another? thrown) (lacks-failed? cause)) (set-known! n :expected true))))
+  (set-known! n :failed true)
+  (when-not (:source (@known n)) (set-known! n :source (root-message thrown)))
+  ;; Not a library that cannot be compiled, but one that lacks another: one that the resolve leaves out, or a namespace
+  ;; that first-party code has.
+  (when (lacks-another? thrown) (set-known! n :expected true)))
 
 ;; ---------------------------------------------------------------------------
 ;; Loading, and compiling on the way
@@ -169,7 +129,7 @@
 
 (defn- compile-or-load! [path n dir]
   (let [fresh? (nil? (watch/namespace-of n))
-        failures-before @failures]
+        failed? (fn [] (some #(:failed (@known %)) (:needs (@known n))))]
     (try
       (load-compiled! path n dir)
       (set-known! n :dir dir)
@@ -177,7 +137,7 @@
       (catch Throwable thrown
         (set-known! n :source (root-message thrown))
         ;; What needs a namespace that loads in no way does not load either.
-        (when (or (< failures-before @failures) (lacks-failed? (root-cause thrown))) (throw thrown))
+        (when (failed?) (throw thrown))
         (when fresh? (remove-ns (unmunged n)))
         (load-as-it-is! path n)))))
 
@@ -228,12 +188,12 @@
      (fn [_]
        (fn [& paths]
          (doseq [^String path paths]
-           (let [full (subs (if (str/starts-with? path "/") path (str (#'clojure.core/root-directory (ns-name *ns*)) "/" path)) 1)
-                 n (str/replace full "/" ".")
-                 source (source-of n)
-                 ;; Required by what it requires. Clojure throws, or does nothing if by itself.
-                 loading? (some #{(str "/" full)} @#'clojure.core/*pending-paths*)]
-             (if (and (not loading?) (if source (declares-ns? source) (class-of n)))
+           (let [n (str/replace (subs path 1) "/" ".")]
+             ;; `require` gives the path from the root. A file that is part of a namespace is loaded by a path from there.
+             (if (and (str/starts-with? path "/")
+                      ;; Required by what it requires. Clojure throws, or does nothing if by itself.
+                      (not (some #{path} @#'clojure.core/*pending-paths*))
+                      (or (source-of n) (class-of n)))
                (load-namespace! path n (io/file scratch (str (swap! directories inc))) left-as-source?)
                (load-file-of path)))))))))
 
@@ -265,8 +225,12 @@
     (doseq [other (concat (vals (ns-aliases found)) (map #(.ns ^clojure.lang.Var %) (filter var? (vals (ns-refers found)))))
             :let [other (munged (ns-name other))] :when (not= other n)]
       (note! n :needs other))
-    (doseq [jar (keep watch/jar-of-class (vals (ns-imports found)))]
-      (note! n :jars jar))))
+    (doseq [c (vals (ns-imports found))]
+      (when-let [jar (watch/jar-of-class c)] (note! n :jars jar))
+      ;; An import runs, so it is not noticed as it is made, and what uses the class then does not look it up again.
+      (when-let [maker (watch/maker-of-class c)]
+        (when-not (required? n maker)
+          (leave-as-source! n (str "it imports a class of " maker ", which it does not require")))))))
 
 (defn- makers-of-classes
   "For each class, by its file name, the namespaces that it was written for."
@@ -302,29 +266,10 @@
                   n (conj by owner)]
               n))))
 
-(defn- class-not-required
-  "The namespace that defines a class which `n` uses, and that `n` has not required, if there is one. A record or type
-  that a library defines is there only when that has been loaded."
-  [n makers]
-  (let [makers-of (fn [class-name] (makers (str (str/replace class-name "." "/") ".class")))
-        of-others? (fn [class-name] (when-let [by (makers-of class-name)] (not (by n))))
-        used (into #{} (mapcat #(classes-used % of-others?)) (vals (classes-of n)))
-        required? (fn [other] (reaches? #(:needs (@known %)) n other))]
-    (some (fn [by] (when-not (some required? by) (first by))) (map makers-of used))))
-
-(defn- leave-unsafe-as-source! []
-  (let [makers (makers-of-classes)
-        compiled? (fn [n] (let [{:keys [dir source]} (@known n)] (and dir (not source))))
-        defined-twice (doall (clashing makers))]
-    (doseq [n (filter compiled? (keys @known))]
-      (try
-        (when-let [other (class-not-required n makers)]
-          (leave-as-source! n (str "it uses a class of " other ", which it does not require")))
-        ;; Only this one is in doubt then, and not all of them.
-        (catch Exception thrown (set-known! n :source (str "its classes cannot be read: " (root-message thrown))))))
-    ;; Not one that stays for another reason: that may be one to warn of.
-    (doseq [n defined-twice :when (and (@known n) (not (:source (@known n))))]
-      (leave-as-source! n "it has something that is defined twice"))))
+(defn- leave-clashing-as-source! []
+  ;; Not one that stays for another reason: that may be one to warn of.
+  (doseq [n (clashing (makers-of-classes)) :when (and (@known n) (not (:source (@known n))))]
+    (leave-as-source! n "it has something that is defined twice")))
 
 ;; ---------------------------------------------------------------------------
 ;; The result
@@ -346,6 +291,8 @@
         lost? (fn [n] (if (known n) (not (kept n)) (why-source n)))
         why-lost (fn [n] (or (why-source n) (some #(when (lost? %) (str "it needs " %)) (sort (:needs (known n))))))
         jar-of-namespace (fn [n] (or (:jar (known n)) (some-> (or (class-of n) (source-of n)) jar-of)))
+        failed (into {} (for [[n {:keys [needs failed]}] known :when failed] [n needs]))
+        named? (into (at-fault failed) (remove #(contains? failed %)) (keys known))
         classes (into (sorted-map)
                       (for [[n {:keys [dir]}] known :when (and dir (kept n))]
                         [n (into (sorted-map)
@@ -361,7 +308,7 @@
                                     :classes (vec (keys files))}]))
               :failed (into (sorted-map)
                             (for [[n {:keys [source expected]}] known
-                                  :when (and source (not expected) (not (fault-of-another? n)))]
+                                  :when (and source (not expected) (named? n))]
                               [n source]))
               :assertions-off (into (sorted-set) (keep :jar) (filter :assertions-off (vals known)))
               ;; Every one that was not compiled, those that are not at fault as well.
@@ -385,9 +332,10 @@
        (replace-load! (io/file out-dir "scratch") (left-as-source-by (lines "source")))
        (watch/watch-questions!)
        (watch/watch-case!)
+       (watch/watch-classes!)
        (load-all! (map symbol (lines "wanted")) comes-with)
        (note-what-is-referred-to!)
-       (leave-unsafe-as-source!)
+       (leave-clashing-as-source!)
        (let [{:keys [classes report]} (result)]
          (write-jar (io/file out-dir "classes.jar") (apply merge {} (vals classes)))
          (spit (io/file out-dir "compiled.edn") (pr-str report)))))))

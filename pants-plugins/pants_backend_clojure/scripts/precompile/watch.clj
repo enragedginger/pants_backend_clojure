@@ -4,10 +4,11 @@
 
 (ns precompile.watch
   (:require [clojure.string :as str]
-            [precompile.known :refer [being-loaded known leave-as-source! need! note! required?]]
+            [precompile.known :refer [being-loaded known leave-as-source! need! note! required? with-being-loaded]]
             [precompile.shared :refer [class-of jar-of munged source-of unmunged]])
   (:import (java.lang StackWalker StackWalker$StackFrame)
            (java.util Iterator)
+           (java.util.concurrent ConcurrentHashMap)
            (java.util.function Function)
            (java.util.stream Stream)))
 
@@ -120,6 +121,30 @@
    #'ns-aliases asks-for
    #'ns-refers asks-for
    #'ns-imports asks-for})
+
+(def ^:private makers
+  "For each class that was made here, by its name, the namespace that was being loaded then."
+  (atom {}))
+
+(defn maker-of-class [^Class c] (@makers (.getName c)))
+
+(defn watch-classes!
+  "A record or type that a library defines is there only when that has been loaded: to look for its class is to ask that.
+  The class loader of Clojure has such classes in a map. Imports are looked at when a namespace is done: see `compile.clj`."
+  []
+  (let [field (doto (.getDeclaredField clojure.lang.DynamicClassLoader "classCache") (.setAccessible true))
+        ^ConcurrentHashMap classes (.get field nil)
+        asks (fn [class-name]
+               (when-let [maker (when (being-loaded) (@makers class-name))] (asks-for (unmunged maker))))
+        watching (proxy [ConcurrentHashMap] []
+                   (get [class-name] (when-let [found (.get classes class-name)] (asks class-name) found))
+                   (put [class-name found]
+                     (when-let [maker (being-loaded)] (swap! makers assoc class-name maker))
+                     (.put classes class-name found)))]
+    ;; Once before it is in use, so that all classes that it needs itself are loaded. Otherwise the JVM would ask it for
+    ;; them while it loads them, and stop with a ClassCircularityError.
+    (with-being-loaded "user" #(asks "no.such.Class"))
+    (.set field nil watching)))
 
 (defn- libs-in
   "The namespaces that an argument of `require` names."

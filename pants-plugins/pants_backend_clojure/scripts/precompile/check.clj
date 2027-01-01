@@ -6,7 +6,7 @@
 (ns precompile.check
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
-            [precompile.shared :refer [one-line root-message run-step surviving unmunged write-jar]])
+            [precompile.shared :refer [at-fault one-line root-message run-step surviving unmunged write-jar]])
   (:import (java.io StringWriter)
            (java.util.jar JarFile)))
 
@@ -40,7 +40,7 @@
            broken (broken-among compiled)
            kept (surviving needs broken)
            ;; Of those that broke, the ones to name are those that need no other that did.
-           at-fault (into {} (remove (fn [[n _]] (some broken (needs n)))) broken)
+           named (select-keys broken (at-fault (select-keys needs (keys broken))))
            by-jar (into (sorted-map) (group-by (comp :jar compiled) (sort kept)))]
        (with-open [jar (JarFile. (io/file in-dir "classes.jar"))]
          (doseq [[name namespaces] by-jar]
@@ -53,7 +53,7 @@
                                  (for [[name namespaces] by-jar]
                                    [name (disj (into (sorted-set) (mapcat (comp :jars compiled)) namespaces) name)]))
                     "assertions_off" assertions-off
-                    "failed" (into failed at-fault)
+                    "failed" (into failed named)
                     "from_source" (into not-compiled
                                         (for [n (remove kept (keys compiled))]
                                           [n (or (broken n) (str "it needs " (first (remove kept (needs n)))))]))}))))))

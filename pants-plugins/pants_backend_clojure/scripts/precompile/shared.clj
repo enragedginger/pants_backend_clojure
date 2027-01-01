@@ -47,6 +47,14 @@
           (seen at) (recur more seen)
           :else (recur (concat (next-of at) more) (conj seen at)))))
 
+(defn at-fault
+  "Of `failed`, a map of namespaces that failed to those that each needs, the ones to name: what needs another that
+  failed does not say more, unless they need each other in a circle."
+  [failed]
+  (into #{}
+        (keep (fn [[n needs]] (when (every? #(or (not (contains? failed %)) (reaches? failed % n)) needs) n)))
+        failed))
+
 (defn surviving
   "The namespaces in `needs`, a map of each to those it needs, that are left without those that are `lost?`: what
   needs one that is lost is lost too."
