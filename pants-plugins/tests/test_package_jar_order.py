@@ -296,6 +296,47 @@ def test_a_data_reader_tag_declared_twice_goes_to_the_first_declaration(rule_run
     }
 
 
+@pytest.mark.parametrize("main", ["myapp.core", "clojure.main"])
+def test_the_only_data_readers_are_kept_as_they_are(rule_runner: RuleRunner, main: str) -> None:
+    """Merging understands less than Clojure does: this file would not survive it."""
+    readers = "#?(:clj {my/tag myapp.core/read-it} :cljs {my/tag other/read-it}) ; for both\n"
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
+            "src/BUILD": 'resources(name="readers", sources=["data_readers.cljc"])\n',
+            "src/data_readers.cljc": readers,
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies=["src:readers"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":core"])
+                """
+            ),
+            "src/myapp/core.clj": "(ns myapp.core (:gen-class))\n\n(defn read-it [x] x)\n\n(defn -main [& args])\n",
+        }
+    )
+
+    assert _read(rule_runner, package_deploy_jar(rule_runner, _JAR), "data_readers.cljc") == readers
+
+
+def test_data_readers_with_nothing_in_them(rule_runner: RuleRunner) -> None:
+    libraries, addresses = _libraries({name: {"data_readers.clj": "; none yet\n"} for name in ("first", "second")})
+    rule_runner.write_files(
+        {
+            **libraries,
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_source(name="core", source="core.clj", dependencies={addresses!r})
+                clojure_deploy_jar(name="jar", main="clojure.main", dependencies=[":core"])
+                """
+            ),
+            "src/myapp/core.clj": "(ns myapp.core)\n",
+        }
+    )
+
+    assert _read(rule_runner, package_deploy_jar(rule_runner, _JAR), "data_readers.clj").strip() == "{}"
+
+
 def _build(rule_runner: RuleRunner, build: int, reproducible: bool, timezone: str = "UTC") -> tuple[bytes, BuiltPackage]:
     """Build `src/myapp:jar` as build number `build`: its bytes, and the package.
 

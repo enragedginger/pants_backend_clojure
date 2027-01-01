@@ -52,10 +52,11 @@ def _text(value: str) -> bytes:
 
 
 def _write(plugins: _Plugins) -> bytes:
+    """In alphabetical order, as the jar has them."""
     out = struct.pack(">i", len(plugins))
-    for category, entries in plugins.items():
+    for category, entries in sorted(plugins.items()):
         out += _text(category) + struct.pack(">i", len(entries))
-        for key, (class_name, name, printable, defer) in entries.items():
+        for key, (class_name, name, printable, defer) in sorted(entries.items()):
             out += _text(key) + _text(class_name) + _text(name) + struct.pack(">??", printable, defer)
     return out
 
@@ -131,4 +132,4 @@ def test_list_that_cannot_be_read_is_left_out(rule_runner: RuleRunner, caplog, p
     assert b"properties" in listed
     assert b"lost" not in listed
     [warning] = [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
-    assert f"`{_PATH}`, and {'an earlier' if position == 0 else 'a later'} one cannot be read" in warning
+    assert f"`{_PATH}`, and the one in __jars/com.example_plugins{position}_1.0.jar cannot be read" in warning

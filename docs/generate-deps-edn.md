@@ -83,7 +83,7 @@ do not the file cannot say so. Measured with the Clojure CLI 1.12.0.1530, compar
 | Resolve | JARs in the lockfile | `clojure -Spath` |
 |---------|----------------------|------------------|
 | This repository's `java17` (Clojure, cheshire, Guava, JUnit) | 17 | the same 17 |
-| tools.build 0.10.11 and everything it brings | 65 | 65, one at another version (`plexus-utils` 3.4.1 for 3.3.1) |
+| `io.github.clojure:tools.build` 0.10.11 and everything it brings | 65 | 65, one at another version (`plexus-utils` 3.4.1 for 3.3.1) |
 
 To check your own, at the root of the repository, with the lockfile of your resolve in place
 of `locks/jvm/java17.lock.jsonc` (the last line prints what differs, and nothing if nothing

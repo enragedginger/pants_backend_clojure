@@ -123,7 +123,8 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
     - `a/b/Generated.class` is the `:gen-class :name` of `gen.under`, a kept namespace, and stays.
       So does `a/b/IGenerated.class`, from a `gen-interface` further down that file, past a
       `::alias/keyword` that a reader without the file's aliases would stop at.
-    - `elsewhere/Named.class` is the `:gen-class :name` of `a.b` itself, and goes.
+    - `elsewhere/Named.class` is the `:gen-class :name` of `a.b` itself, and goes. So does
+      `elsewhere/INested.class`, which a form inside another makes.
     - `a/b/extra__init.class` is a file `a.b` brings in with `load`. Nothing else uses it, so it
       is left out with `a.b`, and its loader class goes although no namespace is named `a.b.extra`.
     """
@@ -150,6 +151,7 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
                 (defrecord Rec [x])
                 (defn f [] 1)
                 (defn -main [& args] nil)
+                (do (gen-interface :name elsewhere.INested :methods [[go [] void]]))
                 (load "b/extra")
                 """
             ),
@@ -203,6 +205,7 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
         "a/b/extra.clj",
         "a/b/extra__init.class",
         "elsewhere/Named.class",
+        "elsewhere/INested.class",
     }
     assert not (left_out & entries), sorted(left_out & entries)
     assert sorted(entry for entry in entries if entry.startswith(("a/b$", "a/b/Rec"))) == []

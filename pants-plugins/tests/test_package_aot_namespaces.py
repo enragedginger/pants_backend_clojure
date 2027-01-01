@@ -142,8 +142,6 @@ def test_namespaces_that_are_compiled(rule_runner: RuleRunner, aot_namespaces: l
     entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _ADDRESS))
 
     assert _compiled(entries) == _REQUIRED | compiled
-    # Nothing is left of the namespace that had the others compiled.
-    assert not [entry for entry in entries if "aot" in entry and entry.startswith("pants")]
 
 
 @pytest.mark.parametrize(("direct_linking", "reproducible"), [(False, False), (True, False), (True, True)])
@@ -164,7 +162,7 @@ def test_jar_with_more_namespaces_compiled_runs(rule_runner: RuleRunner, caplog,
         for path in ("my_app/handlers/squares", "some_lib/plugin"):
             assert jar.getinfo(f"{path}__init.class").date_time > jar.getinfo(f"{path}.clj").date_time
     assert {"my_app/handlers/squares", "some_lib/plugin"} <= _compiled(built_jar_entries(rule_runner, built))
-    [output] = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Output of the tools.build process")]
+    [output] = [record.getMessage() for record in caplog.records if record.getMessage().startswith("Output of the build of the jar")]
     assert output.count("LOADED shapes") == 1
     result = run_built_jar(rule_runner, built, ["my_app.core", "my-app.handlers.squares", "some-lib.plugin"])
     assert result.exit_code == 0, result.stderr.decode()
@@ -178,16 +176,16 @@ def test_jar_with_more_namespaces_compiled_runs(rule_runner: RuleRunner, caplog,
             'aot_namespaces=["my-app.nothing.**"]',
             "`my-app.nothing.**` in the `aot_namespaces` field of src/my_app:jar matches no namespace",
         ),
-        ('aot_namespaces=["my-app.missing", "some-lib.missing"]', "names `my-app.missing`, `some-lib.missing`, and neither the code nor"),
-        ('aot_namespaces=["some_lib.plugin"]', "names `some_lib.plugin`, and the file that has it declares another namespace"),
-        ('aot_namespaces=["some-lib.plugin"], provided=PLUGIN', "`some-lib.plugin`, which the `provided` field leaves out of the jar"),
+        ('aot_namespaces=["my-app.missing", "some-lib.missing"]', "names `my-app.missing`, `some-lib.missing`. Neither the code nor"),
+        ('aot_namespaces=["some_lib.plugin"]', "names `some_lib.plugin`. The file that has it declares another namespace"),
+        ('aot_namespaces=["some-lib.plugin"], provided=PLUGIN', "names `some-lib.plugin`. The `provided` field leaves that out of the jar"),
         (
             'aot_namespaces=["my-app.handlers.dev-tools"], provided=[":dev"]',
-            "is a namespace that the `provided` field leaves out of the jar",
+            "names `my-app.handlers.dev-tools`. The `provided` field leaves that out of the jar",
         ),
         (
             'aot_namespaces=["my-app.handlers.dev-tools.**"], provided=[":dev"]',
-            "It does match some that the `provided` field leaves out",
+            "What the `provided` field leaves out is not in the jar",
         ),
     ],
 )
@@ -256,7 +254,7 @@ def test_namespace_that_is_loaded_before_the_compile(rule_runner: RuleRunner) ->
         dependencies='":app", ":dev", "src:user"',
     )
 
-    assert "`my-app.handlers`, for which the compile wrote no classes" in _error(rule_runner)
+    assert "names `my-app.handlers`. The compile wrote no classes for that" in _error(rule_runner)
 
 
 def test_source_only_jar(rule_runner: RuleRunner, caplog) -> None:

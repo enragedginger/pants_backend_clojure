@@ -45,7 +45,8 @@ from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
-from pants_backend_clojure import first_party_namespaces, provided_dependencies, tools_build_uberjar
+from pants_backend_clojure import deploy_jar, first_party_namespaces, provided_dependencies
+from pants_backend_clojure.deploy_jar import ClojureJarRequest, build_clojure_jar
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
 from pants_backend_clojure.provided_dependencies import (
     ProvidedDependencies,
@@ -59,10 +60,6 @@ from pants_backend_clojure.target_types import (
     ClojureManifestField,
     ClojureProvidedDependenciesField,
     ClojureSourceField,
-)
-from pants_backend_clojure.tools_build_uberjar import (
-    ToolsBuildUberjarRequest,
-    build_uberjar_with_tools_build,
 )
 from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
 
@@ -102,14 +99,17 @@ class ClojureDeployJarFieldSet(PackageFieldSet, RunFieldSet):
 # These helpers must stay above the rule that awaits them. Pants reads a rule's awaited calls
 # when the rule is declared; a helper defined further down is not there yet, and is then taken
 # for a rule of its own that nothing provides ("No source of dependency ...").
-async def _third_party_jars(classpath: Classpath) -> frozenset[str]:
-    """The file names of the JARs that the lockfile of a classpath's resolve pins: the third-party ones.
+async def _third_party_jars(classpath: Classpath) -> tuple[frozenset[str], frozenset[str]]:
+    """The file names of the JARs that the lockfile of a classpath's resolve pins: the third-party ones. And those of
+    them that are Clojure itself, if the resolve has it.
 
     Every other JAR on the classpath was built from targets of this repository (resources,
     compiled Java and so on).
     """
     lockfile = await get_coursier_lockfile_for_resolve(classpath.resolve)
-    return frozenset(entry.file_name for entry in lockfile.entries)
+    of_clojure = {entry.coord.artifact: entry.file_name for entry in lockfile.entries if entry.coord.group == "org.clojure"}
+    clojure = {of_clojure[name] for name in ("clojure", "spec.alpha", "core.specs.alpha") if name in of_clojure}
+    return frozenset(entry.file_name for entry in lockfile.entries), frozenset(clojure if "clojure" in of_clojure else ())
 
 
 async def _classpath_of(addresses: Iterable[Address], targets_in_order: Iterable[Address]) -> tuple[Classpath, CoarsenedTargets]:
@@ -260,12 +260,11 @@ def _left_out_jars(
     return frozenset(left_out), tuple(compiled_together)
 
 
-def _namespaces_to_compile(field_set: ClojureDeployJarFieldSet, kept: Collection[str], provided: Collection[str]) -> tuple[str, ...]:
+def _namespaces_to_compile(field_set: ClojureDeployJarFieldSet, kept: Collection[str]) -> tuple[str, ...]:
     """The namespaces that `aot_namespaces` names, but for the main one.
 
-    `kept` and `provided` are the first-party namespaces that the jar contains and those that it
-    leaves out. A pattern is about the first. A plain name can be any, a library's too: whether
-    there is such a namespace, the build finds out.
+    `kept` are the first-party namespaces that the jar contains, which a pattern is about. A plain
+    name can be any, a library's too: whether the jar can have it, the build finds out.
 
     `my_app.core` in the field is the `my-app.core` that a file declares: `require` finds the same
     file for both, but does not know that they are one, and would load it a second time.
@@ -282,25 +281,13 @@ def _namespaces_to_compile(field_set: ClojureDeployJarFieldSet, kept: Collection
         if entry.startswith("!"):
             continue
         matching = {namespace for namespace in kept if matches(namespace, entry)}
-        left_out = sorted(namespace for namespace in provided if matches(namespace, entry))
-        if matching:
-            selected |= matching
-        elif entry.endswith(".**"):
+        if not matching and entry.endswith(".**"):
             raise ValueError(
-                f"`{entry}` in {field} matches no namespace of the `clojure_source` targets in the jar. "
-                + (
-                    "It does match some that the `provided` field leaves out."
-                    if left_out
-                    else "Pants infers no dependency from that field: put the code in `dependencies`, if `main` does not lead to it. "
-                    "A namespace of a library, or in a `resources` target, has to be named in full."
-                )
+                f"`{entry}` in {field} matches no namespace of the `clojure_source` targets in the jar. Pants infers no "
+                "dependency from that field: put the code in `dependencies`, if `main` does not lead to it. What the `provided` "
+                "field leaves out is not in the jar. A namespace of a library, or in a `resources` target, has to be named in full."
             )
-        elif left_out:
-            raise ValueError(
-                f"`{entry}` in {field} is a namespace that the `provided` field leaves out of the jar. Take it out of one of the two."
-            )
-        else:
-            selected.add(entry)
+        selected |= matching or {entry}
     for entry in entries:
         if entry.startswith("!"):
             taken_out = {namespace for namespace in selected if matches(namespace, entry[1:])}
@@ -360,6 +347,7 @@ class _DeployJarClasspaths:
     compile: Classpath  # Every target of the deploy jar, provided or not. The runtime one again when nothing is compiled.
     runtime: Classpath  # The targets the jar keeps. What they depend on is on it too, provided or not.
     third_party_jars: frozenset[str]
+    clojure_jars: frozenset[str]
     left_out_jars: frozenset[str]
 
 
@@ -381,7 +369,7 @@ async def _deploy_jar_classpaths(
     runtime_classpath, runtime_roots = await _classpath_of(kept, targets_in_order)
     compile_classpath = (await _classpath_of(all_addresses, targets_in_order))[0] if aot else runtime_classpath
 
-    third_party_jars, entries = await concurrently(
+    (third_party_jars, clojure_jars), entries = await concurrently(
         _third_party_jars(runtime_classpath),
         _classpath_entries(runtime_roots, runtime_classpath, factory),
     )
@@ -397,16 +385,13 @@ async def _deploy_jar_classpaths(
         compile=compile_classpath,
         runtime=runtime_classpath,
         third_party_jars=third_party_jars,
+        clojure_jars=clojure_jars,
         left_out_jars=left_out_jars,
     )
 
 
 async def _built_package(jar_digest: Digest, output_filename: str) -> BuiltPackage:
-    """The jar tools.build wrote, at the path the target asks for.
-
-    tools.build wrote it under its final name; here it is moved into its directory, which is a
-    matter of digests and does not bring the jar's bytes into this process.
-    """
+    """The jar, which has its final name already, at the path the target asks for."""
     directory = os.path.dirname(output_filename)
     if directory:
         jar_digest = await add_prefix(AddPrefix(jar_digest, directory))
@@ -422,12 +407,12 @@ async def package_clojure_deploy_jar(
     jvm: JvmSubsystem,
     classpath_entry_request_factory: ClasspathEntryRequestFactory,
 ) -> BuiltPackage:
-    """Package a Clojure application into an executable JAR, with tools.build.
+    """Package a Clojure application into an executable JAR.
 
     With `main="clojure.main"` the jar is source-only: it has the sources and the dependencies, and
     nothing is compiled. Otherwise the main namespace is compiled first, with all that it requires.
-    Either way, tools.build merges what several JARs have a file for (META-INF/services,
-    data_readers, notices) and drops what must not be carried over (signatures).
+    Either way, what several JARs have a file for is merged (META-INF/services, data_readers,
+    notices), and what must not be carried over is dropped (signatures).
     """
     main_namespace = field_set.main.value
     # `main` is a required field, so Pants has refused a target without it before this runs.
@@ -493,13 +478,11 @@ async def package_clojure_deploy_jar(
                 f"  2. Check file contains (ns {main_namespace}) declaration\n"
                 f"  3. Ensure the namespace follows Clojure naming conventions\n"
             )
-        aot_namespaces = _namespaces_to_compile(
-            field_set, kept=kept_sources.loadable_namespaces(), provided=provided_sources.loadable_namespaces()
-        )
+        aot_namespaces = _namespaces_to_compile(field_set, kept_sources.loadable_namespaces())
 
     output_filename = field_set.output_path.value_or_default(file_ending="jar")
-    jar = await build_uberjar_with_tools_build(
-        ToolsBuildUberjarRequest(
+    jar = await build_clojure_jar(
+        ClojureJarRequest(
             main_namespace=main_namespace,
             aot=compiles,
             aot_namespaces=aot_namespaces,
@@ -511,6 +494,7 @@ async def package_clojure_deploy_jar(
             jar_name=os.path.basename(output_filename),
             jdk=field_set.jdk,
             third_party_jars=classpaths.third_party_jars,
+            clojure_jars=classpaths.clojure_jars,
             left_out_jars=classpaths.left_out_jars,
             reproducible=jvm.reproducible_jars,
             manifest=tuple((field_set.manifest.value or {}).items()),
@@ -523,8 +507,8 @@ async def package_clojure_deploy_jar(
 def rules():
     return [
         *collect_rules(),
+        *deploy_jar.rules(),
         *first_party_namespaces.rules(),
         *provided_dependencies.rules(),
-        *tools_build_uberjar.rules(),
         UnionRule(PackageFieldSet, ClojureDeployJarFieldSet),
     ]

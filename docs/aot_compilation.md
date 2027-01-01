@@ -4,8 +4,6 @@ This document explains how AOT (Ahead-of-Time) compilation works in the `clojure
 
 ## Overview
 
-When you create a `clojure_deploy_jar`, the plugin delegates AOT compilation and uberjar packaging to **tools.build**, the official Clojure build tool. This provides reliable, battle-tested handling of all AOT compilation complexities.
-
 The main namespace is AOT compiled along with all namespaces it transitively requires, and with those you name in [`aot_namespaces`](#compiling-more-than-main-requires), producing an executable JAR that starts quickly without runtime compilation.
 
 ## Basic Usage
@@ -190,8 +188,7 @@ pants run path/to:my-app-source-only -- -m my.actual.namespace
 - Slower startup (10-30+ seconds for compilation at runtime)
 - Must remember the `-m namespace` invocation
 
-A source-only JAR is put together by the same tools.build step as a compiled one, without the
-compile. So what several dependencies have a file for is merged in the same way: service
+A source-only JAR is put together in the same way as a compiled one, without the compile. So what several dependencies have a file for is merged in the same way: service
 registrations under `META-INF/services`, `data_readers.clj`, notices and licence files. Classes
 for newer JVMs under `META-INF/versions` are kept and the manifest is marked `Multi-Release`.
 `provided` leaves things out by the same rule in both modes, and the order of precedence
@@ -223,8 +220,8 @@ clojure_deploy_jar(
   `provided` leaves it out.
 
 The namespaces are loaded in order to compile them, after `main`. A large list takes time:
-`[clojure-tools-build].timeout` is 600 seconds unless you change it, and
-`[clojure-tools-build].compile_jvm_options` is where to give the compiler more memory.
+`[clojure-package].timeout` is 600 seconds unless you change it, and `[clojure-package].jvm_options` is
+where to give the compiler more memory.
 
 ## Manifest Attributes
 
@@ -280,17 +277,12 @@ Some files are not chosen between but merged, in the same order:
 - Lists of Log4j 2 plugins (`Log4j2Plugins.dat`) are merged, so that Log4j finds the layouts and
   appenders of every library. A plugin that two of them list is the first one's.
 - `NOTICE`, `COPYRIGHT` and `LICENSE` files, at the root or under `META-INF`, named with no
-  extension or with `.txt` or `.md`, are appended to one another unless the text is the same
-  apart from case. With any other extension the first copy is kept, like any other file.
+  extension or with `.txt` or `.md`, are appended to one another unless the text is the same. With any other extension the first copy is kept, like any other file.
 
-The licence and notice files of your dependencies are therefore all in the JAR. One case needs
-a change of name. Some libraries have a file `META-INF/LICENSE` and others a directory
-`META-INF/license/`, and a JAR is assembled by unpacking, which cannot hold both on a file
-system that takes those for the same name (macOS, Windows). The directory's files go in as
-they are; the text of the file goes in as `META-INF/LICENSE.txt`, appended to any file of that
-name. The same is done where two libraries name the file differently only in the case of its
-letters (`META-INF/LICENSE` and `META-INF/license`). It is done on every platform, so these
-files come out the same wherever the JAR is built.
+The licence and notice files of your dependencies are therefore all in the JAR, under the names that they
+have. Some libraries have a file `META-INF/LICENSE` and others a directory `META-INF/license/`. Java has no
+trouble with that, but where a file system takes the two for one name (macOS, Windows), the JAR cannot be
+unpacked as a whole.
 
 The compile uses the same order, so the copy of a namespace that gets compiled is the copy
 that the JAR would load.
@@ -298,24 +290,23 @@ that the JAR would load.
 ## Reproducible JARs
 
 Building the same inputs twice gives JARs with the same files in them, but not the same bytes:
-the entries for your own files, for directories and for the manifest carry the time of the
-build, and the entries are in the order the file system lists them.
+the entries carry the time of the build.
 
-Set `[jvm].reproducible_jars`, as for Pants' own `deploy_jar`, and the JAR is written once more:
+Set `[jvm].reproducible_jars`, as for Pants' own `deploy_jar`, and they all have one fixed time (1 January
+2000, midnight):
 
 ```toml
 [jvm]
 reproducible_jars = true
 ```
 
-Pants does this with a tool of its own, on the JDK that `[jvm].tool_jdk` names. That has to be 17 or
-older, such as the default: on a newer one the build can hang.
+Pants then also rewrites the JARs that it builds from `resources` and Java code, with a tool of its own, on
+the JDK that `[jvm].tool_jdk` names. That has to be 17 or older, such as the default: on a newer one the
+build can hang.
 
-Two builds of the same inputs then have the same entries in the same order, with the same times. After
-the manifest, the entries are sorted, and they have one fixed time (1 January 2000, midnight). Only the class of a
-namespace is two seconds later where it is the one to load. Clojure goes by these times: it loads the
-class if that is newer than the source beside it, and otherwise compiles the source. The extra pass
-over the JAR takes a little time, and Pants leaves the option off by default.
+With or without the option, the entries are sorted after the manifest, and the class of a namespace is two
+seconds later where it is the one to load. Clojure goes by these times: it loads the class if that is newer
+than the source beside it, and otherwise compiles the source.
 
 A source-only JAR is then the same byte for byte. A compiled one can still differ in the content of some
 classes, also with the same JDK: Clojure's compiler does not always write the fields and methods of a
@@ -327,61 +318,19 @@ options sets `-Duser.timezone`. Macros and other code that runs during the compi
 
 ## How It Works
 
-### tools.build Integration
+1. Pants resolves the dependencies, with Coursier.
+2. It starts one JVM with the application's classpath: your sources and all JARs, those of `provided`
+   too. So the application is compiled with its own version of Clojure.
+3. In that JVM, a script of the plugin (`scripts/pants_deploy_jar/`) compiles the main namespace, and then those
+   of `aot_namespaces`. Clojure compiles what they require. The classes of provided namespaces are kept
+   apart.
+4. The same script writes the JAR: the classes, your sources and the JARs, without what is provided.
 
-The plugin uses Clojure's official **tools.build** library to handle AOT compilation and uberjar creation. This approach:
-
-1. **Delegates complexity**: tools.build handles all the intricacies of AOT compilation
-2. **Uses Pants-resolved classpaths**: Dependencies are resolved by Pants/Coursier, not tools.deps
-3. **Maintains classpath isolation**: tools.build runs in its own JVM, separate from application compilation
-
-### The Process
-
-1. **Pants resolves dependencies** using Coursier
-2. **tools.build compiles** your main namespace, and those of `aot_namespaces` (Clojure transitively compiles required namespaces)
-3. **tools.build packages** the uberjar with compiled classes and dependency JARs
-
-```
-┌─────────────────────────────────────────────────────────────────────┐
-│                     JVM Process (started by Pants)                  │
-│  Classpath: tools.build + Clojure + tools.deps + tools.namespace   │
-│                                                                     │
-│  ┌─────────────────────────────────────────────────────────────┐   │
-│  │  The build script (`scripts/deploy_jar/` in the plugin)      │   │
-│  │                                                              │   │
-│  │  (b/compile-clj {:basis compile-basis ...})                  │   │
-│  │        │                                                     │   │
-│  │        ▼  forks new JVM                                      │   │
-│  │  ┌──────────────────────────────────────────────────────┐   │   │
-│  │  │  Compilation subprocess                               │   │   │
-│  │  │  Classpath: src/ + compile-libs/*.jar                 │   │   │
-│  │  │  (includes provided deps for type resolution)         │   │   │
-│  │  └──────────────────────────────────────────────────────┘   │   │
-│  │                                                              │   │
-│  │  (b/uber {:basis uber-basis ...})                            │   │
-│  │        │                                                     │   │
-│  │        ▼  reads the JARs Pants named, in Pants' order        │   │
-│  │  ┌──────────────────────────────────────────────────────┐   │   │
-│  │  │  Packages: classes/ + uber-libs/*.jar → app.jar       │   │   │
-│  │  │  (excludes provided deps from final JAR)              │   │   │
-│  │  └──────────────────────────────────────────────────────┘   │   │
-│  └─────────────────────────────────────────────────────────────┘   │
-└─────────────────────────────────────────────────────────────────────┘
-```
-
-### Classpath Isolation
-
-tools.build maintains strict classpath isolation:
-
-- **tools.build classpath**: Contains tools.build, Clojure, tools.deps, etc.
-- **Compile classpath**: Your sources + ALL dependencies (including provided)
-- **Uber classpath**: Your sources + runtime dependencies (excluding provided)
-
-When `b/compile-clj` runs, it forks a NEW JVM with only the application's classpath. This ensures your application is compiled with its own Clojure version, not the tools.build's version.
+For a source-only JAR, step 3 is left out, and none of your code is loaded.
 
 ## Macro-Generated Classes
 
-tools.build correctly handles macro-generated classes. When macros like `defrecord`, `deftype`, or library-specific macros (Specter's `declarepath`, core.async's `go`) generate classes, they are properly included in the final JAR.
+The classes that macros generate go into the JAR too. When macros like `defrecord`, `deftype`, or library-specific macros (Specter's `declarepath`, core.async's `go`) generate classes, each is in the JAR, wherever its name puts it.
 
 ### Libraries with this pattern
 
@@ -399,7 +348,7 @@ java.lang.IllegalArgumentException: No implementation of method: :foo of protoco
 #'some.lib/Protocol found for class: some.lib.SomeRecord
 ```
 
-This typically indicates a protocol/class identity mismatch. The tools.build integration should handle most cases correctly. If you still see this error:
+This typically indicates a protocol/class identity mismatch. If you see it:
 
 1. Ensure you're using the latest version of pants-backend-clojure
 2. Check if the library has any special packaging requirements
@@ -429,14 +378,12 @@ To see packaging details, run Pants with debug logging:
 pants --level=debug package //path/to:my_deploy_jar
 ```
 
-The output of the tools.build process is then logged: what was compiled, how many JARs went in,
-which class files of provided namespaces were left out, and the `Main-Class`.
+What the compiled code printed as it was loaded is then logged.
 
 ### A Build That Fails to Compile, or Never Finishes
 
-When the compile fails, the message ends with the compiler's error and a line such as
-`working dir preserved: __tmp/compile-clj1234`. That directory is inside the sandbox Pants ran
-the build in, which is removed afterwards. To look at it, keep the sandbox:
+When the compile fails, the message ends with the compiler's error. To look at the files of the
+build, keep its sandbox:
 
 ```bash
 pants --keep-sandboxes=on_failure package //path/to:my_deploy_jar
@@ -448,7 +395,7 @@ so a build is stopped after ten minutes. Move such a form into a function that `
 For an application that is simply large, raise the limit:
 
 ```toml
-[clojure-tools-build]
+[clojure-package]
 timeout = 1800  # seconds; the default is 600
 ```
 
@@ -480,4 +427,3 @@ If you were using the old `aot` field, here's how to migrate:
 
 - [Clojure - Ahead-of-time Compilation](https://clojure.org/reference/compilation)
 - [Direct Linking in Clojure](https://clojure.org/reference/compilation#directlinking)
-- [tools.build documentation](https://clojure.org/guides/tools_build)
