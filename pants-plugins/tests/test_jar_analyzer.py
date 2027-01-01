@@ -5,12 +5,6 @@ from __future__ import annotations
 import pytest
 from pants_backend_clojure.utils.jar_analyzer import namespace_for_jar_entry, namespaces_for_jar_entries
 
-
-def namespaces_in(entries: dict[str, str] | list[str]) -> tuple[str, ...]:
-    """The namespaces of a jar with these entries. Given as path -> content, the content is ignored."""
-    return namespaces_for_jar_entries(list(entries))
-
-
 # ===== Which entries provide a namespace =====
 
 
@@ -74,52 +68,8 @@ def test_nested_project_or_data_readers_file_is_a_namespace() -> None:
 # ===== Whole jars =====
 
 
-def test_source_jar() -> None:
-    assert namespaces_in(
-        {
-            "clojure/tools/logging.clj": "(ns clojure.tools.logging)",
-            "clojure/tools/logging/impl.clj": "(ns clojure.tools.logging.impl)",
-            "META-INF/MANIFEST.MF": "Manifest-Version: 1.0\n",
-        }
-    ) == ("clojure.tools.logging", "clojure.tools.logging.impl")
-
-
-def test_ns_form_with_metadata_before_the_name() -> None:
-    """The clojure-contrib style, which a search of the source text for `(ns name` misses.
-
-    The text of an entry is not looked at any more, so this and the next two tests give the
-    content only to show what a real jar would hold there.
-    """
-    source = (
-        '(ns ^{:author "Stuart Sierra"\n      :doc "JavaScript Object Notation (JSON) parser/generator."}\n'
-        "  clojure.data.json\n  (:refer-clojure :exclude (read)))\n"
-    )
-
-    assert namespaces_in({"clojure/data/json.clj": source}) == ("clojure.data.json",)
-
-
-def test_ns_form_inside_a_docstring_is_not_a_namespace() -> None:
-    """clojure.core's own docstrings hold examples such as `(ns foo.bar ...)`.
-
-    Its real `ns` form has metadata before the name, so a search of the text for `(ns name`
-    skipped it and found the example instead.
-    """
-    source = (
-        '(ns ^{:doc "The core Clojure language."\n       :author "Rich Hickey"}\n  clojure.core)\n\n'
-        '(defmacro ns\n  "Sets *ns* to the namespace named by name. For example:\n\n(ns foo.bar\n  (:require [clojure.string]))\n"\n'
-        "  [name & references])\n"
-    )
-
-    assert namespaces_in({"clojure/core.clj": source}) == ("clojure.core",)
-
-
-def test_namespace_declared_at_another_path_is_not_provided() -> None:
-    """What a file declares does not matter; `require` loads by path."""
-    assert namespaces_in({"clj-kondo.exports/lib/hooks/core.clj": "(ns hooks.core)", "lib/core.clj": "(ns lib.core)"}) == ("lib.core",)
-
-
 def test_aot_only_jar() -> None:
-    assert namespaces_in(
+    assert namespaces_for_jar_entries(
         [
             "my_app/core__init.class",
             "my_app/core$main.class",
@@ -131,29 +81,18 @@ def test_aot_only_jar() -> None:
 
 
 def test_source_and_aot_classes_of_one_namespace_count_once() -> None:
-    assert namespaces_in(["lib/core.clj", "lib/core.cljc", "lib/core__init.class", "lib/aot_only__init.class", "lib/src_only.clj"]) == (
+    assert namespaces_for_jar_entries(
+        ["lib/core.clj", "lib/core.cljc", "lib/core__init.class", "lib/aot_only__init.class", "lib/src_only.clj"]
+    ) == (
         "lib.aot_only",
         "lib.core",
         "lib.src_only",
     )
 
 
-def test_root_level_files_that_are_not_namespaces() -> None:
-    assert namespaces_in(
-        {
-            "project.clj": '(defproject medley "1.4.0")',
-            "data_readers.clj": "{foo/bar my.ns/reader}",
-            "data_readers.cljc": "{}",
-            "META-INF/leiningen/medley/medley/project.clj": '(defproject medley "1.4.0")',
-            "medley/core.cljc": "(ns medley.core)",
-            "potemkin.clj": "(ns potemkin)",
-        }
-    ) == ("medley.core", "potemkin")
-
-
 def test_jar_without_clojure() -> None:
-    assert namespaces_in(["com/example/Main.class", "META-INF/MANIFEST.MF", "application.properties"]) == ()
+    assert namespaces_for_jar_entries(["com/example/Main.class", "META-INF/MANIFEST.MF", "application.properties"]) == ()
 
 
 def test_empty_jar() -> None:
-    assert namespaces_in([]) == ()
+    assert namespaces_for_jar_entries([]) == ()

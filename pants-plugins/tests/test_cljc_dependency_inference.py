@@ -2,6 +2,7 @@
 
 A `.cljc` file is read by Clojure and by ClojureScript, and may require different namespaces
 for each. This backend builds for the JVM, so only what Clojure reads becomes a dependency.
+What is read from each form of such a file is tested in test_namespace_analysis.py.
 """
 
 from __future__ import annotations
@@ -79,80 +80,5 @@ def test_cljs_branch_of_a_require_is_not_a_dependency(rule_runner: RuleRunner, c
 
     assert inferred == InferredDependencies(
         [Address("3rdparty/jvm", target_name="jvm-lib"), Address("src", target_name="jvm_impl"), Address("src", target_name="shared")]
-    )
-    assert _warnings(caplog) == []
-
-
-def test_cljs_only_requires_infer_nothing(rule_runner: RuleRunner, caplog) -> None:
-    """A file whose requires are all for ClojureScript has no dependencies on the JVM."""
-    rule_runner.write_files(
-        {
-            **_ARTIFACTS,
-            "src/BUILD": _source("ui", "my/ui.cljc") + _source("macros", "my/macros.clj") + _source("js_impl", "my/js_impl.cljc"),
-            "src/my/macros.clj": "(ns my.macros)\n",
-            "src/my/js_impl.cljc": "(ns my.js-impl)\n",
-            "src/my/ui.cljc": (
-                "(ns my.ui\n"
-                "  #?(:cljs (:require [my.js-impl :as impl] [cljs.lib.core :as lib]))\n"
-                "  #?(:cljs (:require-macros [my.macros :as macros]))\n"
-                "  #?(:cljs (:import [goog.date DateTime])))\n"
-            ),
-        }
-    )
-
-    assert _infer(rule_runner, "ui") == InferredDependencies([])
-    assert _warnings(caplog) == []
-
-
-def test_namespace_that_requires_its_own_macros_has_no_dependency(rule_runner: RuleRunner, caplog) -> None:
-    """`(ns my.macros #?(:cljs (:require-macros [my.macros])))`, the usual way to ship macros.
-
-    A file is never a dependency of itself, whatever it requires, so this inferred nothing
-    before as well. It is here to pin the pattern down.
-    """
-    rule_runner.write_files(
-        {
-            **_ARTIFACTS,
-            "src/BUILD": _source("macros", "my/macros.cljc"),
-            "src/my/macros.cljc": "(ns my.macros #?(:cljs (:require-macros [my.macros])))\n(defmacro twice [x] `(do ~x ~x))\n",
-        }
-    )
-
-    assert _infer(rule_runner, "macros") == InferredDependencies([])
-    assert _warnings(caplog) == []
-
-
-def test_requiring_own_macros_does_not_depend_on_the_clj_file_of_the_same_name(rule_runner: RuleRunner, caplog) -> None:
-    """The macros in `my/macros.clj`, the functions in `my/macros.cljc`: another common layout.
-
-    The ClojureScript self-require used to be read as a JVM require of `my.macros`, which made the
-    `.cljc` file depend on the `.clj` one.
-    """
-    rule_runner.write_files(
-        {
-            **_ARTIFACTS,
-            "src/BUILD": _source("macros_cljc", "my/macros.cljc") + _source("macros_clj", "my/macros.clj"),
-            "src/my/macros.clj": "(ns my.macros)\n(defmacro twice [x] `(do ~x ~x))\n",
-            "src/my/macros.cljc": "(ns my.macros #?(:cljs (:require-macros [my.macros])))\n",
-        }
-    )
-
-    assert _infer(rule_runner, "macros_cljc") == InferredDependencies([])
-    assert _warnings(caplog) == []
-
-
-def test_unconditional_require_in_cljc_is_inferred_once(rule_runner: RuleRunner, caplog) -> None:
-    """A require outside any reader conditional is read for both languages, and is one dependency."""
-    rule_runner.write_files(
-        {
-            **_ARTIFACTS,
-            "src/BUILD": _source("app", "my/app.cljc") + _source("shared", "my/shared.cljc"),
-            "src/my/shared.cljc": "(ns my.shared)\n",
-            "src/my/app.cljc": "(ns my.app (:require [my.shared :as shared] [jvm.lib.core :as lib]))\n",
-        }
-    )
-
-    assert _infer(rule_runner, "app") == InferredDependencies(
-        [Address("3rdparty/jvm", target_name="jvm-lib"), Address("src", target_name="shared")]
     )
     assert _warnings(caplog) == []

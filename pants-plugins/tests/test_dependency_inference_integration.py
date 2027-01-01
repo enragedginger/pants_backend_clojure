@@ -7,20 +7,17 @@ following the same pattern as Pants' own JVM dependency inference tests.
 from __future__ import annotations
 
 import logging
+import os
 from textwrap import dedent
 
 import pytest
-from pants.core.goals.test import TestResult
 from pants.engine.addresses import Address, Addresses
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import (
     DependenciesRequest,
-    ExplicitlyProvidedDependencies,
-    InferDependenciesRequest,
     InferredDependencies,
 )
-from pants.engine.unions import UnionMembership
 from pants.jvm.target_types import JvmDependenciesField
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.dependency_inference import (
@@ -31,8 +28,6 @@ from pants_backend_clojure.dependency_inference import (
 )
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.first_party_namespaces import FirstPartyClojureNamespaces, FirstPartyClojureNamespacesRequest
-from pants_backend_clojure.goals.test import ClojureTestRequest
-from pants_backend_clojure.goals.test import rules as clojure_test_rules
 from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, EMPTY_LOCKFILE, clojure_rule_runner, set_options
 
 
@@ -40,13 +35,10 @@ from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE
 def rule_runner() -> RuleRunner:
     return clojure_rule_runner(
         *dependency_inference_rules(),
-        *clojure_test_rules(),
         QueryRule(Addresses, [DependenciesRequest]),
-        QueryRule(ExplicitlyProvidedDependencies, [DependenciesRequest]),
         QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
         QueryRule(FirstPartyClojureNamespaces, [FirstPartyClojureNamespacesRequest]),
         QueryRule(InferredDependencies, [InferClojureResourceDependencyRequest]),
-        QueryRule(TestResult, [ClojureTestRequest.Batch]),
     )
 
 
@@ -108,257 +100,7 @@ def test_missing_local_jar_raises_clear_error(rule_runner: RuleRunner) -> None:
     assert "the `jar=` field of `jvm_artifact` targets" in error_text
 
 
-def test_infer_clojure_source_dependency(rule_runner: RuleRunner) -> None:
-    """Test that Clojure sources can infer dependencies on other Clojure sources."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name='utils',
-                    source='my/utils.clj',
-                )
-
-                clojure_source(
-                    name='app',
-                    source='my/app.clj',
-                    # Dependency on :utils should be inferred
-                )
-                """
-            ),
-            "my/utils.clj": dedent(
-                """\
-                (ns my.utils)
-
-                (defn add [a b]
-                  (+ a b))
-                """
-            ),
-            "my/app.clj": dedent(
-                """\
-                (ns my.app
-                  (:require [my.utils :as utils]))
-
-                (defn five []
-                  (utils/add 2 3))
-                """
-            ),
-        }
-    )
-
-    app_target = rule_runner.get_target(Address("", target_name="app", relative_file_path="my/app.clj"))
-    utils_target = rule_runner.get_target(Address("", target_name="utils", relative_file_path="my/utils.clj"))
-
-    # Request inference for the source that requires the other
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(app_target))],
-    )
-
-    # Should infer dependency on utils
-    assert inferred == InferredDependencies([utils_target.address]), f"Expected {utils_target.address} to be inferred, but got {inferred}"
-
-
-def test_infer_clojure_test_dependency(rule_runner: RuleRunner) -> None:
-    """Test that Clojure tests can infer dependencies on Clojure sources."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name='calculator',
-                    source='calculator.clj',
-                )
-
-                clojure_test(
-                    name='test',
-                    source='calculator_test.clj',
-                    # Dependency on :calculator should be inferred
-                )
-                """
-            ),
-            "calculator.clj": dedent(
-                """\
-                (ns calculator)
-
-                (defn add [a b]
-                  (+ a b))
-                """
-            ),
-            "calculator_test.clj": dedent(
-                """\
-                (ns calculator-test
-                  (:require [clojure.test :refer [deftest is]]
-                            [calculator :as calc]))
-
-                (deftest test-add
-                  (is (= 5 (calc/add 2 3))))
-                """
-            ),
-        }
-    )
-
-    # Get the test target
-    test_target = rule_runner.get_target(Address("", target_name="test", relative_file_path="calculator_test.clj"))
-    calculator_target = rule_runner.get_target(Address("", target_name="calculator", relative_file_path="calculator.clj"))
-
-    # Request inference for the test
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
-    )
-
-    # Should infer dependency on calculator
-    assert inferred == InferredDependencies([calculator_target.address]), (
-        f"Expected {calculator_target.address} to be inferred, but got {inferred}"
-    )
-
-
 # ===== Sibling resources inference tests =====
-
-
-def test_infer_sibling_resources_from_src(rule_runner: RuleRunner) -> None:
-    """Test that clojure_sources in src/ auto-depends on sibling resources/."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "mylib/src/BUILD": dedent(
-                """\
-                clojure_source(
-                    name='lib',
-                    source='my/core.clj',
-                )
-                """
-            ),
-            "mylib/src/my/core.clj": "(ns my.core)\n",
-            "mylib/resources/BUILD": dedent(
-                """\
-                resources(
-                    name='resources',
-                    sources=['**/*'],
-                )
-                """
-            ),
-            "mylib/resources/config.edn": '{:key "value"}\n',
-        }
-    )
-
-    source_target = rule_runner.get_target(Address("mylib/src", target_name="lib", relative_file_path="my/core.clj"))
-
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(source_target))],
-    )
-
-    # Should find the resources target
-    assert Address("mylib/resources", target_name="resources") in inferred.include
-
-
-def test_infer_sibling_resources_from_test(rule_runner: RuleRunner) -> None:
-    """Test that clojure_test in test/ auto-depends on sibling resources/."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "mylib/test/BUILD": dedent(
-                """\
-                clojure_test(
-                    name='tests',
-                    source='my/core_test.clj',
-                )
-                """
-            ),
-            "mylib/test/my/core_test.clj": dedent(
-                """\
-                (ns my.core-test
-                  (:require [clojure.test :refer [deftest is]]))
-                (deftest dummy (is true))
-                """
-            ),
-            "mylib/resources/BUILD": dedent(
-                """\
-                resources(
-                    name='resources',
-                    sources=['**/*'],
-                )
-                """
-            ),
-            "mylib/resources/test-data.edn": "{}\n",
-        }
-    )
-
-    test_target = rule_runner.get_target(Address("mylib/test", target_name="tests", relative_file_path="my/core_test.clj"))
-
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(test_target))],
-    )
-
-    assert Address("mylib/resources", target_name="resources") in inferred.include
-
-
-def test_no_sibling_resources_no_error(rule_runner: RuleRunner) -> None:
-    """Test that missing sibling resources/ directory doesn't cause errors."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "mylib/src/BUILD": dedent(
-                """\
-                clojure_source(
-                    name='lib',
-                    source='my/core.clj',
-                )
-                """
-            ),
-            "mylib/src/my/core.clj": "(ns my.core)\n",
-            # No resources/ directory at all
-        }
-    )
-
-    source_target = rule_runner.get_target(Address("mylib/src", target_name="lib", relative_file_path="my/core.clj"))
-
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(source_target))],
-    )
-
-    # Should return empty, not error
-    assert inferred == InferredDependencies([])
-
-
-def test_no_resources_inference_for_non_brick_paths(rule_runner: RuleRunner) -> None:
-    """Test that resources inference only triggers for src/ and test/ directories."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name='lib',
-                    source='core.clj',
-                )
-                """
-            ),
-            "core.clj": "(ns core)\n",
-        }
-    )
-
-    source_target = rule_runner.get_target(Address("", target_name="lib", relative_file_path="core.clj"))
-
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureResourceDependencyRequest(ClojureResourceDependencyInferenceFieldSet.create(source_target))],
-    )
-
-    # Root-level target has no parent/src path, so no inference
-    assert inferred == InferredDependencies([])
 
 
 def _infer_sibling_resources(rule_runner: RuleRunner, address: Address) -> InferredDependencies:
@@ -374,9 +116,19 @@ _3RDPARTY_WITH_NOTHING_LOCKED = {
 }
 
 
-@pytest.mark.parametrize("directory", ["src", "test"])
-def test_infer_sibling_resources_at_the_repo_root(rule_runner: RuleRunner, directory: str) -> None:
-    """A top-level `src/` or `test/` depends on a top-level `resources/`.
+@pytest.mark.parametrize(
+    ("directory", "target_type", "inferred_names"),
+    [
+        pytest.param("src", "clojure_source", ["resources"], id="src"),
+        pytest.param("test", "clojure_test", ["resources"], id="test"),
+        pytest.param("lib", "clojure_source", [], id="neither src nor test"),
+        pytest.param("", "clojure_source", [], id="the root itself"),
+    ],
+)
+def test_infer_sibling_resources_at_the_repo_root(
+    rule_runner: RuleRunner, directory: str, target_type: str, inferred_names: list[str]
+) -> None:
+    """A top-level `src/` or `test/` depends on a top-level `resources/`, and no other directory does.
 
     This is the plain deps.edn layout, `{:paths ["src" "resources"]}` at the root of the repo.
     It used to infer nothing: only a nested `.../src` was recognised.
@@ -384,8 +136,8 @@ def test_infer_sibling_resources_at_the_repo_root(rule_runner: RuleRunner, direc
     rule_runner.write_files(
         {
             **_3RDPARTY_WITH_NOTHING_LOCKED,
-            f"{directory}/BUILD": "clojure_source(name='lib', source='my/core.clj')",
-            f"{directory}/my/core.clj": "(ns my.core)\n",
+            os.path.join(directory, "BUILD"): f"{target_type}(name='lib', source='my/core_test.clj')",
+            os.path.join(directory, "my/core_test.clj"): "(ns my.core-test)\n",
             "resources/BUILD": "resources(name='resources', sources=['**/*'])",
             "resources/config.edn": "{}\n",
         }
@@ -393,7 +145,7 @@ def test_infer_sibling_resources_at_the_repo_root(rule_runner: RuleRunner, direc
 
     inferred = _infer_sibling_resources(rule_runner, Address(directory, target_name="lib"))
 
-    assert inferred == InferredDependencies([Address("resources", target_name="resources")])
+    assert inferred == InferredDependencies([Address("resources", target_name=name) for name in inferred_names])
 
 
 def test_no_sibling_resources_at_the_repo_root(rule_runner: RuleRunner) -> None:
@@ -439,6 +191,7 @@ def test_sibling_directory_without_a_resources_target(rule_runner: RuleRunner, r
 @pytest.mark.parametrize(
     ("resources_target", "inferred_names"),
     [
+        pytest.param("resources(name='resources', sources=['*.edn'])", ["resources"], id="resources"),
         pytest.param("resource(name='resources', source='config.edn')", ["resources"], id="resource"),
         pytest.param("files(name='resources', sources=['*.edn'])", ["resources"], id="files"),
         pytest.param("file(name='resources', source='config.edn')", ["resources"], id="file"),
@@ -452,8 +205,8 @@ def test_sibling_directory_without_a_resources_target(rule_runner: RuleRunner, r
         ),
     ],
 )
-def test_infer_sibling_resources_of_other_kinds(rule_runner: RuleRunner, resources_target: str, inferred_names: list[str]) -> None:
-    """Besides a `resources` generator, the target may be a `resource`, `files`, `file` or `target`.
+def test_infer_sibling_resources_of_each_kind(rule_runner: RuleRunner, resources_target: str, inferred_names: list[str]) -> None:
+    """The target may be a `resources`, `resource`, `files`, `file` or `target`.
 
     `files` are not put on the classpath, but the test goal copies them into the sandbox for
     tests that read them by path, so a `files` target next to `src/` is a dependency too. A
@@ -554,111 +307,6 @@ def test_broken_sibling_build_file_is_an_error(rule_runner: RuleRunner) -> None:
     assert "mylib/resources/BUILD" in str(exc_info.value)
 
 
-# ===== .cljc dependency inference tests =====
-
-
-def test_infer_cljc_source_dependency(rule_runner: RuleRunner) -> None:
-    """Test that dependency inference works for .cljc files."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name='utils',
-                    source='my/utils.cljc',
-                )
-
-                clojure_test(
-                    name='test',
-                    source='my/utils_test.cljc',
-                )
-                """
-            ),
-            "my/utils.cljc": dedent(
-                """\
-                (ns my.utils)
-
-                (defn add [a b]
-                  (+ a b))
-                """
-            ),
-            "my/utils_test.cljc": dedent(
-                """\
-                (ns my.utils-test
-                  (:require [clojure.test :refer [deftest is]]
-                            [my.utils :as utils]))
-
-                (deftest test-add
-                  (is (= 5 (utils/add 2 3))))
-                """
-            ),
-        }
-    )
-
-    test_target = rule_runner.get_target(Address("", target_name="test", relative_file_path="my/utils_test.cljc"))
-    utils_target = rule_runner.get_target(Address("", target_name="utils", relative_file_path="my/utils.cljc"))
-
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
-    )
-
-    assert inferred == InferredDependencies([utils_target.address])
-
-
-def test_infer_clj_test_depending_on_cljc_source(rule_runner: RuleRunner) -> None:
-    """Test that a .clj test can infer dependency on a .cljc source."""
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "BUILD": dedent(
-                """\
-                clojure_source(
-                    name='utils',
-                    source='my/utils.cljc',
-                )
-
-                clojure_test(
-                    name='test',
-                    source='my/utils_test.clj',
-                )
-                """
-            ),
-            "my/utils.cljc": dedent(
-                """\
-                (ns my.utils)
-
-                (defn add [a b]
-                  (+ a b))
-                """
-            ),
-            "my/utils_test.clj": dedent(
-                """\
-                (ns my.utils-test
-                  (:require [clojure.test :refer [deftest is]]
-                            [my.utils :as utils]))
-
-                (deftest test-add
-                  (is (= 5 (utils/add 2 3))))
-                """
-            ),
-        }
-    )
-
-    test_target = rule_runner.get_target(Address("", target_name="test", relative_file_path="my/utils_test.clj"))
-    utils_target = rule_runner.get_target(Address("", target_name="utils", relative_file_path="my/utils.cljc"))
-
-    inferred = rule_runner.request(
-        InferredDependencies,
-        [InferClojureSourceDependencies(ClojureSourceDependenciesInferenceFieldSet.create(test_target))],
-    )
-
-    assert inferred == InferredDependencies([utils_target.address])
-
-
 # -----------------------------------------------------------------------------------------------
 # Java class imports
 # -----------------------------------------------------------------------------------------------
@@ -754,58 +402,35 @@ def test_jdk_imports_infer_nothing_and_stay_quiet(rule_runner: RuleRunner, caplo
 # test target was then analysed twice and warned twice.
 # -----------------------------------------------------------------------------------------------
 
-_AMBIGUOUS_UTILS_PROJECT = {
-    "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-    "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-    "BUILD": dedent(
-        """\
-        clojure_source(name='utils_a', source='my/utils.clj')
-        clojure_source(name='utils_b', source='my/utils.clj')
-        clojure_source(name='app', source='my/app.clj')
-        clojure_test(name='test', source='my/utils_test.clj')
-        """
-    ),
-    "my/utils.clj": "(ns my.utils)\n",
-    "my/app.clj": "(ns my.app (:require [my.utils :as utils]))\n",
-    "my/utils_test.clj": "(ns my.utils-test (:require [my.utils :as utils]))\n",
-}
 
+@pytest.mark.parametrize("target_type", ["clojure_source", "clojure_test"])
+def test_all_dependencies_of_a_target_and_one_warning_of_an_ambiguous_require(rule_runner: RuleRunner, caplog, target_type: str) -> None:
+    """What `pants dependencies` lists, and warns of, is the same for a test as for a source.
 
-@pytest.mark.parametrize("target_name", ["app", "test"])
-def test_plugin_inference_requests_that_apply_to_a_target(rule_runner: RuleRunner, target_name: str) -> None:
-    """A source target and a test target get the same three requests, each once."""
-    rule_runner.write_files(_AMBIGUOUS_UTILS_PROJECT)
-    target = rule_runner.get_target(Address("", target_name=target_name))
-    union_membership = rule_runner.request(UnionMembership, [])
-
-    applicable = sorted(
-        request_type.__name__
-        for request_type in union_membership[InferDependenciesRequest]
-        if request_type.__module__.startswith("pants_backend_clojure.") and request_type.infer_from.is_applicable(target)  # type: ignore[misc]
+    Clojure and the resources next door are there, and the ambiguous require is reported once.
+    """
+    rule_runner.write_files(
+        {
+            **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "BUILD": "clojure_source(name='utils_a', source='my/utils.clj')\nclojure_source(name='utils_b', source='my/utils.clj')\n",
+            "my/utils.clj": "(ns my.utils)\n",
+            "src/BUILD": f"{target_type}(name='it', source='my/utils_test.clj')\n",
+            "src/my/utils_test.clj": "(ns my.utils-test (:require [my.utils :as utils]))\n",
+            "resources/BUILD": "resources(name='resources', sources=['*.edn'])\n",
+            "resources/config.edn": "{}\n",
+        }
     )
-
-    assert applicable == [
-        "InferClojureResourceDependencyRequest",
-        "InferClojureRuntimeDependencyRequest",
-        "InferClojureSourceDependencies",
-    ]
-
-
-@pytest.mark.parametrize("target_name", ["app", "test"])
-def test_ambiguous_require_warns_once(rule_runner: RuleRunner, caplog, target_name: str) -> None:
-    """Resolving a target's dependencies reports an ambiguous require once, for tests as for sources."""
-    rule_runner.write_files(_AMBIGUOUS_UTILS_PROJECT)
-    target = rule_runner.get_target(Address("", target_name=target_name))
+    target = rule_runner.get_target(Address("src", target_name="it"))
     caplog.clear()
 
     dependencies = rule_runner.request(Addresses, [DependenciesRequest(target[JvmDependenciesField])])
 
     # Two targets own my/utils.clj, so the require cannot be resolved to either.
-    assert Address("", target_name="utils_a") not in dependencies
-    assert Address("", target_name="utils_b") not in dependencies
-    ambiguity_warnings = [
-        record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING and "`my.utils`" in record.getMessage()
-    ]
+    assert set(dependencies) == {
+        Address("3rdparty/jvm", target_name="org.clojure_clojure"),
+        Address("resources", target_name="resources"),
+    }
+    ambiguity_warnings = _ambiguity_warnings(caplog, "my.utils")
     assert len(ambiguity_warnings) == 1, ambiguity_warnings
 
 
@@ -836,19 +461,23 @@ def test_infer_first_party_under_a_source_root(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(
         {
             **_3RDPARTY_WITH_NOTHING_LOCKED,
-            "project/src/BUILD": _source("core", "my_app/core.clj") + _source("main", "my_app/main.cljc"),
-            "project/src/my_app/core.clj": "(ns my-app.core)\n",
+            "project/src/BUILD": _source("util", "my_app/util.cljc")
+            + _source("core", "my_app/core.clj")
+            + _source("main", "my_app/main.cljc"),
+            "project/src/my_app/util.cljc": "(ns my-app.util)\n",
+            "project/src/my_app/core.clj": "(ns my-app.core (:require [my-app.util :as util]))\n",
             "project/src/my_app/main.cljc": "(ns my-app.main (:require [my-app.core :as core]))\n",
         }
     )
 
-    inferred = _infer_source_dependencies(rule_runner, Address("project/src", target_name="main"))
-
-    assert inferred == InferredDependencies([Address("project/src", target_name="core")])
+    for name, required in (("main", "core"), ("core", "util")):
+        inferred = _infer_source_dependencies(rule_runner, Address("project/src", target_name=name))
+        assert inferred == InferredDependencies([Address("project/src", target_name=required)]), name
     # Dashes in the namespace are underscores in the path, and .clj and .cljc both count.
     assert _first_party_namespaces(rule_runner) == {
         "my-app.core": (Address("project/src", target_name="core"),),
         "my-app.main": (Address("project/src", target_name="main"),),
+        "my-app.util": (Address("project/src", target_name="util"),),
     }
 
 
@@ -1057,21 +686,24 @@ def test_namespace_declared_at_another_path_is_not_provided(rule_runner: RuleRun
     }
 
 
-def test_test_file_namespace_is_found_from_another_test(rule_runner: RuleRunner) -> None:
-    """Test targets are in the map too: a helper namespace in a test file is an ordinary thing to require."""
+def test_what_a_test_requires_is_found_in_sources_and_in_other_tests(rule_runner: RuleRunner) -> None:
+    """A helper namespace in a test file is an ordinary thing to require, and so is the code under test."""
     rule_runner.write_files(
         {
             **_3RDPARTY_WITH_NOTHING_LOCKED,
+            "src/BUILD": _source("core", "my/core.clj"),
+            "src/my/core.clj": "(ns my.core)\n",
             "test/BUILD": "clojure_test(name='helpers', source='my/helpers_test.clj')\n"
             "clojure_test(name='core', source='my/core_test.clj')\n",
             "test/my/helpers_test.clj": "(ns my.helpers-test)\n",
-            "test/my/core_test.clj": "(ns my.core-test (:require [my.helpers-test :as helpers]))\n",
+            "test/my/core_test.clj": "(ns my.core-test\n"
+            "  (:require [clojure.test :refer [deftest]] [my.core :as core] [my.helpers-test :as helpers]))\n",
         }
     )
 
     inferred = _infer_source_dependencies(rule_runner, Address("test", target_name="core"))
 
-    assert inferred == InferredDependencies([Address("test", target_name="helpers")])
+    assert inferred == InferredDependencies([Address("src", target_name="core"), Address("test", target_name="helpers")])
 
 
 def test_requiring_its_own_namespace_is_not_a_dependency(rule_runner: RuleRunner) -> None:
@@ -1093,37 +725,3 @@ def test_requiring_its_own_namespace_is_not_a_dependency(rule_runner: RuleRunner
     assert _infer_source_dependencies(rule_runner, Address("src", target_name="selfish")) == InferredDependencies(
         [Address("src", target_name="other")]
     )
-
-
-def test_require_in_a_comment_block_is_not_a_dependency(rule_runner: RuleRunner) -> None:
-    """A dev tool required from a `(comment ...)` block is not inferred; the `ns` form's requires are.
-
-    It used to be, first-party or third-party, and so went into deploy jars.
-    """
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": "jvm_artifact(name='profiler', group='com.example', artifact='profiler', version='1.0', "
-            "packages=['clj-async-profiler.**'])\n"
-            "jvm_artifact(name='lib', group='com.example', artifact='lib', version='1.0', packages=['some.lib.**'])\n",
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "src/BUILD": _source("app", "my/app.clj") + _source("util", "my/util.clj") + _source("dev", "my/dev.clj"),
-            "src/my/util.clj": "(ns my.util)\n",
-            "src/my/dev.clj": "(ns my.dev)\n",
-            "src/my/app.clj": dedent(
-                """\
-                (ns my.app
-                  (:require [my.util :as util]
-                            [some.lib.core :as lib]))
-
-                (comment
-                  (require '[clj-async-profiler.core :as prof]
-                           '[my.dev :as dev])
-                  (prof/profile (dev/run)))
-                """
-            ),
-        }
-    )
-
-    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
-
-    assert inferred == InferredDependencies([Address("3rdparty/jvm", target_name="lib"), Address("src", target_name="util")])

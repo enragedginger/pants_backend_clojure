@@ -21,9 +21,7 @@ from pants_backend_clojure.dependency_inference import ClojureSourceDependencies
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.jar_entries import JarEntries, JarEntriesRequest
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
     CLOJURE_AND_DATA_JSON_3RDPARTY_BUILD,
-    EMPTY_LOCKFILE,
     LOCKFILE_WITH_DATA_JSON,
     clojure_rule_runner,
     local_jar_artifacts,
@@ -93,35 +91,13 @@ def test_infer_third_party_namespace_with_metadata_on_its_ns_form(rule_runner: R
     )
 
 
-def test_packages_field_and_require_meet_across_dashes_and_underscores(rule_runner: RuleRunner) -> None:
-    """A `packages` pattern matches a required namespace whichever of them is written with dashes.
-
-    `my-lib.core` and `my_lib.core` are one namespace to `require`: both are `my_lib/core.clj`.
-    """
-    rule_runner.write_files(
-        {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD
-            + "jvm_artifact(name='dashed', group='com.example', artifact='dashed', version='1.0', packages=['my-lib.**'])\n"
-            + "jvm_artifact(name='underscored', group='com.example', artifact='underscored', version='1.0', packages=['other_lib.**'])\n",
-            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
-            "src/BUILD": _source("app", "my/app.clj"),
-            "src/my/app.clj": "(ns my.app (:require [my_lib.core :as lib] [other-lib.core :as other]))\n",
-        }
-    )
-
-    inferred = _infer_source_dependencies(rule_runner, Address("src", target_name="app"))
-
-    assert inferred == InferredDependencies(
-        [Address("3rdparty/jvm", target_name="dashed"), Address("3rdparty/jvm", target_name="underscored")]
-    )
-
-
 # -----------------------------------------------------------------------------------------------
 # `packages` on a jvm_artifact against what the jars hold
 #
 # A `packages` pattern is a claim: the artifact that makes it provides every namespace it
 # matches, and what the jars hold is consulted only for namespaces no pattern matches. These
 # tests declare artifacts with `jar=`, on jars built here, so they can say exactly what each ships.
+# Which pattern matches which namespace is tested in test_clojure_symbol_mapping.py.
 # -----------------------------------------------------------------------------------------------
 
 
@@ -180,44 +156,6 @@ def test_artifact_with_packages_still_provides_what_else_is_in_its_jar(rule_runn
     assert _third_party_providers(rule_runner, "mixed.core") == (_artifact("mixed"),)
     assert _third_party_providers(rule_runner, "com.example.mixed.Thing") == (_artifact("mixed"),)
     assert _infer_requires(rule_runner, "mixed.core", "mixed.util") == InferredDependencies([_artifact("mixed")])
-
-
-def test_packages_pattern_covers_everything_under_it(rule_runner: RuleRunner) -> None:
-    """`acme.**` claims every `acme` namespace, whatever another artifact's jar holds.
-
-    A namespace found in another jar used to win over the pattern, and a namespace on the way
-    to one (`acme.util`, with `acme.util.strings` in a jar) matched nothing at all.
-    """
-    rule_runner.write_files(
-        local_jar_artifacts(
-            {"acme": ["acme/core.clj"], "other": ["acme/util/strings.clj", "other/core.clj"]},
-            packages={"acme": ["acme.**"]},
-        )
-    )
-
-    for namespace in ("acme", "acme.core", "acme.util", "acme.util.strings", "acme.util.strings.more", "acme.not-in-any-jar"):
-        assert _third_party_providers(rule_runner, namespace) == (_artifact("acme"),), namespace
-    assert _third_party_providers(rule_runner, "other.core") == (_artifact("other"),)
-    assert _third_party_providers(rule_runner, "acmeish.core") == ()
-
-
-def test_most_specific_packages_pattern_wins(rule_runner: RuleRunner) -> None:
-    """A broad claim on one artifact and a narrower one on another: the narrower one holds."""
-    rule_runner.write_files(
-        local_jar_artifacts(
-            {"broad": [], "narrow": [], "exact": []},
-            packages={"broad": ["acme.**"], "narrow": ["acme.util.**"], "exact": ["acme.io.files"]},
-        )
-    )
-
-    assert _third_party_providers(rule_runner, "acme.core") == (_artifact("broad"),)
-    assert _third_party_providers(rule_runner, "acme.util") == (_artifact("narrow"),)
-    assert _third_party_providers(rule_runner, "acme.util.strings") == (_artifact("narrow"),)
-    assert _third_party_providers(rule_runner, "acme.io.files") == (_artifact("exact"),)
-    # `acme.io.files` is claimed exactly, which says nothing about `acme.io` or about what is
-    # under the exact name. Both used to match nothing.
-    assert _third_party_providers(rule_runner, "acme.io") == (_artifact("broad"),)
-    assert _third_party_providers(rule_runner, "acme.io.files.more") == (_artifact("broad"),)
 
 
 def test_two_artifacts_claiming_one_namespace_are_ambiguous(rule_runner: RuleRunner, caplog) -> None:
