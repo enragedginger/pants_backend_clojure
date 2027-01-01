@@ -427,7 +427,8 @@ async def package_clojure_deploy_jar(
 
     # Non-Clojure targets that register a ClasspathEntryRequest (e.g., tailwind_css) must be explicit
     # root addresses, because Pants resource generators use moved_fields, which hides dependencies
-    # from the CoarsenedTarget graph.
+    # from the CoarsenedTarget graph. This has to hold for the target types of any plugin. The tests only
+    # have those of Pants.
     field_sets_with_classpath = [fs for impl in classpath_entry_request_factory.impls if not impl.root_only for fs in impl.field_sets]
     others_with_classpath = [
         tgt
