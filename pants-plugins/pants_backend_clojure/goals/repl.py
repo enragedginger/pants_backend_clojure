@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
 
 from pants.core.goals.repl import ReplImplementation, ReplRequest
 from pants.core.goals.resolves import ExportableTool
@@ -13,7 +12,6 @@ from pants.engine.intrinsics import merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import AllTargets, Target, TransitiveTargetsRequest
 from pants.engine.unions import UnionRule
-from pants.jvm.classpath import Classpath
 from pants.jvm.classpath import classpath as classpath_get
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, prepare_jdk_environment
 from pants.jvm.resolve import jvm_tool
@@ -242,27 +240,28 @@ def _newest_jdk(jdks: Iterable[JdkEnvironment]) -> JdkEnvironment:
     return max(jdks, key=lambda jdk: jdk.jre_major_version)
 
 
-@dataclass(frozen=True)
-class _ReplSetup:
-    """Common setup data for all REPL types.
-
-    This encapsulates the shared setup logic for all REPL implementations,
-    including address resolution, classpath gathering, and JDK configuration.
-    """
-
-    classpath: Classpath
-    source_roots: set[str]
-    jdk: JdkEnvironment
-
-
-async def _prepare_repl_setup(
+async def _repl_request(
     addresses: Addresses,
-    load_resolve_sources: bool,
+    repl: ClojureReplSubsystem,
     jvm: JvmSubsystem,
-) -> _ReplSetup:
-    """What every REPL needs: the classpath, the source roots, and the JDK.
+    bash: BashBinary,
+    main: Iterable[str],
+    tool: ToolClasspath | None = None,
+    tool_jvm_options: Iterable[str] = (),
+) -> ReplRequest:
+    """A REPL that runs `main` with the JARs of the targets, and then those of `tool`, on its classpath.
 
-    With `load_resolve_sources` those are for every Clojure target in the resolve of the requested ones.
+    With `load_resolve_sources` those are the JARs of every Clojure target in the resolve of the requested ones.
+
+    It runs in the workspace and reads the source files there, by their source roots, so it sees
+    edits. Pants only provides the JARs and the JDK. Each part of the command line is put where it
+    belongs as it is made. Nothing is rewritten afterwards, so a JVM option is passed on as the user
+    wrote it, whatever is in it.
+
+    The options are those of `[jvm].global_options`, then the one that has `clojure.main` print
+    what it knows of an exception it ends on (left alone it puts that in a temporary file, and
+    prints the file's name), then `[clojure-repl].jvm_options` and those of the tool: a JVM takes the
+    last of two settings of one thing.
     """
     requested = (await transitive_targets(TransitiveTargetsRequest(addresses), **implicitly())).roots
 
@@ -271,7 +270,7 @@ async def _prepare_repl_setup(
     # this far in one piece: building their classpath below fails, with a Pants error that names
     # both resolves.
     resolve = next((tgt[JvmResolveField].normalized_value(jvm) for tgt in requested if tgt.has_field(JvmResolveField)), None)
-    if load_resolve_sources and resolve:
+    if repl.load_resolve_sources and resolve:
         in_the_resolve = _clojure_targets_in_resolve(await find_all_targets(**implicitly()), jvm, resolve)
         addresses_to_load = Addresses(sorted({*addresses, *in_the_resolve}))
 
@@ -282,34 +281,18 @@ async def _prepare_repl_setup(
         _gather_source_roots(addresses_to_load),
         concurrently(prepare_jdk_environment(**implicitly({request: JdkRequest})) for request in _jdk_requests_for(requested)),
     )
-    return _ReplSetup(classpath, source_roots, _newest_jdk(jdks))
-
-
-async def _repl_request(
-    setup: _ReplSetup, bash: BashBinary, main: Iterable[str], jvm_options: Iterable[str], tool: ToolClasspath | None = None
-) -> ReplRequest:
-    """A REPL that runs `main` with the JARs of the targets, and then those of `tool`, on its classpath.
-
-    It runs in the workspace and reads the source files there, by their source roots, so it sees
-    edits. Pants only provides the JARs and the JDK. Each part of the command line is put where it
-    belongs as it is made. Nothing is rewritten afterwards, so a JVM option is passed on as the user
-    wrote it, whatever is in it.
-
-    The options are those of `[jvm].global_options`, then the one that has `clojure.main` print
-    what it knows of an exception it ends on (left alone it puts that in a temporary file, and
-    prints the file's name), then `jvm_options`: a JVM takes the last of two settings of one thing.
-    """
-    jdk = setup.jdk
-    classpath = [*sorted(setup.source_roots), *setup.classpath.args(prefix=CHROOT), *(tool.classpath_entries(CHROOT) if tool else ())]
+    jdk = _newest_jdk(jdks)
+    classpath_entries = [*sorted(source_roots), *classpath.args(prefix=CHROOT), *(tool.classpath_entries(CHROOT) if tool else ())]
     return ReplRequest(
-        digest=await merge_digests(MergeDigests([*setup.classpath.digests(), *([tool.digest] if tool else [])])),
+        digest=await merge_digests(MergeDigests([*classpath.digests(), *([tool.digest] if tool else [])])),
         args=(
             *java_command(bash, jdk),
             "-cp",
-            ":".join(classpath),
+            ":".join(classpath_entries),
             *jdk.global_jvm_options,
             "-Dclojure.main.report=stderr",
-            *jvm_options,
+            *repl.jvm_options,
+            *tool_jvm_options,
             *main,
         ),
         extra_env=java_env(jdk),
@@ -337,9 +320,7 @@ async def create_clojure_repl_request(
     jvm: JvmSubsystem,
 ) -> ReplRequest:
     """Create ReplRequest for standard Clojure REPL."""
-    setup = await _prepare_repl_setup(repl.addresses, clojure_repl_subsystem.load_resolve_sources, jvm)
-
-    return await _repl_request(setup, bash, ("clojure.main", "--repl"), clojure_repl_subsystem.jvm_options)
+    return await _repl_request(repl.addresses, clojure_repl_subsystem, jvm, bash, ("clojure.main", "--repl"))
 
 
 class ClojureNRepl(ReplImplementation):
@@ -367,8 +348,6 @@ async def create_nrepl_request(
     jvm: JvmSubsystem,
 ) -> ReplRequest:
     """Create ReplRequest for nREPL server."""
-    setup = await _prepare_repl_setup(repl.addresses, clojure_repl_subsystem.load_resolve_sources, jvm)
-
     # Get nREPL artifact requirement
     nrepl_artifact = ArtifactRequirement(
         coordinate=Coordinate(
@@ -403,7 +382,7 @@ async def create_nrepl_request(
         *nrepl_subsystem.middleware_args(),
     )
 
-    return await _repl_request(setup, bash, main, clojure_repl_subsystem.jvm_options, nrepl_classpath)
+    return await _repl_request(repl.addresses, clojure_repl_subsystem, jvm, bash, main, nrepl_classpath)
 
 
 class ClojureRebelRepl(ReplImplementation):
@@ -427,15 +406,15 @@ async def create_rebel_repl_request(
     jvm: JvmSubsystem,
 ) -> ReplRequest:
     """Create ReplRequest for Rebel Readline REPL."""
-    setup = await _prepare_repl_setup(repl.addresses, clojure_repl_subsystem.load_resolve_sources, jvm)
-
     # The JARs of Rebel Readline, as its lockfile has them. They come after the JARs of the
     # targets on the classpath, so the Clojure that Rebel Readline was built with gives way to
     # the one the code uses.
     rebel_classpath = await materialize_classpath_for_tool(classpath_request_of(rebel_subsystem))
 
-    jvm_options = (*clojure_repl_subsystem.jvm_options, *rebel_subsystem.jvm_options)
-    return await _repl_request(setup, bash, ("clojure.main", "-m", "rebel-readline.main"), jvm_options, rebel_classpath)
+    main = ("clojure.main", "-m", "rebel-readline.main")
+    return await _repl_request(
+        repl.addresses, clojure_repl_subsystem, jvm, bash, main, rebel_classpath, tool_jvm_options=rebel_subsystem.jvm_options
+    )
 
 
 def rules():

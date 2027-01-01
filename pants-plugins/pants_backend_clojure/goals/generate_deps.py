@@ -122,18 +122,16 @@ def edn_strings(texts: Iterable[str], indent: str) -> str:
 _SYMBOL_PART = re.compile(r"(?:[A-Za-z*!_?$%&=<>]|[-+.](?![0-9]))[A-Za-z0-9*!_?$%&=<>.+\-'#:]*\Z")
 
 
-def lib_symbol(group: str, artifact: str, classifier: str | None = None) -> str | None:
+def lib_symbol(group: str, artifact: str) -> str | None:
     """The symbol tools.deps knows a Maven artifact by, or None if there is none.
 
-    It is `group/artifact`, and `group/artifact$classifier` for an artifact with a classifier.
     The names Maven allows are not all symbols: an artifact id may begin with a digit
     (`org.webjars.npm:3d-force-graph`), and EDN has no way of writing such a symbol. A string in
     its place is refused by tools.deps, and one unreadable symbol makes the whole file unreadable.
     """
-    name = artifact if classifier is None else f"{artifact}${classifier}"
-    if not _SYMBOL_PART.match(group) or not _SYMBOL_PART.match(name):
+    if not _SYMBOL_PART.match(group) or not _SYMBOL_PART.match(artifact):
         return None
-    return f"{group}/{name}"
+    return f"{group}/{artifact}"
 
 
 # -----------------------------------------------------------------------------------------------
@@ -278,21 +276,17 @@ def mvn_repos(urls: Iterable[str]) -> tuple[dict[str, str], bool]:
     repos: dict[str, str] = {}
     had_credentials = False
     for url in urls:
-        parts = urlsplit(url)
-        # The host and port as they are written, without the `user:password@` before them. A URL
-        # with neither is written as it is.
-        userinfo, at, netloc = parts.netloc.rpartition("@")
-        bare = url
-        if at:
-            had_credentials = True
-            bare = urlunsplit((parts.scheme, netloc, parts.path, parts.query, parts.fragment))
+        # A URL without credentials is written as it is.
+        bare = _without_userinfo(url) if "@" in urlsplit(url).netloc else url
+        had_credentials |= bare != url
+        parts = urlsplit(bare)
         host = parts.hostname or ""
         if "clojars" in host:
             base = "clojars"
         elif "maven-central" in host or host == "repo1.maven.org" or host == "repo.maven.apache.org":
             base = "central"
         else:
-            base = re.sub(r"[^A-Za-z0-9]+", "-", netloc).strip("-") or "repo"
+            base = re.sub(r"[^A-Za-z0-9]+", "-", parts.netloc).strip("-") or "repo"
         name, number = base, 1
         while name in repos:
             name, number = f"{base}-{number}", number + 1
