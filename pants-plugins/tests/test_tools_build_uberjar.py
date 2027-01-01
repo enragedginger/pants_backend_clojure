@@ -12,7 +12,7 @@ from pants.build_graph.address import Address
 from pants.core.util_rules import external_tool, source_files
 from pants.core.util_rules.stripped_source_files import StrippedSourceFiles
 from pants.engine.addresses import Addresses
-from pants.engine.fs import EMPTY_DIGEST, DigestContents
+from pants.engine.fs import EMPTY_DIGEST, DigestContents, FileContent
 from pants.engine.rules import QueryRule
 from pants.engine.target import Targets
 from pants.jvm.classpath import Classpath
@@ -21,7 +21,7 @@ from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
-from pants_backend_clojure.scripts import read_script
+from pants_backend_clojure.scripts import read_script, script_namespaces
 from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
 from pants_backend_clojure.target_types import ClojureSourceField, ClojureSourceTarget
 from pants_backend_clojure.tools_build_uberjar import (
@@ -95,23 +95,27 @@ def test_build_settings() -> None:
     assert ":aot true\n" in settings
     assert ":direct-linking true\n" in settings
     assert ":reproducible false\n" in settings
-    assert ":provided-namespaces []\n" in settings
     assert ":manifest {}\n" in settings
     assert f':warning-marker "{SCRIPT_WARNING}"\n' in settings
 
 
+def _build_script() -> str:
+    return "".join(file.content.decode() for file in script_namespaces("deploy_jar") if isinstance(file, FileContent))
+
+
 def test_build_script_reads_every_setting_that_there_is() -> None:
-    script = read_script("build.clj").decode()
+    script = _build_script()
 
     assert f'(slurp "{BUILD_SETTINGS_FILE}")' in script
     written = set(re.findall(r"^[{ ](:[a-z-]+) ", build_settings(main_ns="a.b", java_cmd="java"), re.MULTILINE))
-    assert len(written) == 16
-    assert written == set(re.findall(r"\((:[a-z-]+) settings\)", script))
+    assert len(written) == 14
+    destructured = [f":{name}" for names in re.findall(r"\{:keys \[(.+?)\]\} settings", script) for name in names.split()]
+    assert written == {*re.findall(r"\((:[a-z-]+) settings\)", script), *destructured}
 
 
 def test_scripts_have_the_names_that_python_has() -> None:
     """Each of these is written in Python and in Clojure."""
-    build = read_script("build.clj").decode()
+    build = _build_script()
 
     assert f'(io/file "{AOT_NAMESPACES_FILE}")' in build
     assert f'["{AOT_ENTRY_DIRECTORY}"]' in build
@@ -148,7 +152,7 @@ def test_build_script_is_told_the_jars_in_the_order_given() -> None:
 
     assert ':compile-jars ["compile-libs/b.jar" "compile-libs/a.jar"]' in settings
     assert ':uber-jars ["uber-libs/z.jar" "uber-libs/a.jar" "uber-libs/m.jar"]' in settings
-    assert b"listFiles" not in read_script("build.clj")
+    assert "listFiles" not in _build_script()
 
 
 def test_jars_in_precedence_order_puts_first_party_jars_before_third_party_ones() -> None:
@@ -239,7 +243,6 @@ def test_build_simple_uberjar(rule_runner: RuleRunner) -> None:
         runtime_classpath=classpath_result,
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
-        provided_namespaces=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
@@ -351,7 +354,6 @@ def test_build_uberjar_with_transitive_deps(rule_runner: RuleRunner) -> None:
         runtime_classpath=classpath_result,
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
-        provided_namespaces=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])
@@ -416,7 +418,6 @@ def test_build_uberjar_with_hyphenated_namespace(rule_runner: RuleRunner) -> Non
         runtime_classpath=classpath_result,
         source_digest=stripped_sources.snapshot.digest,
         provided_source_digest=EMPTY_DIGEST,
-        provided_namespaces=(),
     )
 
     result = rule_runner.request(ToolsBuildUberjarResult, [request])

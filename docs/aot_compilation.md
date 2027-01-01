@@ -347,7 +347,7 @@ The plugin uses Clojure's official **tools.build** library to handle AOT compila
 │  Classpath: tools.build + Clojure + tools.deps + tools.namespace   │
 │                                                                     │
 │  ┌─────────────────────────────────────────────────────────────┐   │
-│  │  build.clj script                                            │   │
+│  │  The build script (`scripts/deploy_jar/` in the plugin)      │   │
 │  │                                                              │   │
 │  │  (b/compile-clj {:basis compile-basis ...})                  │   │
 │  │        │                                                     │   │

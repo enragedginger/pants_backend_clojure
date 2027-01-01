@@ -27,7 +27,7 @@ from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess, jvm_proc
 from pants.jvm.target_types import JvmJdkField
 from pants.util.logging import LogLevel
 
-from pants_backend_clojure.scripts import read_script, settings_edn
+from pants_backend_clojure.scripts import read_script, script_namespaces, settings_edn
 from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequest, ToolsBuildSubsystem, get_tools_build_classpath
 from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
@@ -100,8 +100,6 @@ def script_messages(stdout: str, marker: str) -> list[str]:
 def build_settings(
     main_ns: str,
     java_cmd: str,
-    provided_namespaces: tuple[str, ...] = (),
-    provided_jar_namespaces: tuple[str, ...] = (),
     class_dir: str = "classes",
     uber_file: str = "app.jar",
     aot: bool = True,
@@ -113,7 +111,7 @@ def build_settings(
     reproducible: bool = False,
     manifest: tuple[tuple[str, str], ...] = (),
 ) -> str:
-    """What `scripts/build.clj` is told, as the text of the file that it reads.
+    """What the code in `scripts/deploy_jar/` is told, as the text of the file that it reads.
 
     The script:
     1. Compiles with `compile_jars` on the classpath (all deps including provided), unless `aot` is off
@@ -121,7 +119,7 @@ def build_settings(
     3. Compiles the main namespace and those of `aot-namespaces.edn`, if there is one. Clojure
        compiles what they require along with them
     4. Finds the class to start from the main namespace's `:gen-class`, read with Clojure's
-       reader, and checks that it can be started (see "The main class" in the script)
+       reader, and checks that it can be started (see `main_class.clj`)
     5. No tools.deps resolution needed - Pants already resolved everything
 
     The script is self-contained and only depends on tools.build being on the classpath.
@@ -129,10 +127,6 @@ def build_settings(
     Args:
         main_ns: The main namespace to compile (e.g., my.app.core)
         java_cmd: Path to the Java executable (tools.build forks a subprocess for AOT)
-        provided_namespaces: Namespaces whose classes are left out of the final JAR, by name
-            (e.g., ("api.interface",)). Dashes or underscores, either is taken.
-        provided_jar_namespaces: Namespaces found in the JARs that are left out. The classes of
-            one of these are left out too, unless something the jar keeps provides it as well.
         aot: Whether to compile. Without it the jar holds the sources and the dependencies'
             JARs and nothing compiled here: a source-only jar, started through `clojure.main`.
         compile_jars: Paths of the JARs to compile against, in classpath order.
@@ -164,8 +158,6 @@ def build_settings(
         direct_linking=direct_linking,
         reproducible=reproducible,
         compile_jvm_options=compile_jvm_options,
-        provided_namespaces=provided_namespaces,
-        provided_jar_namespaces=provided_jar_namespaces,
         manifest=attributes,
         compile_jars=compile_jars,
         uber_jars=uber_jars,
@@ -176,6 +168,7 @@ def build_settings(
 
 
 # Directories of the build's sandbox, beside `src/`, `classes/` and the rest.
+_SCRIPTS = "__scripts"
 _OUTPUT_DIRECTORY = "__out"
 _TEMPORARY_DIRECTORY = "__tmp"
 
@@ -195,9 +188,7 @@ class ToolsBuildUberjarRequest:
     runtime_classpath: Classpath  # The classpath of what the jar keeps (see `left_out_jars`)
     source_digest: Digest  # Runtime source files to compile (stripped roots)
     provided_source_digest: Digest  # Provided source files (available for compilation, not packaged)
-    provided_namespaces: tuple[str, ...]  # Namespaces to exclude from the final JAR
     jdk: JvmJdkField | None = None
-    provided_jar_namespaces: tuple[str, ...] = ()  # Namespaces found in the JARs that are left out
     aot: bool = True  # False for a source-only jar: nothing is compiled
     # The file names of the resolve's third-party JARs (the lockfile's). Every other JAR on the
     # classpaths was built from this repository's targets and takes precedence over these.
@@ -232,7 +223,7 @@ async def build_uberjar_with_tools_build(
     This rule:
     1. Fetches the tools.build classpath (tools.build + Clojure + tools.deps)
     2. Sets up a working directory with:
-       - build.clj: The build script
+       - __scripts/: The namespaces of the build script
        - src/: Source files with stripped roots
        - compile-libs/: All JARs including provided (for AOT)
        - uber-libs/: The runtime classpath's JARs (for packaging; the script is told which)
@@ -295,8 +286,6 @@ async def build_uberjar_with_tools_build(
     settings = build_settings(
         main_ns=request.main_namespace,
         java_cmd=java_cmd,
-        provided_namespaces=request.provided_namespaces,
-        provided_jar_namespaces=request.provided_jar_namespaces,
         class_dir="classes",
         uber_file=f"{_OUTPUT_DIRECTORY}/{request.jar_name}",
         compile_jvm_options=compile_jvm_options,
@@ -311,7 +300,7 @@ async def build_uberjar_with_tools_build(
 
     # 3. Create working directory structure
     # Structure:
-    #   build.clj, build-settings.edn   <- The build script, and what it is told
+    #   __scripts/, build-settings.edn  <- The build script, and what it is told
     #   src/                <- Runtime source files (to be compiled and packaged)
     #   provided-src/       <- Provided source files (available for compilation, not packaged)
     #   aot-namespaces.edn, aot-entry/  <- More namespaces to compile, and one that requires them
@@ -326,10 +315,10 @@ async def build_uberjar_with_tools_build(
         if request.aot_namespaces
         else []
     )
+    scripts_digest = await create_digest(script_namespaces("deploy_jar"))
     build_script_digest = await create_digest(
         CreateDigest(
             [
-                FileContent("build.clj", read_script("build.clj")),
                 FileContent(BUILD_SETTINGS_FILE, settings.encode()),
                 *aot_files,
                 Directory(_TEMPORARY_DIRECTORY),
@@ -381,12 +370,13 @@ async def build_uberjar_with_tools_build(
     toolcp_relpath = "__toolcp"
     extra_immutable_input_digests = {
         toolcp_relpath: tools_classpath.digest,
+        _SCRIPTS: scripts_digest,
     }
 
     process = JvmProcess(
         jdk=jdk,
-        classpath_entries=tools_classpath.classpath_entries(toolcp_relpath),
-        argv=["clojure.main", "build.clj"],
+        classpath_entries=[_SCRIPTS, *tools_classpath.classpath_entries(toolcp_relpath)],
+        argv=["clojure.main", "-m", "deploy-jar.build"],
         input_digest=input_digest,
         extra_immutable_input_digests=extra_immutable_input_digests,
         output_files=(),

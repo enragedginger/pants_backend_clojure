@@ -39,15 +39,14 @@ from pants.jvm.compile import (
     ClasspathSourceMissing,
     get_fallible_classpath_entry,
 )
-from pants.jvm.resolve.coursier_fetch import coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
+from pants.jvm.resolve.coursier_fetch import get_coursier_lockfile_for_resolve
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
-from pants_backend_clojure import first_party_namespaces, jar_entries
+from pants_backend_clojure import first_party_namespaces
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
-from pants_backend_clojure.jar_entries import JarEntriesRequest, list_jar_entries
 from pants_backend_clojure.provided_dependencies import (
     ProvidedDependencies,
     ResolveProvidedDependenciesRequest,
@@ -66,7 +65,6 @@ from pants_backend_clojure.tools_build_uberjar import (
     ToolsBuildUberjarResult,
     build_uberjar_with_tools_build,
 )
-from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
 from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
 
 logger = logging.getLogger(__name__)
@@ -224,7 +222,7 @@ class _CompiledTogether:
 
 def _left_out_jars(
     entries: _ClasspathEntries, provided: ProvidedDependencies, third_party_jars: frozenset[str]
-) -> tuple[frozenset[str], tuple[_CompiledTogether, ...], tuple[tuple[Digest, str], ...]]:
+) -> tuple[frozenset[str], tuple[_CompiledTogether, ...]]:
     """The file names of the JARs that are left out of a deploy jar, each named exactly.
 
     - Third-party: the JARs of the lockfile entries that `provided` leaves out.
@@ -240,15 +238,11 @@ def _left_out_jars(
     value says so, for a warning. Keeping too much is the safe direction, and for the same
     reason a JAR that none of the above accounts for stays.
 
-    The third value is the first-party JARs of the provided targets again, each with a digest
-    that holds it, for looking inside: a `resources` target can hold Clojure source.
-
     `entries` are those of the classpath of the targets the jar keeps. A provided target that
     kept code depends on is on that classpath too, which is why this is needed at all.
     """
     left_out = {entry.file_name for entry in provided.lockfile_entries}
     compiled_together = []
-    provided_first_party: list[tuple[Digest, str]] = []
     for component, jars in _own_jars(entries).items():
         # A third-party JAR is the lockfile's business, above: an artifact's entry names its
         # dependencies' JARs too, and whether those go is not decided by who names them.
@@ -265,8 +259,7 @@ def _left_out_jars(
             compiled_together.append(_CompiledTogether(provided_members, kept_members, first_party))
         elif provided_members:
             left_out.update(first_party)
-            provided_first_party.extend((entries.entry_of[component].digest, jar) for jar in first_party)
-    return frozenset(left_out), tuple(compiled_together), tuple(provided_first_party)
+    return frozenset(left_out), tuple(compiled_together)
 
 
 def _namespaces_to_compile(field_set: ClojureDeployJarFieldSet, kept: Collection[str], provided: Collection[str]) -> tuple[str, ...]:
@@ -371,8 +364,6 @@ class _DeployJarClasspaths:
     third_party_jars: frozenset[str]
     jar_order: tuple[str, ...]
     left_out_jars: frozenset[str]
-    # The JARs built from provided first-party targets, each with a digest that holds it.
-    provided_first_party_jars: tuple[tuple[Digest, str], ...]
 
 
 async def _deploy_jar_classpaths(
@@ -408,7 +399,7 @@ async def _deploy_jar_classpaths(
         _third_party_jars(runtime_classpath),
         _classpath_entries(runtime_roots, runtime_classpath, factory),
     )
-    left_out_jars, compiled_together, provided_first_party_jars = _left_out_jars(entries, provided, third_party_jars)
+    left_out_jars, compiled_together = _left_out_jars(entries, provided, third_party_jars)
     for unit in compiled_together:
         logger.warning(
             f"`provided` cannot leave {', '.join(map(str, unit.provided))} out of {deploy_jar}'s jar. Pants compiles "
@@ -422,7 +413,6 @@ async def _deploy_jar_classpaths(
         third_party_jars=third_party_jars,
         jar_order=_jar_order(targets_in_order, compile_roots, compile_classpath),
         left_out_jars=left_out_jars,
-        provided_first_party_jars=provided_first_party_jars,
     )
 
 
@@ -440,34 +430,6 @@ async def _built_package(result: ToolsBuildUberjarResult, output_filename: str) 
         digest=jar_digest,
         artifacts=(BuiltPackageArtifact(relpath=output_filename),),
     )
-
-
-async def _namespaces_in_provided_jars(
-    deploy_jar: Address, provided: ProvidedDependencies, first_party_jars: Iterable[tuple[Digest, str]]
-) -> tuple[str, ...]:
-    """The namespaces in the JARs that are left out of a deploy jar.
-
-    A provided library that ships source is compiled along with the application: every
-    namespace the application loads from it gets its classes written beside the application's
-    own. The library's JAR is left out, and those classes have to be left out too. So the build is
-    told which namespaces the left-out JARs hold. (The JARs are on the compile classpath, so they
-    are fetched already; and a JAR's entries are listed once and cached.) The same goes for the JAR
-    of a provided first-party target that holds Clojure source, as a `resources` target can.
-    """
-    jars = await concurrently(coursier_fetch_one_coord(entry, **implicitly()) for entry in provided.lockfile_entries)
-    named = [
-        *((entry.coord.to_coord_str(), jar.digest, jar.filenames[0]) for entry, jar in zip(provided.lockfile_entries, jars, strict=True)),
-        *((name, digest, name) for digest, name in first_party_jars),
-    ]
-    listings = await concurrently(list_jar_entries(JarEntriesRequest(digest, file), **implicitly()) for _, digest, file in named)
-    for (description, _, _), listing in zip(named, listings, strict=True):
-        if listing.error is not None:
-            logger.warning(
-                f"Could not read the provided JAR {description} to find the Clojure namespaces in it: "
-                f"{listing.error}. If the application loads namespaces from it, their compiled classes will be in "
-                f"{deploy_jar}'s jar although the JAR itself is left out."
-            )
-    return tuple(sorted({namespace for listing in listings for namespace in namespaces_for_jar_entries(listing.entries)}))
 
 
 @rule(desc="Package Clojure deploy jar", level=LogLevel.DEBUG)
@@ -531,7 +493,6 @@ async def package_clojure_deploy_jar(
     )
 
     aot_namespaces: tuple[str, ...] = ()
-    provided_jar_namespaces: tuple[str, ...] = ()
     if compiles:
         # Whether the main namespace has a `:gen-class`, which class that makes and whether the class
         # can be started is for the build to say, after compiling: it has Clojure's reader to read
@@ -551,7 +512,6 @@ async def package_clojure_deploy_jar(
         aot_namespaces = _namespaces_to_compile(
             field_set, kept=kept_sources.loadable_namespaces(), provided=provided_sources.loadable_namespaces()
         )
-        provided_jar_namespaces = await _namespaces_in_provided_jars(field_set.address, provided, classpaths.provided_first_party_jars)
 
     output_filename = field_set.output_path.value_or_default(file_ending="jar")
     result = await build_uberjar_with_tools_build(
@@ -563,8 +523,6 @@ async def package_clojure_deploy_jar(
             runtime_classpath=classpaths.runtime,
             source_digest=kept_sources.digest,
             provided_source_digest=provided_sources.digest,
-            provided_namespaces=tuple(sorted(provided_sources.namespaces.values())),
-            provided_jar_namespaces=provided_jar_namespaces,
             direct_linking=compiles and field_set.direct_linking.value,
             jar_name=os.path.basename(output_filename),
             jdk=field_set.jdk,
@@ -583,6 +541,5 @@ def rules():
     return [
         *collect_rules(),
         *first_party_namespaces.rules(),
-        *jar_entries.rules(),
         UnionRule(PackageFieldSet, ClojureDeployJarFieldSet),
     ]
