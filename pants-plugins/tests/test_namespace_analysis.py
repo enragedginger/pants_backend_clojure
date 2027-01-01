@@ -72,73 +72,48 @@ def run_clj_kondo(
     return process, rule_runner.request(FallibleProcessResult, [process])
 
 
-def test_basic_namespace_extraction(rule_runner: RuleRunner) -> None:
-    """Test extracting namespace name from a simple file."""
+def test_what_is_read_from_each_kind_of_file(rule_runner: RuleRunner) -> None:
+    """A file whose namespace or requires are read wrongly goes without its dependencies. The
+    names of the files say what each is about."""
     analysis = analyze_files(
         rule_runner,
         {
-            "example.clj": dedent(
-                """\
-                (ns example.core)
-
-                (defn foo [x]
-                  (* x 2))
-                """
-            ),
+            "requires.clj": "(ns example.requires (:require [clojure.string :as str] [clojure.set :refer [union]]))\n(str/trim (union))\n",
+            "required_twice.clj": "(ns example.required-twice (:require [clojure.string :as str] [clojure.string :as s]))\n",
+            "prefix_list.clj": "(ns example.prefix-list (:require [clojure [string :as str] [set :as set]]))\n",
+            "imports.clj": "(ns example.imports (:import [java.util Date UUID] [java.io File]))\n(defn now [] (Date.))\n",
+            "metadata.clj": '(ns ^:deprecated example.old-api\n  "Deprecated."\n  (:require [clojure.string :as str]))\n',
+            # Neither name is the one for the file's path, so the file is known by the first.
+            "two_ns_forms.clj": "(ns example.first)\n(defn f [] 1)\n(ns example.second)\n(defn g [] 2)\n",
+            # `check` reports the compile error of such a file against its namespace, and `package`
+            # finds the main namespace's file by it.
+            "cannot_be_read_to_the_end.clj": "(ns example.malformed)\n\n(defn broken [\n  ; Missing closing bracket\n",
+            "no_ns_form.clj": '(defn standalone-fn []\n  "A function without a namespace")\n',
+            "empty.clj": "",
         },
     )
 
-    assert "example.clj" in analysis.namespaces
-    assert analysis.namespaces["example.clj"] == "example.core"
-
-
-def test_requires_extraction(rule_runner: RuleRunner) -> None:
-    """Test extracting required namespaces."""
-    analysis = analyze_files(
-        rule_runner,
+    assert analysis.namespace_definitions == FrozenDict(
         {
-            "example.clj": dedent(
-                """\
-                (ns example.core
-                  (:require [clojure.string :as str]
-                            [clojure.set :refer [union]]))
-
-                (defn process [s]
-                  (str/upper-case s))
-                """
-            ),
-        },
+            "requires.clj": ("example.requires",),
+            "required_twice.clj": ("example.required-twice",),
+            "prefix_list.clj": ("example.prefix-list",),
+            "imports.clj": ("example.imports",),
+            "metadata.clj": ("example.old-api",),
+            "two_ns_forms.clj": ("example.first", "example.second"),
+            "cannot_be_read_to_the_end.clj": ("example.malformed",),
+        }
     )
-
-    assert "example.clj" in analysis.requires
-    requires = analysis.requires["example.clj"]
-    assert "clojure.string" in requires
-    assert "clojure.set" in requires
-
-
-def test_imports_extraction(rule_runner: RuleRunner) -> None:
-    """Test extracting Java imports."""
-    analysis = analyze_files(
-        rule_runner,
+    assert analysis.namespaces == FrozenDict({path: names[0] for path, names in analysis.namespace_definitions.items()})
+    assert analysis.requires == FrozenDict(
         {
-            "example.clj": dedent(
-                """\
-                (ns example.core
-                  (:import [java.util Date UUID]
-                           [java.io File]))
-
-                (defn now []
-                  (Date.))
-                """
-            ),
-        },
+            "requires.clj": ("clojure.set", "clojure.string"),
+            "required_twice.clj": ("clojure.string",),
+            "prefix_list.clj": ("clojure.set", "clojure.string"),
+            "metadata.clj": ("clojure.string",),
+        }
     )
-
-    assert "example.clj" in analysis.java_classes
-    imports = analysis.java_classes["example.clj"]
-    assert "java.util.Date" in imports
-    assert "java.util.UUID" in imports
-    assert "java.io.File" in imports
+    assert analysis.java_classes == FrozenDict({"imports.clj": ("java.io.File", "java.util.Date", "java.util.UUID")})
 
 
 def test_java_classes_named_without_an_import_are_collected(rule_runner: RuleRunner) -> None:
@@ -186,221 +161,6 @@ def test_java_classes_named_without_an_import_are_collected(rule_runner: RuleRun
     )
 
 
-def test_multiple_files_batch(rule_runner: RuleRunner) -> None:
-    """Test analyzing multiple files in a single batch."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "file1.clj": dedent(
-                """\
-                (ns example.file1
-                  (:require [clojure.string :as str]))
-
-                (defn greet [name]
-                  (str "Hello, " name))
-                """
-            ),
-            "file2.clj": dedent(
-                """\
-                (ns example.file2
-                  (:require [clojure.set :as set])
-                  (:import [java.util Date]))
-
-                (defn now []
-                  (Date.))
-                """
-            ),
-        },
-    )
-
-    # Check file1
-    assert "file1.clj" in analysis.namespaces
-    assert analysis.namespaces["file1.clj"] == "example.file1"
-    assert "clojure.string" in analysis.requires.get("file1.clj", ())
-
-    # Check file2
-    assert "file2.clj" in analysis.namespaces
-    assert analysis.namespaces["file2.clj"] == "example.file2"
-    assert "clojure.set" in analysis.requires.get("file2.clj", ())
-    assert "java.util.Date" in analysis.java_classes.get("file2.clj", ())
-
-
-def test_empty_file_handling(rule_runner: RuleRunner) -> None:
-    """Test that empty files don't crash the analysis."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "empty.clj": "",
-        },
-    )
-
-    # Empty file should not appear in namespaces (no namespace declaration)
-    assert "empty.clj" not in analysis.namespaces
-
-
-def test_file_without_namespace_declaration(rule_runner: RuleRunner) -> None:
-    """Test handling of files without namespace declarations."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "no_ns.clj": dedent(
-                """\
-                (defn standalone-fn []
-                  "A function without a namespace")
-                """
-            ),
-        },
-    )
-
-    # File without ns declaration should not appear in namespaces mapping
-    assert "no_ns.clj" not in analysis.namespaces
-    assert "no_ns.clj" not in analysis.namespace_definitions
-
-
-def test_malformed_clojure_syntax(rule_runner: RuleRunner) -> None:
-    """Test that malformed Clojure syntax doesn't crash the analysis."""
-    # clj-kondo should handle malformed syntax gracefully
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "malformed.clj": dedent(
-                """\
-                (ns example.malformed)
-
-                (defn broken [
-                  ; Missing closing bracket
-                """
-            ),
-        },
-    )
-
-    # The file cannot be read to the end, but its ns form can, and callers rely on that:
-    # `check` uses the namespace to report the compile error against, and `package` uses it to
-    # find the main namespace's source file.
-    assert analysis.namespaces == FrozenDict({"malformed.clj": "example.malformed"})
-
-
-def test_cljc_file(rule_runner: RuleRunner) -> None:
-    """Test analyzing .cljc files with reader conditionals."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "example.cljc": dedent(
-                """\
-                (ns example.portable
-                  (:require [clojure.string :as str]))
-
-                (defn portable-fn [x]
-                  #?(:clj (.toUpperCase x)
-                     :cljs (.toUpperCase x)))
-                """
-            ),
-        },
-    )
-
-    assert "example.cljc" in analysis.namespaces
-    assert analysis.namespaces["example.cljc"] == "example.portable"
-    assert "clojure.string" in analysis.requires.get("example.cljc", ())
-    # clj-kondo reports the ns form once for clj and once for cljs; it is one definition.
-    assert analysis.namespace_definitions == FrozenDict({"example.cljc": ("example.portable",)})
-
-
-def test_namespace_with_metadata(rule_runner: RuleRunner) -> None:
-    """Test extracting namespace with metadata."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "example.clj": dedent(
-                """\
-                (ns ^:deprecated example.old-api
-                  "This namespace is deprecated."
-                  (:require [clojure.string :as str]))
-
-                (defn old-fn []
-                  "deprecated")
-                """
-            ),
-        },
-    )
-
-    assert "example.clj" in analysis.namespaces
-    assert analysis.namespaces["example.clj"] == "example.old-api"
-
-
-def test_prefix_list_require_syntax(rule_runner: RuleRunner) -> None:
-    """Test extracting requires with prefix list notation."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "example.clj": dedent(
-                """\
-                (ns example.core
-                  (:require [clojure [string :as str]
-                                     [set :as set]]))
-
-                (defn process []
-                  nil)
-                """
-            ),
-        },
-    )
-
-    requires = analysis.requires.get("example.clj", ())
-    assert "clojure.string" in requires
-    assert "clojure.set" in requires
-
-
-def test_multiple_namespace_declarations(rule_runner: RuleRunner) -> None:
-    """Test that every namespace a file declares is reported, in file order."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "example.clj": dedent(
-                """\
-                (ns example.first)
-
-                (defn fn1 []
-                  "first")
-
-                ; Unusual but possible - second ns declaration
-                (ns example.second)
-
-                (defn fn2 []
-                  "second")
-                """
-            ),
-        },
-    )
-
-    assert analysis.namespace_definitions == FrozenDict({"example.clj": ("example.first", "example.second")})
-    # `namespaces` holds one name per file. Neither name here is at the file's path
-    # (`example/first.clj`, `example/second.clj`), so it is the first one declared.
-    assert analysis.namespaces == FrozenDict({"example.clj": "example.first"})
-
-
-def test_deduplicated_requires(rule_runner: RuleRunner) -> None:
-    """Test that duplicate requires are deduplicated."""
-    analysis = analyze_files(
-        rule_runner,
-        {
-            "example.clj": dedent(
-                """\
-                (ns example.core
-                  (:require [clojure.string :as str]
-                            [clojure.string :as s]))
-
-                (defn process []
-                  nil)
-                """
-            ),
-        },
-    )
-
-    requires = analysis.requires.get("example.clj", ())
-    # Should only appear once, not twice
-    assert requires.count("clojure.string") == 1
-
-
 # -----------------------------------------------------------------------------------------------
 # The clj-kondo process: exit codes, caching and failures
 #
@@ -420,9 +180,14 @@ _WARNING_SOURCE = dedent(
 )
 
 
-def test_file_with_lint_findings_exits_zero_so_pants_caches_it(rule_runner: RuleRunner) -> None:
-    """This shows the process is one Pants caches (exit 0, default scope), not that Pants then stores it."""
-    process, result = run_clj_kondo(rule_runner, {"example.clj": _WARNING_SOURCE})
+def test_files_with_lint_findings_exit_zero_so_pants_caches_them(rule_runner: RuleRunner) -> None:
+    """A warning in one file, and another that cannot be read to the end.
+
+    This shows the process is one Pants caches (exit 0, default scope), not that Pants then stores it.
+    """
+    process, result = run_clj_kondo(
+        rule_runner, {"example.clj": _WARNING_SOURCE, "malformed.clj": "(ns example.malformed)\n\n(defn broken [\n"}
+    )
 
     assert result.exit_code == 0
     assert process.cache_scope == ProcessCacheScope.SUCCESSFUL
@@ -454,17 +219,6 @@ def test_configuration_has_no_effect(config: str, where: str) -> None:
     assert b"hook" not in result.stderr
     assert analysis.namespaces == FrozenDict({"example.cljc": "example"})
     assert analysis.requires == FrozenDict({"example.cljc": ("jvm.only",)})
-
-
-def test_unparseable_file_exits_zero(rule_runner: RuleRunner) -> None:
-    """A file that cannot be read to the end is still analysed, with exit code 0.
-
-    `test_malformed_clojure_syntax` covers what the analysis holds; this covers the exit code,
-    so that such a file is cached like any other.
-    """
-    _, result = run_clj_kondo(rule_runner, {"malformed.clj": "(ns example.malformed)\n\n(defn broken [\n"})
-
-    assert result.exit_code == 0
 
 
 _ANALYSIS_JSON = b'{"analysis": {"namespace-definitions": [{"filename": "example.clj", "name": "example.core"}]}}'
