@@ -23,7 +23,8 @@ pants repl --shell=clojure projects/example/project-a/src:java17
 
 The examples here use the targets of this repository, which are named after their resolve.
 `pants list <directory>::` lists the targets of yours. One file is a target too, such as
-`src/myapp/core.clj`.
+`src/myapp/core.clj`. If targets in two resolves have the file, name the target as well, in the form in
+which `pants list src/myapp/core.clj` shows it: `src/myapp/core.clj:java17`.
 
 ## REPL Variants
 
