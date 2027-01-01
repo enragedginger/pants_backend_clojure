@@ -12,7 +12,7 @@ import pytest
 from pants.core.goals.generate_lockfiles import GenerateLockfilesGoal
 from pants.core.goals.generate_lockfiles import rules as generate_lockfiles_rules
 from pants.engine.addresses import Address, Addresses
-from pants.engine.fs import EMPTY_FILE_DIGEST, FileDigest, FileEntry, PathGlobs, Paths, SymlinkEntry
+from pants.engine.fs import FileDigest, PathGlobs, Paths
 from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
@@ -35,10 +35,9 @@ from pants_backend_clojure.git_dependencies import (
 )
 from pants_backend_clojure.goals.fetch_git_deps import (
     _FETCH,
-    Checkout,
+    Commit,
     FetchGitDeps,
     LibraryDepsEdn,
-    files_of_commit,
     make_jar,
     missing_dependencies,
     read_library_deps_edn,
@@ -406,20 +405,17 @@ def test_symbolic_links(rule_runner: RuleRunner, tmp_path: Path, caplog: pytest.
 
 @pytest.mark.parametrize("format", ["sha1", "sha256"])
 def test_settings_of_the_user(rule_runner: RuleRunner, tmp_path: Path, format: str) -> None:
-    """The user's git may make other repositories by default, run hooks, and use its own ssh."""
+    """The user's git may make other repositories by default, and use its own ssh."""
     repository = tmp_path / "lib"
     repository.mkdir()
     _git(repository, "init", "-q", "-b", "main", f"--object-format={format}")
     sha = _commit(repository, {"src/a.clj": "1"})
-    (tmp_path / "hooks").mkdir()
-    hook, ssh = tmp_path / "hooks/post-checkout", tmp_path / "ssh"
-    hook.write_text('#!/bin/sh\necho 2 > "$GIT_WORK_TREE/src/b.clj"\n')
+    ssh = tmp_path / "ssh"
     ssh.write_text("#!/bin/sh\necho this is my ssh >&2\nexit 1\n")
-    for script in (hook, ssh):
-        script.chmod(0o755)
+    ssh.chmod(0o755)
     config = tmp_path / "gitconfig"
     other = "sha1" if format == "sha256" else "sha256"
-    config.write_text(f"[init]\ndefaultObjectFormat = {other}\n[core]\nhooksPath = {tmp_path}/hooks\nsshCommand = {ssh}\n")
+    config.write_text(f"[init]\ndefaultObjectFormat = {other}\n[core]\nsshCommand = {ssh}\n")
     build = _target(repository, sha)
     rule_runner.write_files({"3rdparty/jvm/BUILD": build, "x/BUILD": build.replace("file://", "ssh://git@example.invalid")})
 
@@ -433,6 +429,30 @@ def test_settings_of_the_user(rule_runner: RuleRunner, tmp_path: Path, format: s
     assert _jars(rule_runner) == {f"acme_lib-{sha[:12]}.jar": {"a.clj": "1"}}
     with pytest.raises(ExecutionError, match="this is my ssh"):
         run("x::")
+
+
+def test_jar_has_what_the_commit_has(rule_runner: RuleRunner, tmp_path: Path) -> None:
+    """Whatever the disk, the library's own archives and the user's settings would make of it."""
+    repository = tmp_path / "lib"
+    attributes = "no-export.clj export-ignore\nsubst.clj export-subst\nfiltered.clj filter=shout\nwindows.clj text eol=crlf\n"
+    files = {"no-export.clj": "1", "subst.clj": "$Format:%H$", "filtered.clj": "quiet", "windows.clj": "a\n", "unix.clj": "a\n"}
+    _commit(repository, {".gitattributes": attributes, **{f"src/{name}": content for name, content in files.items()}})
+    # A Mac has one file for these two. And a submodule, which is not fetched.
+    for name in ("foo.clj", "Foo.clj"):
+        (tmp_path / "content").write_text(name)
+        blob = _git(repository, "hash-object", "-w", str(tmp_path / "content"))
+        _git(repository, "update-index", "--add", "--cacheinfo", f"100644,{blob},src/{name}")
+    _git(repository, "update-index", "--add", "--cacheinfo", f"160000,{'a' * 40},src/submodule")
+    _git(repository, "commit", "-q", "-m", "x")
+    sha = _git(repository, "rev-parse", "HEAD")
+    config = tmp_path / "gitconfig"
+    config.write_text('[core]\nautocrlf = true\n[filter "shout"]\nsmudge = tr a-z A-Z\nrequired = true\n')
+    rule_runner.write_files({"3rdparty/jvm/BUILD": _target(repository, sha)})
+
+    env = {"GIT_CONFIG_GLOBAL": str(config)}
+    rule_runner.run_goal_rule(FetchGitDeps, global_args=_RESOLVES, args=["::"], env=env, env_inherit={*PYTHON_BOOTSTRAP_ENV, "HOME"})
+
+    assert list(_jars(rule_runner).values()) == [{**files, "windows.clj": "a\r\n", "foo.clj": "foo.clj", "Foo.clj": "Foo.clj"}]
 
 
 def test_ids_that_are_not_of_a_commit(rule_runner: RuleRunner, tmp_path: Path) -> None:
@@ -540,38 +560,21 @@ def test_jar_has_directories() -> None:
         assert jar.getinfo("a/").is_dir()
 
 
-def test_checkout_that_git_could_not_finish(tmp_path: Path) -> None:
-    """`git checkout` succeeds even so. The limit on the size of files stands for a full disk. Without `trap`, it would stop git."""
-    sha = _commit(tmp_path / "lib", {"src/big.clj": "x" * 300_000, "src/a.clj": "1"})
+def test_archive_that_git_could_not_finish(tmp_path: Path) -> None:
+    """The limit on the size of files stands for a full disk. Without `trap`, it would stop git."""
+    sha = _commit(tmp_path / "lib", {"src/big.clj": "x" * 300_000})
     for limit, works in (("unlimited", True), ("100", False)):
         work = tmp_path / limit
         work.mkdir()
         argv = ["bash", "-c", f"trap '' XFSZ; ulimit -f {limit}\n{_FETCH}", "fetch", "git", f"file://{tmp_path}/lib", sha]
         done = subprocess.run(argv, cwd=work, env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null"}, capture_output=True, text=True)
         assert (done.returncode == 0) == works, done.stderr
-    assert files_of_commit((tmp_path / "unlimited/committed").read_bytes()) == ["src/a.clj", "src/big.clj"]
-
-
-def test_file_that_the_disk_cannot_have() -> None:
-    """A Mac has one file for `Foo.clj` and `foo.clj`. That matters where the library's files are, and not elsewhere."""
-    entries = [FileEntry(path, EMPTY_FILE_DIGEST) for path in ("src/foo.clj", "test/bar.clj")]
-    checkout = Checkout(entries, ["src/foo.clj", "test/bar.clj", "test/Bar.clj"])
-    assert list(checkout.files_in("src")[0]) == ["foo.clj"]
-    with pytest.raises(GitLibraryError, match="`test/Bar.clj` of the commit is not in the checkout"):
-        checkout.files_in("test")
-    with pytest.raises(GitLibraryError, match="`deps.edn` of the commit is not in the checkout"):
-        Checkout([FileEntry("DEPS.edn", EMPTY_FILE_DIGEST)], ["DEPS.edn", "deps.edn"]).file("deps.edn")
 
 
 def test_links_that_multiply() -> None:
-    links = [SymlinkEntry(f"d{level}/{name}", f"../d{level + 1}") for level in range(40) for name in "ab"]
+    links = {f"d{level}/{name}": f"../d{level + 1}" for level in range(40) for name in "ab"}
     with pytest.raises(GitLibraryError, match="more than 100000 files"):
-        Checkout([*links, FileEntry("d40/f", EMPTY_FILE_DIGEST)]).files_in("d0")
-
-
-def test_files_of_commit() -> None:
-    listing = b"100644 blob 11\ta b.clj\x00120000 blob 22\tlink\x00160000 commit 33\tsubmodule\x00"
-    assert files_of_commit(listing) == ["a b.clj", "link"]
+        Commit({"d40/f": b""}, links).files_in("d0")
 
 
 _ADDRESS = Address("a")
