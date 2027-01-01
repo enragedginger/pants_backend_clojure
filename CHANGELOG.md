@@ -31,6 +31,12 @@ No option, field or target was renamed or removed. What can change without a cha
   as well, in rarer cases. See "Fixed" and "Changed".
 - **More dependencies are inferred**: Java classes that used to be left out as ambiguous. See
   "Fixed".
+- **Inferred dependencies no longer depend on `.clj-kondo/config.edn`**, which matters in two cases:
+  - With `:lint-as`, a macro of yours could be read as one that loads something, such as `clojure.core/import`.
+    Name what such a macro loads in the `dependencies` of the target. One that was read as
+    `clojure.core/comment` or the like hid the Java classes in it, and they are now inferred.
+  - Files that `:exclude-files` names are analysed too. If one of them has the same namespace as another file, Pants
+    warns that the namespace is ambiguous, and infers neither. Take such files out of the `sources` of their target.
 - `pants generate-deps-edn` writes a longer comment at the top of the file. Generate yours again if
   CI compares it.
 - A copy of, or link to, a directory of `:config-paths` that you keep in `.clj-kondo/` only so that Pants
@@ -52,11 +58,11 @@ No option, field or target was renamed or removed. What can change without a cha
   defined by such a macro.
 - A `#_{:clj-kondo/ignore [...]}` hint in front of a Java call no longer makes clj-kondo crash
   while it analyses namespaces, which stopped dependency inference for the whole resolve.
-- Hooks in `.clj-kondo/config.edn` no longer print "not found while loading hook" for every file
-  during inference. Hooks and linters set for one namespace, call or tag (`:config-in-ns`,
-  `:config-in-call`, `:config-in-tag`, or `:clj-kondo/config` on the `ns` form) no longer keep the
-  analysis from being cached, and `:skip-comments false` set there no longer has requires in
-  `(comment ...)` blocks inferred. `:lint-as` still counts, wherever it is set.
+- Dependency inference no longer reads `.clj-kondo/config.edn`, nor `:clj-kondo/config` on an `ns` form.
+  They are about linting, and got in the way: hooks printed "not found while loading hook" for every
+  file, some settings kept the analysis from being cached or had requires in `(comment ...)` blocks
+  inferred, a broken file stopped `test`, `check`, `package` and `repl`, and each edit had all files
+  analysed again. See "Upgrading" for what this can change.
 - A Java class is no longer reported as ambiguous between artifacts that merely share a Maven
   group: their JARs say which of them has it. The dependency is now inferred, where before it was
   left out with a warning. The JARs also give the dependency where a class is not under its
@@ -68,8 +74,7 @@ No option, field or target was renamed or removed. What can change without a cha
   `ClasspathSourceMissing`: the resources and files it groups are inferred instead.
 - `pants check` gives code the `file`, `files` and `relocated_files` it depends on, as `pants test`
   does. Code that reads one as it is loaded failed in `check` alone.
-- An error from clj-kondo during inference shows the end of its output, and names the file at
-  fault where several were analysed together.
+- An error from clj-kondo during inference shows the end of its output.
 - A compiled deploy jar built with `[jvm].reproducible_jars` runs its compiled code. Every file in
   the jar had the same time, and Clojure then compiles the source and passes over the classes: the
   application compiled itself, its libraries and Clojure each time it was started, and

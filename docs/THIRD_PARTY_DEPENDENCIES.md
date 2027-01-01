@@ -243,9 +243,8 @@ way, with an error naming the path.
 
 To know which file provides a namespace, inference reads every Clojure file in the resolve of the
 target it is working on. If clj-kondo cannot analyse one of them, nothing in that resolve can be
-inferred, and the error names the file and shows clj-kondo's output. A file with a syntax error
-does not cause this (it is still analysed); a broken `.clj-kondo/config.edn` that Pants can see
-is the usual reason.
+inferred, and the error names the files it was reading and shows clj-kondo's output. A file with a
+syntax error does not cause this: it is still analysed.
 
 ### "Could not read the JAR of ..."
 
