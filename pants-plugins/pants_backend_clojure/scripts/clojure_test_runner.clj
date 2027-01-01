@@ -1,7 +1,8 @@
 ;; Runs the tests of one namespace, writes a JUnit XML report of them, and exits 0 if they all pass.
 ;;
-;; Its arguments are the namespace, the path of the report and, unless the file is allowed to run
-;; no tests, what to say if it runs none.
+;; Its arguments are `run`, the namespace, the path of the report and, unless the file is allowed to
+;; run no tests, what to say if it runs none. For a file that has no namespace the first is `no-namespace`,
+;; and the second a name for the report. Nothing is loaded then, and the last is what is wrong.
 ;;
 ;; What the run prints is what clojure.test prints, by its own `report` methods, untouched. The
 ;; script puts a method of its own in front of four of them (a test beginning, a test ending, a
@@ -176,7 +177,7 @@
                        (every? #(zero? (get outcome % 0)) [:test :pass :fail :error]))]
   (when nothing-ran
     (swap! run update :cases conj
-           {:name "(no tests)"
+           {:name (if (= kind "no-namespace") "(finding the namespace)" "(no tests)")
             :nanos 0
             :problems [{:tag "error" :message (brief (first (clojure.string/split-lines no-tests-message))) :text no-tests-message}]})
     (binding [*out* *err*]

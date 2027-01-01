@@ -531,7 +531,7 @@ def test_file_with_no_namespace_has_a_report_that_says_so(rule_runner: RuleRunne
     suite = _report(rule_runner, result)
     assert (suite.get("name"), suite.get("tests"), suite.get("failures"), suite.get("errors")) == ("app.nothing_test", "1", "0", "1")
     [case] = suite.findall("testcase")
-    assert case.get("classname") == "app.nothing_test"
+    assert (case.get("name"), case.get("classname")) == ("(finding the namespace)", "app.nothing_test")
     [error] = case.findall("error")
     assert error.text is not None
     assert error.text.startswith("app/nothing_test.clj declares no Clojure namespace")

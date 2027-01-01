@@ -31,7 +31,9 @@
   (if (and (= kind "file") (part-of-another? what))
     (println (str "Skipped: " what " (it starts with in-ns, so it is part of a namespace that loads it and cannot be loaded alone)"))
     (try
-      (if (= kind "file") (load-by-path what) (require (symbol what)))
+      ;; What is loaded may look at them, to start if it is given any.
+      (binding [*command-line-args* nil]
+        (if (= kind "file") (load-by-path what) (require (symbol what))))
       (println (str "Loaded: " what))
       (catch Exception e
         (println (str "Failed to load " what ": " (.getMessage e)))

@@ -254,7 +254,7 @@ async def setup_clojure_test_for_target(
     # it for all tests. `require` finds them wherever they are on the classpath, since it takes
     # classes that are newer than the source.
     precompiled = {}
-    if clojure_test.precompile_libraries:
+    if clojure_test.precompile_libraries and namespace:
         libraries = await precompile_libraries(
             PrecompiledLibrariesRequest(
                 resolve=classpath.resolve,
@@ -294,7 +294,7 @@ async def setup_clojure_test_for_target(
     # What the runner says, as the one failure of the file, if no test was run.
     no_tests_message: str | None = None
     if namespace is None:
-        # That is a failure of this file, and no error, which would stop the other tests. Nothing is loaded.
+        # That is a failure of this file, and no error, which would stop the other tests.
         no_tests_message = _no_namespace_message(path)
     elif not request.field_set.allow_no_tests.value:
         no_tests_message = _no_tests_message(path, namespace, address.relative_file_path or path.rpartition("/")[2])
