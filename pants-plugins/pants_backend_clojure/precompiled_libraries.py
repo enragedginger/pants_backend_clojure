@@ -81,6 +81,7 @@ from pants_backend_clojure.first_party_namespaces import rules as first_party_na
 from pants_backend_clojure.jar_entries import JarEntries, JarEntriesRequest, list_jar_entries
 from pants_backend_clojure.jar_entries import rules as jar_entries_rules
 from pants_backend_clojure.scripts import script_namespaces
+from pants_backend_clojure.target_types import path_of
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
 from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
@@ -168,7 +169,7 @@ async def find_namespaces_among_resources(all_targets: AllTargets) -> Namespaces
 
     A `resources` target has no resolve, so these are for all of them.
     """
-    paths = [os.path.normpath(target[ResourceSourceField].file_path) for target in all_targets if target.has_field(ResourceSourceField)]
+    paths = [path_of(target[ResourceSourceField]) for target in all_targets if target.has_field(ResourceSourceField)]
     files = [PurePath(path) for path in paths if path.endswith(CLOJURE_SOURCE_EXTENSIONS)]
     # One without a source root is no error here: only what depends on it has to have one.
     roots = await get_optional_source_roots(SourceRootsRequest.for_files([str(file) for file in files]))

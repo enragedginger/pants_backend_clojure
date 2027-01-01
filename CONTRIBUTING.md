@@ -57,18 +57,19 @@ This does not test the packaging or the metadata of the plugin.
 
 ### Complete: a local wheel
 
-This tests the package as it is distributed. Build it in this repository:
+This tests the package as it is distributed. First raise `PLUGIN_VERSION` in `pants-plugins/BUILD` to one
+that is not published, such as `X.Y.Z.dev0`, and do not commit that. With a published version Pants may
+install that one from PyPI, without saying so. Then build the wheel in this repository:
 
 ```bash
 pants package pants-plugins:wheel
 ```
 
-Then, in the other project's `pants.toml`, with the version that is `PLUGIN_VERSION` in
-`pants-plugins/BUILD`:
+In the other project's `pants.toml`, with that version:
 
 ```toml
 [GLOBAL]
-plugins = ["pants-backend-clojure==X.Y.Z"]
+plugins = ["pants-backend-clojure==X.Y.Z.dev0"]
 backend_packages = [
     "pants_backend_clojure",
 ]
@@ -81,7 +82,7 @@ find_links = [
 
 After you build the wheel again, run Pants once with `--no-pantsd --no-local-cache` in the other
 project. Pants remembers the plugins that it has resolved by their requirement
-(`pants-backend-clojure==X.Y.Z`), not by what is in the wheel. Otherwise it does not install a wheel
+(`pants-backend-clojure==X.Y.Z.dev0`), not by what is in the wheel. Otherwise it does not install a wheel
 again that has the same version. (`[GLOBAL].plugins_force_resolve` does not change that.)
 
 ## License

@@ -49,10 +49,9 @@ from pants_backend_clojure.first_party_namespaces import (
     FirstPartyClojureNamespacesRequest,
     analyze_first_party_clojure_files,
     map_first_party_clojure_namespaces,
-    path_of,
 )
 from pants_backend_clojure.git_dependencies import GitLibraryNeedsRequest, find_needs_of_git_libraries
-from pants_backend_clojure.target_types import ClojureSourceField
+from pants_backend_clojure.target_types import ClojureSourceField, path_of
 
 
 @dataclass(frozen=True)

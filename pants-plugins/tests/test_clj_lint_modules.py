@@ -222,6 +222,22 @@ def test_file_patterns_of_a_module(rule_runner: RuleRunner) -> None:
     ]
 
 
+def test_pattern_for_a_file_with_a_question_mark_in_its_name(rule_runner: RuleRunner) -> None:
+    unused_binding = "(ns {})\n\n(let [x 1] 2)\n"
+    write(
+        rule_runner,
+        {
+            ".clj-kondo/config.edn": "{}\n",
+            "a/.clj-kondo/config.edn": r'{:exclude-files "^valid\\?[.]clj$"}',
+            "a/valid?.clj": unused_binding.format("valid?"),
+            "a/other?.clj": unused_binding.format("other?"),
+        },
+    )
+
+    # As Pants writes the names of these files in the targets that it makes for them.
+    assert findings(lint(rule_runner, ["a/valid[?].clj", "a/other[?].clj"])) == ["a/other?.clj:3:7: warning: unused binding x"]
+
+
 def test_only_some_files_of_a_module(rule_runner: RuleRunner) -> None:
     """From the root of the repository, no path would begin with `src/`, and nothing would be linted."""
     files = write(

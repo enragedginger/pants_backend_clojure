@@ -34,6 +34,7 @@ from pants_backend_clojure.target_types import (
     ClojureSourceField,
     ClojureSourceTarget,
     ClojureTestTarget,
+    path_of,
 )
 from pants_backend_clojure.workspace_jvm import CHROOT, java_command, java_env
 
@@ -218,7 +219,7 @@ async def _gather_source_roots(addresses: Addresses) -> set[str]:
     """
     trans_targets = await transitive_targets(TransitiveTargetsRequest(addresses), **implicitly())
     # The source field of a test is a kind of `ClojureSourceField`, so this has the tests too.
-    files = [tgt[ClojureSourceField].file_path for tgt in trans_targets.closure if tgt.has_field(ClojureSourceField)]
+    files = [path_of(tgt[ClojureSourceField]) for tgt in trans_targets.closure if tgt.has_field(ClojureSourceField)]
     if not files:
         return set()
     roots = await get_source_roots(SourceRootsRequest.for_files(files))

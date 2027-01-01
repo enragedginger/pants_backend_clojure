@@ -325,7 +325,21 @@ def test_makes_the_jar_of_that_commit(rule_runner: RuleRunner, tmp_path: Path, c
     assert 'asks for libraries that its `dependencies` do not name: b:c (:mvn/version "2")' in caplog.text
 
     again = _run(rule_runner, FetchGitDeps, "::")
-    assert again.stdout == "1 JAR already there.\n"
+    assert again.stdout == "1 JAR already there. To make one again, and be told again what it needs, use `--force`.\n"
+
+
+def test_what_a_library_needs_is_told_if_the_first_run_fails(
+    rule_runner: RuleRunner, tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    repository = tmp_path / "lib"
+    sha = _commit(repository, {"deps.edn": '{:deps {b/c {:mvn/version "2"}}}', "src/a.clj": "1"})
+    rule_runner.write_files({"3rdparty/jvm/BUILD": _target(repository, sha, dependencies=[":not-there"])})
+    with pytest.raises(ExecutionError, match="not-there"):
+        _run(rule_runner, FetchGitDeps, "::")
+
+    rule_runner.write_files({"3rdparty/jvm/BUILD": _target(repository, sha)})
+    assert "Wrote" in _run(rule_runner, FetchGitDeps, "::").stdout
+    assert "b:c" in caplog.text
 
 
 def test_paths_and_root(rule_runner: RuleRunner, tmp_path: Path) -> None:

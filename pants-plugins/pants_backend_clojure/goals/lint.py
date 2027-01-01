@@ -48,7 +48,7 @@ from pants_backend_clojure.clj_kondo_config import (
 )
 from pants_backend_clojure.clj_kondo_user_config import CONFIG_DIR, UserConfigRequest, find_user_config, module_of, nearest_config_dirs
 from pants_backend_clojure.subsystems.clj_kondo import CljKondo
-from pants_backend_clojure.target_types import CljKondoFieldSet, ClojureSourceField
+from pants_backend_clojure.target_types import CljKondoFieldSet, ClojureSourceField, path_of
 
 # Options that `[clj-kondo].args` may not have: see `clj_kondo_lint`.
 _ARGS_THAT_DEFEAT_THE_LINT = frozenset({"--dependencies", "--skip-lint", "--cache", "--cache-dir"})
@@ -115,10 +115,10 @@ async def partition_clj_kondo_by_resolve(
 
     resolves = sorted(resolves_to_field_sets)
     config_dirs = await nearest_config_dirs(
-        (target[ClojureSourceField].file_path for resolve in resolves for target in first_party_by_resolve[resolve]), clj_kondo
+        (path_of(target[ClojureSourceField]) for resolve in resolves for target in first_party_by_resolve[resolve]), clj_kondo
     )
     config_dirs_by_resolve = {
-        resolve: sorted({CONFIG_DIR, *(config_dirs[target[ClojureSourceField].file_path] for target in first_party_by_resolve[resolve])})
+        resolve: sorted({CONFIG_DIR, *(config_dirs[path_of(target[ClojureSourceField])] for target in first_party_by_resolve[resolve])})
         for resolve in resolves
     }
     all_config_dirs = sorted({config_dir for used in config_dirs_by_resolve.values() for config_dir in used})
@@ -143,7 +143,7 @@ async def partition_clj_kondo_by_resolve(
         return bool(clj_kondo_decides) or not (patterns.excludes(path) or patterns.hides_findings_of(path))
 
     field_sets_to_lint = {
-        resolve: [field_set for field_set in resolves_to_field_sets[resolve] if is_linted(field_set.sources.file_path)]
+        resolve: [field_set for field_set in resolves_to_field_sets[resolve] if is_linted(path_of(field_set.sources))]
         for resolve in resolves
     }
     resolves = [resolve for resolve in resolves if field_sets_to_lint[resolve]]
@@ -152,7 +152,7 @@ async def partition_clj_kondo_by_resolve(
         resolve: [
             target
             for target in first_party_by_resolve[resolve]
-            if len(config_dirs_by_resolve[resolve]) == 1 or is_analysed(target[ClojureSourceField].file_path)
+            if len(config_dirs_by_resolve[resolve]) == 1 or is_analysed(path_of(target[ClojureSourceField]))
         ]
         for resolve in resolves
     }
@@ -172,7 +172,7 @@ async def partition_clj_kondo_by_resolve(
     for resolve, analysis in zip(resolves, analyses, strict=True):
         by_config_dir: dict[str, list[CljKondoFieldSet]] = defaultdict(list)
         for field_set in field_sets_to_lint[resolve]:
-            by_config_dir[config_dirs[field_set.sources.file_path]].append(field_set)
+            by_config_dir[config_dirs[path_of(field_set.sources)]].append(field_set)
         for config_dir, field_sets in sorted(by_config_dir.items()):
             digest = await analysis_to_lint_with(analysis, config_dir, user_configs[config_dir])
             partitions.append(Partition(tuple(field_sets), CljKondoPartitionMetadata(resolve, digest, config_dir)))

@@ -16,7 +16,7 @@ from pants.source.source_root import SourceRootsRequest, get_source_roots
 from pants.util.logging import LogLevel
 
 from pants_backend_clojure.resolves import in_resolve
-from pants_backend_clojure.target_types import ClojureSourceField, ClojureTestSourceField
+from pants_backend_clojure.target_types import ClojureSourceField, ClojureTestSourceField, path_of
 
 
 @dataclass(frozen=True)
@@ -42,7 +42,7 @@ class ResolveSourceRoots:
 
 
 def _resource_files(targets: Iterable[Target]) -> set[str]:
-    return {target[ResourceSourceField].file_path for target in targets if target.has_field(ResourceSourceField)}
+    return {path_of(target[ResourceSourceField]) for target in targets if target.has_field(ResourceSourceField)}
 
 
 @rule(desc="Find the source roots of a JVM resolve", level=LogLevel.DEBUG)
@@ -61,9 +61,9 @@ async def find_resolve_source_roots(request: ResolveSourceRootsRequest, all_targ
         transitive_targets(TransitiveTargetsRequest([target.address for target in sources]), **implicitly()),
         transitive_targets(TransitiveTargetsRequest([target.address for target in tests]), **implicitly()),
     )
-    source_files = {target[ClojureSourceField].file_path for target in sources} | _resource_files(of_sources.closure)
-    test_files = ({target[ClojureSourceField].file_path for target in tests} | _resource_files(of_tests.closure)) - source_files
-    java_files = {target[JavaSourceField].file_path for target in of_resolve if request.java and target.has_field(JavaSourceField)}
+    source_files = {path_of(target[ClojureSourceField]) for target in sources} | _resource_files(of_sources.closure)
+    test_files = ({path_of(target[ClojureSourceField]) for target in tests} | _resource_files(of_tests.closure)) - source_files
+    java_files = {path_of(target[JavaSourceField]) for target in of_resolve if request.java and target.has_field(JavaSourceField)}
 
     roots = await get_source_roots(SourceRootsRequest.for_files([*source_files, *test_files, *java_files]))
 
