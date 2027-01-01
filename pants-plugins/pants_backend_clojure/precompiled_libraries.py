@@ -47,6 +47,7 @@ from dataclasses import dataclass
 from pathlib import PurePath
 
 from pants.core.target_types import ResourceSourceField
+from pants.engine.environment import ChosenLocalEnvironmentName, EnvironmentName
 from pants.engine.fs import EMPTY_DIGEST, CreateDigest, Digest, DigestSubset, FileContent, PathGlobs, RemovePrefix
 from pants.engine.intrinsics import (
     create_digest,
@@ -242,14 +243,24 @@ def _failed_namespaces_message(resolve: str, failed: Mapping[str, str]) -> str:
     )
 
 
+async def _output_of(process: JvmProcess, resolve: str, what: str) -> Digest | None:
+    """What a step of precompiling wrote. If it fails, nothing, and a warning that says so."""
+    result = await execute_process(await jvm_process(**implicitly({process: JvmProcess})), **implicitly())
+    if result.exit_code != 0:
+        logger.warning(_process_failed_message(resolve, what, result))
+        return None
+    return result.output_digest
+
+
 @rule(desc="Precompile Clojure libraries", level=LogLevel.DEBUG)
-async def precompile_libraries(request: PrecompiledLibrariesRequest) -> PrecompiledLibraries:
+async def precompile_libraries(request: PrecompiledLibrariesRequest, local: ChosenLocalEnvironmentName) -> PrecompiledLibraries:
     resolve = request.resolve.name
     first_party_request = FirstPartyClojureNamespacesRequest(resolve)
+    # The first-party code in the local environment, as for dependency inference, which has asked for the same.
     lockfile, first_party_files, first_party, among_resources = await concurrently(
         get_coursier_lockfile_for_resolve(request.resolve),
-        analyze_first_party_clojure_files(first_party_request, **implicitly()),
-        map_first_party_clojure_namespaces(first_party_request, **implicitly()),
+        analyze_first_party_clojure_files(first_party_request, **implicitly({local.val: EnvironmentName})),
+        map_first_party_clojure_namespaces(first_party_request, **implicitly({local.val: EnvironmentName})),
         find_namespaces_among_resources(**implicitly()),
     )
     if all((entry.coord.group, entry.coord.artifact) in _CLOJURE_ITSELF for entry in lockfile.entries):
@@ -308,9 +319,8 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
         timeout_seconds=_TIMEOUT_SECONDS,
         use_nailgun=False,
     )
-    compiler = await execute_process(await jvm_process(**implicitly({changing: JvmProcess})), **implicitly())
-    if compiler.exit_code != 0:
-        logger.warning(_process_failed_message(resolve, "prepare to compile", compiler))
+    compiler = await _output_of(changing, resolve, "prepare to compile")
+    if compiler is None:
         return _NOTHING_PRECOMPILED
 
     def step(name: str, argv: tuple[str, ...], digest: Digest, **kwargs) -> JvmProcess:
@@ -331,13 +341,12 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
         ("requested", "compiled"),
         script,
         classpath_entries=("__compiler/changed", *library_jars),
-        inputs={"__compiler": compiler.output_digest},
+        inputs={"__compiler": compiler},
         extra_jvm_options=jvm_options,
         output_files=("compiled/classes.jar", "compiled/compiled.edn"),
     )
-    compiled = await execute_process(await jvm_process(**implicitly({compiling: JvmProcess})), **implicitly())
-    if compiled.exit_code != 0:
-        logger.warning(_process_failed_message(resolve, "compile", compiled))
+    compiled = await _output_of(compiling, resolve, "compile")
+    if compiled is None:
         return _NOTHING_PRECOMPILED
 
     checking = step(
@@ -345,19 +354,16 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
         ("__compiled/compiled", "checked"),
         script,
         classpath_entries=("__compiled/compiled/classes.jar", *library_jars),
-        inputs={"__compiled": compiled.output_digest},
+        inputs={"__compiled": compiled},
         extra_jvm_options=jvm_options,
         output_directories=("checked/jars",),
         output_files=("checked/precompiled.json",),
     )
-    checked = await execute_process(await jvm_process(**implicitly({checking: JvmProcess})), **implicitly())
-    if checked.exit_code != 0:
-        logger.warning(_process_failed_message(resolve, "load", checked))
+    checked = await _output_of(checking, resolve, "load")
+    if checked is None:
         return _NOTHING_PRECOMPILED
 
-    [report_file] = await get_digest_contents(
-        await digest_subset_to_digest(DigestSubset(checked.output_digest, PathGlobs(["checked/precompiled.json"])))
-    )
+    [report_file] = await get_digest_contents(await digest_subset_to_digest(DigestSubset(checked, PathGlobs(["checked/precompiled.json"]))))
     report = json.loads(report_file.content)
     if report["failed"]:
         logger.warning(_failed_namespaces_message(resolve, report["failed"]))
@@ -367,7 +373,7 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest) -> Precompi
         f"{len(report['from_source'])} are loaded from source{':' if from_source else '.'}{from_source}"
     )
 
-    jars = await remove_prefix(RemovePrefix(checked.output_digest, "checked")) if report["jars"] else EMPTY_DIGEST
+    jars = await remove_prefix(RemovePrefix(checked, "checked")) if report["jars"] else EMPTY_DIGEST
     digests = await concurrently(digest_subset_to_digest(DigestSubset(jars, PathGlobs([f"jars/{jar}"]))) for jar in report["jars"])
     digests = await concurrently(remove_prefix(RemovePrefix(digest, "jars")) for digest in digests)
     return PrecompiledLibraries(

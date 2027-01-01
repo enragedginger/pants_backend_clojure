@@ -19,7 +19,7 @@ from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, prepare_jdk_environm
 from pants.jvm.resolve import jvm_tool
 from pants.jvm.resolve.common import ArtifactRequirement, ArtifactRequirements
 from pants.jvm.resolve.coordinate import Coordinate
-from pants.jvm.resolve.coursier_fetch import ToolClasspathRequest, materialize_classpath_for_tool
+from pants.jvm.resolve.coursier_fetch import ToolClasspath, ToolClasspathRequest, materialize_classpath_for_tool
 from pants.jvm.resolve.jvm_tool import JvmToolBase
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmJdkField, JvmResolveField
@@ -38,41 +38,6 @@ from pants_backend_clojure.target_types import (
     ClojureTestTarget,
 )
 from pants_backend_clojure.workspace_jvm import CHROOT, java_command, java_env
-
-
-def _repl_argv(
-    setup: _ReplSetup,
-    bash: BashBinary,
-    tool_classpath: Iterable[str],
-    jvm_options: Iterable[str],
-    main: Iterable[str],
-) -> tuple[str, ...]:
-    """The command line of a REPL: the JVM, its classpath, its options, and what it is to run.
-
-    Each part is put where it belongs as it is made. The source roots are in the workspace; the
-    JARs, of the targets and of the tool (`tool_classpath`, already under `{chroot}`), and the JDK
-    are Pants' to provide. Nothing is rewritten afterwards, so a JVM option is passed on as the
-    user wrote it, whatever is in it.
-
-    The options are those of `[jvm].global_options`, then the one that has `clojure.main` print
-    what it knows of an exception it ends on (left alone it puts that in a temporary file, and
-    prints the file's name), then `jvm_options`: a JVM takes the last of two settings of one thing.
-    """
-    jdk = setup.jdk
-    # Pants' classpath for a Clojure target has its source files as entries, which is how they
-    # reach the goals that run in a sandbox. Here they are read from the source roots, as they
-    # are in the workspace, and a source file is no entry of a JVM's classpath: only the JARs are.
-    jars = [entry for entry in setup.classpath.args(prefix=CHROOT) if entry.endswith(".jar")]
-    classpath = [*sorted(setup.source_roots), *jars, *tool_classpath]
-    return (
-        *java_command(bash, jdk),
-        "-cp",
-        ":".join(classpath),
-        *jdk.global_jvm_options,
-        "-Dclojure.main.report=stderr",
-        *jvm_options,
-        *main,
-    )
 
 
 class ClojureReplSubsystem(Subsystem):
@@ -363,6 +328,43 @@ async def _prepare_repl_setup(
     )
 
 
+async def _repl_request(
+    setup: _ReplSetup, bash: BashBinary, main: Iterable[str], jvm_options: Iterable[str], tool: ToolClasspath | None = None
+) -> ReplRequest:
+    """A REPL that runs `main` with the JARs of the targets, and then those of `tool`, on its classpath.
+
+    It runs in the workspace and reads the source files there, by their source roots, so it sees
+    edits. Pants only provides the JARs and the JDK. Each part of the command line is put where it
+    belongs as it is made. Nothing is rewritten afterwards, so a JVM option is passed on as the user
+    wrote it, whatever is in it.
+
+    The options are those of `[jvm].global_options`, then the one that has `clojure.main` print
+    what it knows of an exception it ends on (left alone it puts that in a temporary file, and
+    prints the file's name), then `jvm_options`: a JVM takes the last of two settings of one thing.
+    """
+    jdk = setup.jdk
+    # Pants' classpath for a Clojure target has its source files as entries, which is how they
+    # reach the goals that run in a sandbox. A source file is no entry of a JVM's classpath, though.
+    jars = [entry for entry in setup.classpath.args(prefix=CHROOT) if entry.endswith(".jar")]
+    classpath = [*sorted(setup.source_roots), *jars, *(tool.classpath_entries(CHROOT) if tool else ())]
+    return ReplRequest(
+        digest=await merge_digests(MergeDigests([*setup.classpath.digests(), *([tool.digest] if tool else [])])),
+        args=(
+            *java_command(bash, jdk),
+            "-cp",
+            ":".join(classpath),
+            *jdk.global_jvm_options,
+            "-Dclojure.main.report=stderr",
+            *jvm_options,
+            *main,
+        ),
+        extra_env=java_env(jdk),
+        immutable_input_digests=jdk.immutable_input_digests,
+        append_only_caches=jdk.append_only_caches,
+        run_in_workspace=True,
+    )
+
+
 class ClojureRepl(ReplImplementation):
     """Standard clojure.main REPL.
 
@@ -381,29 +383,9 @@ async def create_clojure_repl_request(
     jvm: JvmSubsystem,
 ) -> ReplRequest:
     """Create ReplRequest for standard Clojure REPL."""
-    # Use shared setup logic
-    setup = await _prepare_repl_setup(
-        repl.addresses,
-        clojure_repl_subsystem.load_resolve_sources,
-        jvm,
-    )
+    setup = await _prepare_repl_setup(repl.addresses, clojure_repl_subsystem.load_resolve_sources, jvm)
 
-    # For run_in_workspace=True, don't include source files in digest - they'll be
-    # loaded from the workspace. Only include classpath JARs.
-    input_digest = await merge_digests(
-        MergeDigests(setup.classpath.digests()),
-    )
-
-    return ReplRequest(
-        digest=input_digest,
-        args=_repl_argv(setup, bash, (), clojure_repl_subsystem.jvm_options, ("clojure.main", "--repl")),
-        extra_env=java_env(setup.jdk),
-        immutable_input_digests=setup.jdk.immutable_input_digests,
-        append_only_caches=setup.jdk.append_only_caches,
-        # run_in_workspace=True allows the REPL to see live file changes in the workspace.
-        # Source files are read from the workspace, by the source roots on the classpath.
-        run_in_workspace=True,
-    )
+    return await _repl_request(setup, bash, ("clojure.main", "--repl"), clojure_repl_subsystem.jvm_options)
 
 
 class ClojureNRepl(ReplImplementation):
@@ -431,12 +413,7 @@ async def create_nrepl_request(
     jvm: JvmSubsystem,
 ) -> ReplRequest:
     """Create ReplRequest for nREPL server."""
-    # Use shared setup logic
-    setup = await _prepare_repl_setup(
-        repl.addresses,
-        clojure_repl_subsystem.load_resolve_sources,
-        jvm,
-    )
+    setup = await _prepare_repl_setup(repl.addresses, clojure_repl_subsystem.load_resolve_sources, jvm)
 
     # Get nREPL artifact requirement
     nrepl_artifact = ArtifactRequirement(
@@ -452,17 +429,6 @@ async def create_nrepl_request(
     nrepl_classpath = await materialize_classpath_for_tool(
         ToolClasspathRequest(
             artifact_requirements=ArtifactRequirements([nrepl_artifact, *nrepl_subsystem.extra_artifact_requirements()]),
-        ),
-    )
-
-    # For run_in_workspace=True, don't include source files in digest - they'll be
-    # loaded from the workspace. Only include classpath JARs and nREPL.
-    input_digest = await merge_digests(
-        MergeDigests(
-            [
-                *setup.classpath.digests(),
-                nrepl_classpath.digest,
-            ]
         ),
     )
 
@@ -483,16 +449,7 @@ async def create_nrepl_request(
         *nrepl_subsystem.middleware_args(),
     )
 
-    return ReplRequest(
-        digest=input_digest,
-        args=_repl_argv(setup, bash, nrepl_classpath.classpath_entries(CHROOT), clojure_repl_subsystem.jvm_options, main),
-        extra_env=java_env(setup.jdk),
-        immutable_input_digests=setup.jdk.immutable_input_digests,
-        append_only_caches=setup.jdk.append_only_caches,
-        # run_in_workspace=True allows the REPL to see live file changes in the workspace.
-        # Source files are read from the workspace, by the source roots on the classpath.
-        run_in_workspace=True,
-    )
+    return await _repl_request(setup, bash, main, clojure_repl_subsystem.jvm_options, nrepl_classpath)
 
 
 class ClojureRebelRepl(ReplImplementation):
@@ -516,48 +473,15 @@ async def create_rebel_repl_request(
     jvm: JvmSubsystem,
 ) -> ReplRequest:
     """Create ReplRequest for Rebel Readline REPL."""
-    # Use shared setup logic
-    setup = await _prepare_repl_setup(
-        repl.addresses,
-        clojure_repl_subsystem.load_resolve_sources,
-        jvm,
-    )
+    setup = await _prepare_repl_setup(repl.addresses, clojure_repl_subsystem.load_resolve_sources, jvm)
 
     # The JARs of Rebel Readline, as its lockfile has them. They come after the JARs of the
     # targets on the classpath, so the Clojure that Rebel Readline was built with gives way to
     # the one the code uses.
     rebel_classpath = await materialize_classpath_for_tool(classpath_request_of(rebel_subsystem))
 
-    # For run_in_workspace=True, don't include source files in digest - they'll be
-    # loaded from the workspace. Only include classpath JARs and Rebel Readline.
-    input_digest = await merge_digests(
-        MergeDigests(
-            [
-                *setup.classpath.digests(),
-                rebel_classpath.digest,
-            ]
-        ),
-    )
-
-    # Rebel Readline is a Clojure namespace, invoked via clojure.main -m
-    main = ("clojure.main", "-m", "rebel-readline.main")
-
-    return ReplRequest(
-        digest=input_digest,
-        args=_repl_argv(
-            setup,
-            bash,
-            rebel_classpath.classpath_entries(CHROOT),
-            (*clojure_repl_subsystem.jvm_options, *rebel_subsystem.jvm_options),
-            main,
-        ),
-        extra_env=java_env(setup.jdk),
-        immutable_input_digests=setup.jdk.immutable_input_digests,
-        append_only_caches=setup.jdk.append_only_caches,
-        # run_in_workspace=True allows the REPL to see live file changes in the workspace.
-        # Source files are read from the workspace, by the source roots on the classpath.
-        run_in_workspace=True,
-    )
+    jvm_options = (*clojure_repl_subsystem.jvm_options, *rebel_subsystem.jvm_options)
+    return await _repl_request(setup, bash, ("clojure.main", "-m", "rebel-readline.main"), jvm_options, rebel_classpath)
 
 
 def rules():

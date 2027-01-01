@@ -346,9 +346,6 @@ def test_source_only_deploy_jar_includes_custom_classpath_entry_target(
 ) -> None:
     """The source-only JAR path (main="clojure.main") should also include
     custom ClasspathEntryRequest target outputs in the final JAR.
-
-    This covers the other branch in package.py — source files are packaged
-    directly via Python zipfile rather than delegating to tools.build.
     """
     setup_rule_runner(rule_runner)
     rule_runner.write_files(

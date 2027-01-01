@@ -108,6 +108,8 @@ No option, field or target was renamed or removed. What can change without a cha
 
 ### Changed
 
+- `pants test`, `check` and `package` no longer start clj-kondo again for each test file, checked file or
+  jar to find out its namespaces. They use what dependency inference has found out.
 - The plugin is tested against the release of Pants 2.34, where it was tested against a release
   candidate. In a large repository 2.34.0 is much the better choice: 2.33 can take minutes to
   start a test after some edits
