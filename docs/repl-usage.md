@@ -21,13 +21,9 @@ pants repl --shell=clojure projects/example/project-a/src:java17
 - **The target.** The REPL's classpath is that of the targets it is given. With no target there
   is no Clojure on it, and the JVM ends with `Could not find or load main class clojure.main`.
 
-### Target Address Format
-
-The example targets of this repository are named after their resolve:
-- Directory target: `projects/example/project-a/src:java17`
-- File target: `projects/example/project-a/src/example/project_a/core.clj:../../java17`
-
-Use `pants list <directory>::` to see available targets.
+The examples here use the targets of this repository, which are named after their resolve.
+`pants list <directory>::` lists the targets of yours. One file is a target too, such as
+`src/myapp/core.clj`.
 
 ## REPL Variants
 
@@ -124,7 +120,7 @@ pants repl --shell=rebel projects/example/project-a/src:java17
 The classpath of a REPL is, in this order:
 
 1. **The source roots** of the Clojure files it loads, as directories of the workspace. These
-   are Pants' source roots (see "Source roots" in the README). They are read as they are on
+   are Pants' [source roots](../README.md#source-roots). They are read as they are on
    disk, which is what makes an edit visible to the running REPL.
 2. **The JARs** those targets depend on, as they were when the REPL started: third-party
    libraries from the lockfile, first-party Java compiled by Pants, and resources. A change to
@@ -181,34 +177,26 @@ in a JAR.
 
 ## The JDK
 
-A resolve is a set of third-party dependencies with a lockfile. It is not a JDK, and a
-resolve named `java17` runs on whatever JDK its targets ask for. The JDK is chosen by:
+The JDK is that of the targets given on the command line: their `jdk` field, or else `[jvm].jdk` in
+`pants.toml`. The name of a resolve has no say in it (see [JDK](../README.md#jdk) in the README), nor
+have the other targets that `load_resolve_sources` adds. If the given targets name different JDKs,
+the newest is used.
 
-- the `jdk` field of a target, for example `clojure_sources(jdk="temurin:17")`;
-- or else `[jvm].jdk` in `pants.toml`.
-
-A REPL takes it from the targets it was given on the command line, and not from the others
-that `load_resolve_sources` adds. If the given targets name different JDKs, the newest is used.
-
-In this repository `projects/example/project-a/src:java17` sets no `jdk`, and `[jvm].jdk` is
-`temurin:11`:
+In this repository `projects/example/project-a/src:java17` has `jdk="temurin:17"`:
 
 ```clojure
 user=> (System/getProperty "java.specification.version")
-"11"
+"17"
 ```
 
 ## Configuration Options
 
 ### Clojure REPL
 
-```bash
-# View all options
-pants help clojure-repl
-pants help-advanced clojure-repl  # jvm_options is listed here
-```
+To see all options, run `pants help` and `pants help-advanced` with `clojure-repl`, `nrepl` or
+`rebel-repl`. The JVM options are among the advanced ones.
 
-- `--[no-]clojure-repl-load-resolve-sources`: Load all sources in resolve (default: True)
+- `--[no-]clojure-repl-load-resolve-sources`: see [What a REPL Can Load](#what-a-repl-can-load)
 - `--clojure-repl-jvm-options="['-Xmx4g', '-Djdk.attach.allowAttachSelf']"`: JVM options for
   the REPL, of whichever shell. They come after those of `[jvm].global_options`, which a
   REPL gets like every other JVM that Pants starts. Pants sets no heap size for a REPL, so
@@ -225,24 +213,11 @@ pants help-advanced clojure-repl  # jvm_options is listed here
 
 ### nREPL
 
-```bash
-# View all options
-pants help nrepl
-```
-
-- `--nrepl-port=<port>`: Port to bind to (default: 0, a free port that the OS picks)
-- `--nrepl-host=<host>`: Host to bind to (default: 127.0.0.1)
-- `--nrepl-version=<version>`: nREPL version (default: 1.4.0)
-- `--nrepl-extra-artifacts=<group:artifact:version>`: More JARs for the server, such as an
-  editor's middleware (see "Editor middleware" above)
-- `--nrepl-middleware=<ns/var>`: Middleware to start the server with
+`--nrepl-port`, `--nrepl-host`, `--nrepl-extra-artifacts` and `--nrepl-middleware` are described
+[above](#nrepl-server-for-ide-integration). `--nrepl-version=<version>` is the version of nREPL
+(default: 1.4.0).
 
 ### Rebel Readline
-
-```bash
-# View all options
-pants help-advanced rebel-repl
-```
 
 - `--rebel-repl-jvm-options=<options>`: JVM options for this shell only, after those of
   `[clojure-repl].jvm_options`
@@ -265,56 +240,31 @@ pants help-advanced rebel-repl
 
 ## Troubleshooting
 
-### "'python' is not a registered REPL"
+### "'python' is not a registered REPL", or a Python REPL starts
 
-**Cause**: No `--shell` was given, and Pants' default shell is `python`. (In a repository
-with the Python backend, a Python REPL starts instead.)
-
-**Solution**: Add `--shell=clojure` (or `nrepl`/`rebel`), or set `[repl].shell` in `pants.toml`.
-
-```bash
-pants repl --shell=clojure projects/example/project-a/src:java17
-```
+No `--shell` was given: see [Starting a REPL](#starting-a-repl).
 
 ### "Could not find or load main class clojure.main"
 
-**Cause**: There is no Clojure on the REPL's classpath. Either no target was given, or
-nothing the given targets depend on brings `org.clojure:clojure` with it.
-
-**Solution**: Give a target, and see that it depends on a `jvm_artifact` for Clojure:
-
-```bash
-pants repl --shell=clojure projects/example/project-a/src:java17
-pants dependencies --transitive projects/example/project-a/src:java17
-```
+There is no Clojure on the REPL's classpath, because no target was given, or none that depends on
+Clojure. Give it a Clojure target.
 
 ### "Could not locate ... on classpath" for a namespace whose file is there
 
-**Cause**: The file is not where its namespace says, counted from a source root that Pants
-knows of. Pants warns of this ("a namespace that cannot be loaded from the source root Pants
-has for the file") when it works out the dependencies of Clojure code, once after each
-change; `generate-deps-edn` alone does not get that far.
+The file is not where its namespace says, counted from a source root that Pants knows of. Pants
+warns of this ("a namespace that cannot be loaded from the source root Pants has for the file") when
+it works out the dependencies of Clojure code, once after each change.
 
-**Solution**: Tell Pants its source roots: see "Source roots" in the README. `pants roots`
-lists the ones it has found.
+Tell Pants its [source roots](../README.md#source-roots). `pants roots` lists the ones it has found.
 
 ### "Address already in use" (nREPL)
 
-**Cause**: A fixed port was set (`--nrepl-port` or `[nrepl].port`) and it is already in use.
-The default, 0, cannot collide.
-
-**Solution**: Specify a different port, or 0 to have nREPL take a free one (it prints the
-port and writes it to `.nrepl-port`):
-
-```bash
-pants repl --shell=nrepl --nrepl-port=7889 projects/example/project-a/src:java17
-pants repl --shell=nrepl --nrepl-port=0 projects/example/project-a/src:java17
-```
+The port that `--nrepl-port` or `[nrepl].port` sets is in use. Choose another, or 0 to have the OS
+pick a free one.
 
 ## Working with Multiple Resolves
 
-If your project uses multiple JVM resolves, give a target of the one you want. In this
-repository each example directory has a target for each of two resolves:
+Give a target of the resolve that you want:
 
 ```bash
 pants repl --shell=clojure projects/example/project-a/src:java17
@@ -322,8 +272,8 @@ pants repl --shell=clojure projects/example/project-a/src:java21
 ```
 
 The REPL loads the Clojure targets of that resolve and its third-party libraries, and not
-those of the other. (Files are another matter: see "What a REPL Can Load". And the JDK is
-not the resolve's to choose: see "The JDK".) Targets of two resolves cannot be given at once.
+those of the other. (Files are another matter: see [What a REPL Can Load](#what-a-repl-can-load).)
+Targets of two resolves cannot be given at once.
 
 ## See Also
 
