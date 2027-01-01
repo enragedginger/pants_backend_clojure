@@ -312,12 +312,12 @@ _CONFIGURED_IN_METADATA = _DEFINES["one/src/one/macros.clj"].replace("mkvar ", "
         ),
         pytest.param(
             {
-                "one/.clj-kondo/config.edn": '{:config-paths ["../shared"]}\n',
-                "one/shared/config.edn": _IS_COMMENT,
+                ".clj-kondo/config.edn": _IS_COMMENT,
+                "one/.clj-kondo/config.edn": "{}\n",
                 "one/.clj-kondo/imports/org/lib/config.edn": _IS_DEF,
             },
             True,
-            id="imports-before-config-paths",
+            id="imports-of-a-module-after-the-root",
         ),
         pytest.param(
             {

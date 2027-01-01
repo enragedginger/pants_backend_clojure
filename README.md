@@ -673,8 +673,7 @@ in `:config-paths`. Some details:
   `**/*.clj` does, the hooks are taken for code of the module. Exclude them: `"!**/.clj-kondo/**"`.
 - What the macros of all modules define is worked out in one step, with all configurations
   combined. So a macro should have the same configuration in every module that configures it, and two
-  different hooks should not have the same namespace. Do not use `^:replace` in a file that a
-  module's `config.edn` includes with `#include`: it would drop what the other modules say.
+  different hooks should not have the same namespace.
 
 To lint without any knowledge of third-party dependencies:
 
@@ -694,7 +693,7 @@ library_configs_only = true
 In a large repository whose macros carry clj-kondo configuration in their metadata
 (`:clj-kondo/lint-as` and the like), linting after an edit can be made faster. clj-kondo applies such
 configuration only from its next run on, so Pants has it analyse all of your files twice. This has it
-analyse the few files with such macros first, and then all files once:
+analyse the few files with such macros first, and then all files, usually once:
 
 ```toml
 [clj-kondo]

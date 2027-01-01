@@ -91,11 +91,8 @@ _CACHED_ANALYSIS = tuple(f"{CACHE_DIR}/v1/{language}" for language in ("clj", "c
 # What libraries and macros say, in an analysis with the configurations of several modules.
 _ANALYSIS_CONFIG_DIR = ".pants-clj-kondo/found"
 
-# `#_:clj-kondo/ignore` and `#_{:clj-kondo/ignore [...]}` apply to the next form, and configuration
-# in an `ns` form applies to that namespace. Neither configures a macro, and most files that
-# mention clj-kondo do so for one of these.
-_IGNORE_HINT = re.compile(rb"#_\s*(?::clj-kondo/ignore|\{\s*:clj-kondo/ignore[^{}]*\})")
-_NS_FORM = re.compile(rb"^\(ns\s.*?(?=^[^\s;)]|\Z)", re.MULTILINE | re.DOTALL)
+# What a macro says about itself starts with this. So does a hint in front of any form, which is after a `#_`.
+_CONFIGURES_A_MACRO = re.compile(rb"(?<!#_)(?<!#_ )(?<!#_\{):clj-kondo/")
 
 # How often one analysis is run at most, while it keeps finding new configuration in macros.
 _MAX_ANALYSES = 5
@@ -107,14 +104,6 @@ _MAX_FILE_ARGUMENTS = 200_000
 # clj-kondo's exit codes for "no findings", "warnings" and "errors". Any other is clj-kondo
 # itself failing.
 _LINTED = (0, 2, 3)
-
-
-def may_configure_macros(source: bytes) -> bool:
-    """Whether a source file may have a macro, or a function, with configuration in its metadata.
-
-    A wrong "no" only costs time: the analysis of all files then finds configuration that the first step did not.
-    """
-    return b"clj-kondo" in source and b"clj-kondo" in _NS_FORM.sub(b"", _IGNORE_HINT.sub(b"", source), count=1)
 
 
 def _extra_config_dir(config_dir: str) -> str | None:
@@ -216,54 +205,15 @@ def _to_analyse(files: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(sorted({file.split("/")[0] for file in files} - {CONFIG_DIR}))
 
 
-async def _analysis_in_one_pass(
-    resolve: str,
-    description: str,
-    analyse_sources: tuple[str, ...],
-    sources: Snapshot,
-    with_config: Digest,
-    analysis: Digest,
-    config_dir: str,
-) -> Digest | None:
-    """Analyse the files that may have macros with configuration first, and then all files once.
+def _may_configure_macros(source: bytes) -> bool:
+    """A file that this misses is analysed with all the others, and then once more with what that found."""
+    # What an `ns` form says is for its file. It ends before the next line that begins with a parenthesis.
+    _, ns, rest = source.partition(b"(ns ")
+    return bool(_CONFIGURES_A_MACRO.search(rest.partition(b"\n(")[2] if ns else source))
 
-    `analysis` is what is known before. An edit of a file without such macros only repeats the second step.
 
-    Returns nothing if this is not the way: if no file has such macros, or if the second step finds
-    other configuration than the first. That is so where such a macro defines another one, and where two
-    files have the same namespace, as clj-kondo only keeps the configuration of the last one.
-    """
-    contents = await get_digest_contents(sources.digest)
-    with_macros = tuple(sorted(file.path for file in contents if may_configure_macros(file.content)))
-    if not with_macros:
-        return None
-    macro_configs = macro_configs_in(config_dir)
-    only_with_macros = await subset(sources.digest, [glob.escape(file) for file in with_macros])
-    before = await _analysis_of(
-        f"Look for clj-kondo configuration in the macros of {pluralize(len(with_macros), 'file')} of the resolve `{resolve}`",
-        (*analyse_sources, *_to_analyse(with_macros)),
-        await merge_digests(MergeDigests([with_config, only_with_macros, analysis])),
-        macro_configs,
-        _extra_config_dir(config_dir),
-    )
-    # Not the analysis of these files: that was done without the configuration.
-    of_libraries = await subset(analysis, files_in(_CACHED_ANALYSIS))
-    after = await _analysis_of(
-        description,
-        (*analyse_sources, *_to_analyse(sources.files)),
-        await merge_digests(MergeDigests([with_config, sources.digest, of_libraries, before])),
-        (*_CACHED_ANALYSIS, *macro_configs),
-        _extra_config_dir(config_dir),
-    )
-    if await subset(after, files_in(macro_configs)) == await subset(before, files_in(macro_configs)):
-        return after
-    logger.warning(
-        f"`[clj-kondo].single_analysis_pass` does not work for the resolve `{resolve}`: a macro with clj-kondo configuration in its "
-        "metadata defines another such macro, a file with such a macro has the same namespace as another file, or Pants did not "
-        "recognise such a macro in the source. Pants now analyses all files again, as it does without the option. So the option "
-        "costs time for this resolve. Turn it off, unless it saves more in another resolve."
-    )
-    return None
+async def _files_that_may_configure_macros(sources: Snapshot) -> tuple[str, ...]:
+    return tuple(sorted(file.path for file in await get_digest_contents(sources.digest) if _may_configure_macros(file.content)))
 
 
 @dataclass(frozen=True)
@@ -381,16 +331,16 @@ async def analyse_resolve(
         )
     )
 
-    in_one_pass = None
-    if clj_kondo.single_analysis_pass:
-        in_one_pass = await _analysis_in_one_pass(
-            resolve, description, analyse_sources, sources.snapshot, with_config, analysis, config_dir
-        )
-    if in_one_pass is not None:
-        analysis = in_one_pass
-    else:
-        with_sources = await merge_digests(MergeDigests([with_config, sources.snapshot.digest]))
-        analysis = await _settled_analysis_of(description, (*analyse_sources, *_to_analyse(files)), with_sources, analysis, config_dir)
+    steps = [(description, files)]
+    if clj_kondo.single_analysis_pass and (macro_files := await _files_that_may_configure_macros(sources.snapshot)):
+        # With these first, one run is usually enough for all files, and an edit of another file only repeats that one.
+        look_for = f"Look for clj-kondo configuration in the macros of {pluralize(len(macro_files), 'file')} of the resolve `{resolve}`"
+        steps.insert(0, (look_for, macro_files))
+    for description, step_files in steps:
+        only_files = await subset(sources.snapshot.digest, [glob.escape(file) for file in step_files])
+        with_files = await merge_digests(MergeDigests([with_config, only_files]))
+        argv = (*analyse_sources, *_to_analyse(step_files))
+        analysis = await _settled_analysis_of(description, argv, with_files, analysis, config_dir)
 
     return ResolveAnalysis(
         cache=await merge_digests(MergeDigests([scaffold, await subset(analysis, cache_files)])),

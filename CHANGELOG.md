@@ -137,8 +137,8 @@ No option, field or target was renamed or removed. What can change without a cha
   this off. See "Linting with clj-kondo" in the README.
 - `[clj-kondo].single_analysis_pass` makes linting after an edit faster in a large repository whose macros
   carry clj-kondo configuration in their metadata (`:clj-kondo/lint-as` and the like). Pants analyses all
-  first-party files twice there. With this option it analyses the few files with such macros first, and
-  then all files once. It is off by default, because it can lead to wrong findings in code with
+  first-party files twice there. With this option it analyses the few files that may have such macros
+  first, and then all files, usually once. It is off by default, because it can lead to wrong findings in code with
   `:refer :all` or certain hooks. See "Linting with clj-kondo" in the README.
 - `pants check` prints one line for a file, `Loaded:`, `Failed to load` or `Skipped:`, without the counts
   and the summary ("Check PASSED") around it.

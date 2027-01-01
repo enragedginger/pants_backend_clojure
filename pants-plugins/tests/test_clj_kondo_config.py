@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import pytest
-from pants_backend_clojure.clj_kondo_config import FilePatterns, combined_config, config_for_analysis, parse_config
+from pants_backend_clojure.clj_kondo_config import FilePatterns, combined_config, parse_config, without_replace
 
 
 @pytest.mark.parametrize(
@@ -70,32 +70,10 @@ def test_pattern_that_python_cannot_use(pattern: str) -> None:
     assert FilePatterns(output_include=("a", pattern)).error is not None
 
 
-@pytest.mark.parametrize(
-    ("config", "expected"),
-    [
-        ("{}", '{:config-paths ["imports/x/y"] }'),
-        ("; {\n #_ {:b} {:a 1}", '; { #_ {:b} {:config-paths ["imports/x/y"] :a 1}'),
-        (
-            '{:a {:config-paths ["no"]} :config-paths ["b" "c"] :d 1}',
-            '{:a {:config-paths ["no"]} :config-paths ["b" "c" "imports/x/y"] :d 1}',
-        ),
-        ('{:config-paths ^:replace ["b"] :lint-as ^{:replace true} {a/b c/d}}', '{:config-paths ["b" "imports/x/y"] :lint-as {a/b c/d}}'),
-        ('^:replace {:a "^:b" :c \\^ #_^:d :e}', '{:config-paths ["imports/x/y"] :a "^:b" :c \\^ #_ :e}'),
-        ("{:auto-load-configs false}", "{:auto-load-configs false}"),
-        ("", '{:config-paths ["imports/x/y"] }'),
-        ("; {}\n #_{:a 1} ; b", '{:config-paths ["imports/x/y"] }'),
-        ("{:auto-load-configs true}", '{:config-paths ["imports/x/y"] :auto-load-configs true}'),
-        ("{:config-paths nil}", '{:config-paths ["imports/x/y"]}'),
-        ('{:config-paths ["imports/x/y" "b"]}', '{:config-paths ["imports/x/y" "b"]}'),
-        ('{:config-paths "b"}', '{:config-paths "b"}'),
-        ("{:not edn", "{:not edn"),
-        ('#include "other.edn"', '#include "other.edn"'),
-    ],
-)
-def test_config_for_analysis(config: str, expected: str) -> None:
-    changed = config_for_analysis(config, ["imports/x/y"])
+def test_without_replace() -> None:
+    config = b'^:replace {:config-paths ^ :replace ["b"] :lint-as ^{:a 1, :replace true,} {a/b c/d} :a ^:replace-not {}}'
 
-    assert changed.split() == expected.split()
+    assert without_replace(config).split() == b'{:config-paths ["b"] :lint-as ^{:a 1, ,} {a/b c/d} :a ^:replace-not {}}'.split()
 
 
 def test_combined_config() -> None:

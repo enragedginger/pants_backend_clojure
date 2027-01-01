@@ -118,7 +118,7 @@ class CljKondo(ExternalTool):
             "macros, this has no effect.\n\n"
             "clj-kondo applies such configuration only from its next run on, so by default Pants has it "
             "analyse all first-party files twice before linting. If this is true, only the few files "
-            "with such macros are analysed first, and then all files once.\n\n"
+            "with such macros are analysed first, and then all files, usually once.\n\n"
             "The second pass has another use, which gets lost: it knows what the first one found out "
             "about other namespaces. Do not turn this on if a `.clj` file has, or a hook generates, a "
             "`:refer :all` or a `use` of one of your own namespaces, if `:lint-as` has clj-kondo read a macro as "

@@ -84,15 +84,6 @@ def read_form(text: str, at: int) -> tuple[Any, int]:
     return form, at
 
 
-def start_of_form(text: str) -> int:
-    """Where the first form begins that is not discarded."""
-    at = _BLANK.match(text, 0).end()  # type: ignore[union-attr]
-    while text.startswith("#_", at):
-        _, at = read_form(text, at + 2)
-        at = _BLANK.match(text, at).end()  # type: ignore[union-attr]
-    return at
-
-
 def _read_collection(text: str, at: int, opener: str) -> tuple[list[Any], int]:
     forms: list[Any] = EdnMap() if opener == "{" else []
     while True:
