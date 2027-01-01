@@ -132,6 +132,10 @@ No option, field or target was renamed or removed. What can change without a cha
   first-party files twice there. With this option it analyses the few files with such macros first, and
   then all files once. It is off by default, because it can lead to wrong findings in code with
   `:refer :all` or certain hooks. See "Linting with clj-kondo" in the README.
+- `pants check` prints one line for a file, `Loaded:`, `Failed to load` or `Skipped:`, without the counts
+  and the summary ("Check PASSED") around it.
+- The JUnit report of a test file that has no namespace is `TEST-app.nothing_test.xml`, and its suite
+  `app.nothing_test`. Both had the file's extension in them, and the suite had slashes.
 
 ## [0.4.0] - 2026-12-09
 

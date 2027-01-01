@@ -527,11 +527,11 @@ def test_file_with_no_namespace_has_a_report_that_says_so(rule_runner: RuleRunne
 
     assert result.exit_code == 1
     address = Address("app", target_name="tests", relative_file_path="nothing_test.clj")
-    assert list(_reports(rule_runner, result)) == [f"{address.path_safe_spec}/TEST-app.nothing_test.clj.xml"]
+    assert list(_reports(rule_runner, result)) == [f"{address.path_safe_spec}/TEST-app.nothing_test.xml"]
     suite = _report(rule_runner, result)
-    assert (suite.get("name"), suite.get("tests"), suite.get("failures"), suite.get("errors")) == ("app/nothing_test.clj", "1", "0", "1")
+    assert (suite.get("name"), suite.get("tests"), suite.get("failures"), suite.get("errors")) == ("app.nothing_test", "1", "0", "1")
     [case] = suite.findall("testcase")
-    assert case.get("classname") == "app.nothing_test"
+    assert (case.get("name"), case.get("classname")) == ("(finding the namespace)", "app.nothing_test")
     [error] = case.findall("error")
     assert error.text is not None
     assert error.text.startswith("app/nothing_test.clj declares no Clojure namespace")
@@ -634,4 +634,4 @@ def test_debug_request_has_the_debug_args_of_the_jvm_and_no_execution_slot(rule_
     assert process.argv.index("-Dfrom.debug.args=1") < process.argv.index("clojure.main")
     runner = process.argv.index("__clojure_test_runner.clj")
     assert process.argv[runner - 1] == "clojure.main"
-    assert process.argv[runner + 1] == "app.passes-test"
+    assert process.argv[runner + 1 : runner + 3] == ("run", "app.passes-test")

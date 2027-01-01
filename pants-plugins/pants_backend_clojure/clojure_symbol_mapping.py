@@ -46,29 +46,6 @@ from pants_backend_clojure.utils.namespace_parser import munge_namespace
 logger = logging.getLogger(__name__)
 
 
-def _parse_namespace_pattern(pattern: str) -> tuple[str, bool]:
-    """Parse a namespace pattern into symbol and recursive flag.
-
-    Args:
-        pattern: A namespace pattern, optionally ending with `.**`
-
-    Returns:
-        Tuple of (symbol, recursive) where symbol is the base namespace
-        and recursive indicates if the pattern includes sub-namespaces.
-
-    Examples:
-        >>> _parse_namespace_pattern("ring.core")
-        ("ring.core", False)
-        >>> _parse_namespace_pattern("ring.**")
-        ("ring", True)
-    """
-    wildcard_suffix = ".**"
-    if pattern.endswith(wildcard_suffix):
-        return pattern[: -len(wildcard_suffix)], True
-    else:
-        return pattern, False
-
-
 # Packages of the JDK. The classes in them are the JDK's own, even where a JAR holds a copy, as
 # `xml-apis` does: the JVM takes them from the JDK. Of `javax`, only what is the JDK's: servlets
 # and much else in it are not.
@@ -138,7 +115,8 @@ class ClojureNamespaceProviders:
         claimed: defaultdict[str, set[Address]] = defaultdict(set)
         claimed_with_children: defaultdict[str, set[Address]] = defaultdict(set)
         for pattern, addresses in packages.items():
-            symbol, recursive = _parse_namespace_pattern(pattern)
+            symbol = pattern.removesuffix(".**")
+            recursive = symbol != pattern
             (claimed_with_children if recursive else claimed)[munge_namespace(symbol)].update(addresses)
         return cls(
             claimed=_frozen(claimed),

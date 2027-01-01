@@ -255,13 +255,6 @@ class ClojureTestFieldSet(TestFieldSet):
     environment: EnvironmentField
 
 
-@dataclass(frozen=True)
-class ClojureTestGeneratorFieldSet(FieldSet):
-    required_fields = (ClojureTestsGeneratorSourcesField,)
-
-    sources: ClojureTestsGeneratorSourcesField
-
-
 class ClojureTestsOverridesField(OverridesField):
     help = generate_file_based_overrides_field_help_message(
         "clojure_tests",

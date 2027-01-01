@@ -3,7 +3,6 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass, replace
 from typing import Any
-from xml.sax.saxutils import escape, quoteattr
 
 from pants.core.goals.test import (
     TestDebugRequest,
@@ -15,16 +14,14 @@ from pants.core.goals.test import (
 from pants.core.target_types import FileSourceField
 from pants.core.util_rules.env_vars import environment_vars_subset
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
-from pants.core.util_rules.system_binaries import BashBinary
 from pants.engine.addresses import Addresses
 from pants.engine.env_vars import EnvironmentVarsRequest
-from pants.engine.fs import CreateDigest, DigestSubset, FileContent, MergeDigests, PathGlobs, RemovePrefix, Snapshot
+from pants.engine.fs import CreateDigest, DigestSubset, FileContent, MergeDigests, PathGlobs, RemovePrefix
 from pants.engine.internals.graph import transitive_targets
 from pants.engine.intrinsics import (
     create_digest,
     digest_subset_to_digest,
     digest_to_snapshot,
-    execute_process,
     execute_process_with_retry,
     merge_digests,
 )
@@ -143,10 +140,6 @@ class ClojureTestSubsystem(Subsystem):
     )
 
 
-# ClojureTestFieldSet is now defined in target_types.py to avoid circular dependencies
-# and allow both the test runner and compiler to use the same field set definition
-
-
 def _forward_slot_var(process: Process, slot_var: str | None) -> Process:
     # TODO: remove once JvmProcess forwards execution_slot_variable to the
     # underlying Process (upstream pantsbuild/pants).
@@ -164,9 +157,6 @@ class ClojureTestRequest(TestRequest):
 @dataclass(frozen=True)
 class TestSetupRequest:
     field_set: ClojureTestFieldSet
-    # The test file, and the namespace whose tests are to be run: see `_namespace_to_test`.
-    path: str
-    namespace: str
     is_debug: bool
 
 
@@ -175,7 +165,7 @@ class TestSetup:
     process: JvmProcess
 
 
-# Awaited by the rules below, and so defined above them.
+# Awaited by the rule below, and so defined above it.
 async def _namespace_to_test(field_set: ClojureTestFieldSet, jvm: JvmSubsystem) -> tuple[str, str | None]:
     """The test file of a target, and the namespace that Clojure reads from it, if it reads one.
 
@@ -217,38 +207,6 @@ def _no_tests_message(path: str, namespace: str, in_overrides: str) -> str:
     )
 
 
-def _xml_report_of_no_namespace(path: str) -> str:
-    """The report of a test file with no namespace: one test case, which failed for that reason.
-
-    A report with no test in it would have a failed target shown as nothing having failed.
-    """
-    message = _no_namespace_message(path)
-    # Report readers take what follows the last dot of a class name for the class.
-    classname = path.rpartition(".")[0].replace("/", ".") or path
-    return (
-        '<?xml version="1.0" encoding="UTF-8"?>\n'
-        f'<testsuite name={quoteattr(path)} tests="1" failures="0" errors="1" time="0.000">\n'
-        f'  <testcase name="(finding the namespace)" classname={quoteattr(classname)} time="0.000">\n'
-        f"    <error message={quoteattr(message.splitlines()[0])}>{escape(message)}</error>\n"
-        "  </testcase>\n"
-        "</testsuite>\n"
-    )
-
-
-def _report_of_no_namespace(bash: BashBinary, path: str) -> Process:
-    """A process that says the file has no namespace, and fails.
-
-    A file with no namespace is a test that failed, and not an error: an error would stop the
-    run, and the other test files have nothing to do with it. And it is a process, small as it
-    is, because Pants lists in its summary only the results that a process stands behind.
-    """
-    return Process(
-        argv=[bash.path, "-c", 'printf "%s" "$1" >&2; exit 1', "report", _no_namespace_message(path)],
-        description=f"Report that {path} declares no Clojure namespace",
-        level=LogLevel.DEBUG,
-    )
-
-
 @rule(level=LogLevel.DEBUG)
 async def setup_clojure_test_for_target(
     request: TestSetupRequest,
@@ -262,7 +220,8 @@ async def setup_clojure_test_for_target(
     transitive_targets_request = TransitiveTargetsRequest([request.field_set.address])
     addresses = Addresses([request.field_set.address])
 
-    jdk, trans_targets, classpath = await concurrently(
+    (path, namespace), jdk, trans_targets, classpath = await concurrently(
+        _namespace_to_test(request.field_set, jvm),
         prepare_jdk_environment(**implicitly({jdk_request: JdkRequest})),
         transitive_targets(transitive_targets_request, **implicitly()),
         classpath_get(**implicitly({addresses: Addresses})),
@@ -295,7 +254,7 @@ async def setup_clojure_test_for_target(
     # it for all tests. `require` finds them wherever they are on the classpath, since it takes
     # classes that are newer than the source.
     precompiled = {}
-    if clojure_test.precompile_libraries:
+    if clojure_test.precompile_libraries and namespace:
         libraries = await precompile_libraries(
             PrecompiledLibrariesRequest(
                 resolve=classpath.resolve,
@@ -332,7 +291,14 @@ async def setup_clojure_test_for_target(
         extra_jvm_args.extend(jvm.debug_args)
 
     address = request.field_set.address
-    no_tests_message = _no_tests_message(request.path, request.namespace, address.relative_file_path or request.path.rpartition("/")[2])
+    # What the runner says, as the one failure of the file, if no test was run.
+    no_tests_message: str | None = None
+    if namespace is None:
+        # That is a failure of this file, and no error, which would stop the other tests.
+        no_tests_message = _no_namespace_message(path)
+    elif not request.field_set.allow_no_tests.value:
+        no_tests_message = _no_tests_message(path, namespace, address.relative_file_path or path.rpartition("/")[2])
+    suite = namespace or path.rpartition(".")[0].replace("/", ".")
 
     process = JvmProcess(
         jdk=jdk,
@@ -342,9 +308,10 @@ async def setup_clojure_test_for_target(
             *extra_jvm_args,
             "clojure.main",
             _RUNNER,
-            request.namespace,
-            f"{reports_dir}/{_report_file_name(request.namespace)}",
-            *(() if request.field_set.allow_no_tests.value else (no_tests_message,)),
+            "run" if namespace else "no-namespace",
+            suite,
+            f"{reports_dir}/{_report_file_name(suite)}",
+            *((no_tests_message,) if no_tests_message else ()),
         ],
         input_digest=input_digest,
         extra_env=extra_env,
@@ -373,27 +340,11 @@ async def run_clojure_test(
     test_subsystem: TestSubsystem,
     clojure_test: ClojureTestSubsystem,
     batch: ClojureTestRequest.Batch[ClojureTestFieldSet, Any],
-    bash: BashBinary,
-    jvm: JvmSubsystem,
 ) -> TestResult:
     field_set = batch.single_element
 
-    path, namespace = await _namespace_to_test(field_set, jvm)
-    if namespace is None:
-        report = await execute_process(_report_of_no_namespace(bash, path), **implicitly())
-        report_path = f"{field_set.address.path_safe_spec}/{_report_file_name(path.replace('/', '.'))}"
-        xml_report: Snapshot = await digest_to_snapshot(
-            **implicitly(CreateDigest([FileContent(report_path, _xml_report_of_no_namespace(path).encode())]))
-        )
-        return TestResult.from_fallible_process_result(
-            process_results=(report,),
-            address=field_set.address,
-            output_setting=test_subsystem.output,
-            xml_results=xml_report,
-        )
-
     # Setup test process
-    test_setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, path, namespace, is_debug=False), **implicitly())
+    test_setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, is_debug=False), **implicitly())
 
     # Convert JvmProcess to Process
     jvm_proc = test_setup.process
@@ -422,14 +373,9 @@ async def run_clojure_test(
 @rule(level=LogLevel.DEBUG)
 async def setup_clojure_test_debug_request(
     batch: ClojureTestRequest.Batch[ClojureTestFieldSet, Any],
-    bash: BashBinary,
-    jvm: JvmSubsystem,
 ) -> TestDebugRequest:
     field_set = batch.single_element
-    path, namespace = await _namespace_to_test(field_set, jvm)
-    if namespace is None:
-        return TestDebugRequest(InteractiveProcess.from_process(_report_of_no_namespace(bash, path)))
-    setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, path, namespace, is_debug=True), **implicitly())
+    setup = await setup_clojure_test_for_target(TestSetupRequest(field_set, is_debug=True), **implicitly())
     jvm_proc = setup.process
     process = await jvm_process(**implicitly({jvm_proc: JvmProcess}))
     # No execution-slot var for --debug: it runs a single test process in the foreground (Pants does

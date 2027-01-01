@@ -21,7 +21,7 @@ from pants.core.util_rules.source_files import SourceFilesRequest, determine_sou
 from pants.engine.addresses import Address
 from pants.engine.environment import ChosenLocalEnvironmentName, EnvironmentName
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
-from pants.engine.target import AllTargets, Target, Targets
+from pants.engine.target import AllTargets, Targets
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmResolveField
 from pants.source.source_root import SourceRootConfig, SourceRootsRequest, get_optional_source_roots
@@ -36,7 +36,7 @@ from pants_backend_clojure.namespace_analysis import (
 )
 from pants_backend_clojure.resolves import in_resolve
 from pants_backend_clojure.target_types import ClojureSourceField
-from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
+from pants_backend_clojure.utils.namespace_parser import munge_namespace, root_needed
 
 logger = logging.getLogger(__name__)
 
@@ -96,12 +96,12 @@ class FirstPartyClojureNamespaces:
         return self.mapping.get(namespace, ())
 
 
-def _path_of(target: Target) -> str:
-    """The path of a target's source file as snapshots, and so clj-kondo's analysis, have it.
+def path_of(source: ClojureSourceField) -> str:
+    """The path of a source file as snapshots, and so clj-kondo's analysis, have it.
 
     `source` may be written `./core.clj`, and `file_path` keeps the dot.
     """
-    return os.path.normpath(target[ClojureSourceField].file_path)
+    return os.path.normpath(source.file_path)
 
 
 # How many files clj-kondo is given at a time, about. Starting it costs far more than analysing a
@@ -110,21 +110,16 @@ def _path_of(target: Target) -> str:
 _BATCH_SIZE = 32
 
 
-@dataclass(frozen=True)
-class FirstPartyClojureAnalysis:
-    """What clj-kondo found in the first-party Clojure files of one resolve."""
-
-    analysis: ClojureNamespaceAnalysis
-
-
 @rule(desc="Analyze first-party Clojure files", level=LogLevel.DEBUG)
 async def analyze_first_party_clojure_files(
     request: FirstPartyClojureNamespacesRequest,
     clojure_targets: AllClojureTargets,
     jvm: JvmSubsystem,
-) -> FirstPartyClojureAnalysis:
+) -> ClojureNamespaceAnalysis:
+    """What clj-kondo finds in the first-party Clojure files of one resolve."""
     # By path and not by address, so that resolves that share files share the batches too.
-    sources = {_path_of(tgt): tgt[ClojureSourceField] for tgt in clojure_targets if in_resolve(tgt, jvm, request.resolve)}
+    fields = (tgt[ClojureSourceField] for tgt in clojure_targets if in_resolve(tgt, jvm, request.resolve))
+    sources = {path_of(field): field for field in fields}
     # The batches are cut at places that depend on the paths near them, so that a file that is
     # added or removed changes its own batch and leaves the others as they were.
     batches = partition_sequentially(sources, key=str, size_target=_BATCH_SIZE, size_max=2 * _BATCH_SIZE)
@@ -132,13 +127,11 @@ async def analyze_first_party_clojure_files(
     analyses = await concurrently(
         analyze_clojure_namespaces(ClojureNamespaceAnalysisRequest(files.snapshot), **implicitly()) for files in batches_of_files
     )
-    return FirstPartyClojureAnalysis(
-        ClojureNamespaceAnalysis(
-            namespaces=FrozenDict(ChainMap(*(dict(a.namespaces) for a in analyses))),
-            namespace_definitions=FrozenDict(ChainMap(*(dict(a.namespace_definitions) for a in analyses))),
-            requires=FrozenDict(ChainMap(*(dict(a.requires) for a in analyses))),
-            java_classes=FrozenDict(ChainMap(*(dict(a.java_classes) for a in analyses))),
-        )
+    return ClojureNamespaceAnalysis(
+        namespaces=FrozenDict(ChainMap(*(dict(a.namespaces) for a in analyses))),
+        namespace_definitions=FrozenDict(ChainMap(*(dict(a.namespace_definitions) for a in analyses))),
+        requires=FrozenDict(ChainMap(*(dict(a.requires) for a in analyses))),
+        java_classes=FrozenDict(ChainMap(*(dict(a.java_classes) for a in analyses))),
     )
 
 
@@ -172,21 +165,8 @@ async def find_namespaces_of_files(request: NamespacesOfFilesRequest, local: Cho
     found = await analyze_first_party_clojure_files(
         FirstPartyClojureNamespacesRequest(request.resolve), **implicitly({local.val: EnvironmentName})
     )
-    namespaces = found.analysis.namespaces
+    namespaces = found.namespaces
     return NamespacesOfFiles(FrozenDict({file: namespaces[file] for file in sorted(request.files) if file in namespaces}))
-
-
-def _root_needed(file_path: str, namespace: str) -> str | None:
-    """The source root that `file_path` has to be under for `require` to find `namespace` in it.
-
-    None if the path does not end as the namespace's does: no source root would do then.
-    """
-    for candidate in namespace_to_paths(namespace):
-        if file_path == candidate:
-            return "."
-        if file_path.endswith(f"/{candidate}"):
-            return file_path[: -len(candidate) - 1]
-    return None
 
 
 def _source_roots_warning(resolve: str, misfits: list[tuple[str, str, str, str]], root_patterns: tuple[str, ...]) -> str:
@@ -244,20 +224,19 @@ async def map_first_party_clojure_namespaces(
 ) -> FirstPartyClojureNamespaces:
     targets = [tgt for tgt in clojure_targets if in_resolve(tgt, jvm, request.resolve)]
 
-    analysis = (await analyze_first_party_clojure_files(request, **implicitly())).analysis
+    analysis = await analyze_first_party_clojure_files(request, **implicitly())
 
     providers: defaultdict[str, set[Address]] = defaultdict(set)
     # For each file that provides a namespace: the source roots that would do, each with a
     # namespace of the file that it would do for.
     roots_needed: dict[str, dict[str, str]] = {}
     for tgt in targets:
-        file_path = _path_of(tgt)
+        file_path = path_of(tgt[ClojureSourceField])
         for namespace in analysis.namespace_definitions.get(file_path, ()):
-            if provides_namespace(file_path, namespace):
+            needed = root_needed(file_path, namespace)
+            if needed is not None:
                 providers[namespace].add(tgt.address)
-                needed = _root_needed(file_path, namespace)
-                if needed is not None:
-                    roots_needed.setdefault(file_path, {}).setdefault(needed, namespace)
+                roots_needed.setdefault(file_path, {}).setdefault(needed, namespace)
 
     # A file is taken for the provider of a namespace when its path ends as the namespace's
     # does, whatever its source root. `require` is not so forgiving: the path has to be the

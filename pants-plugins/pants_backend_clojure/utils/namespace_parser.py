@@ -33,12 +33,22 @@ def namespace_to_paths(namespace: str) -> tuple[str, ...]:
     return tuple(f"{stem}{ext}" for ext in CLOJURE_SOURCE_EXTENSIONS)
 
 
-def provides_namespace(file_path: str, namespace: str) -> bool:
-    """Whether a file that declares `namespace` is the file `require` would load for it.
+def root_needed(file_path: str, namespace: str) -> str | None:
+    """The source root that a file has to be under for `require` to find `namespace` in it, and None if none would do.
 
     `require` finds a namespace by path, relative to a classpath root: `my-app.core` is
     `my_app/core.clj` or `.cljc`. A file that declares a namespace but sits elsewhere is never
-    loaded by a `require` of it, so it does not provide it. The file's source root is not
-    consulted; the path only has to end with the namespace's path.
+    loaded by a `require` of it, so it does not provide it. Which source root the file has is not
+    looked at here.
     """
-    return any(file_path == candidate or file_path.endswith(f"/{candidate}") for candidate in namespace_to_paths(namespace))
+    for candidate in namespace_to_paths(namespace):
+        if file_path == candidate:
+            return "."
+        if file_path.endswith(f"/{candidate}"):
+            return file_path[: -len(candidate) - 1]
+    return None
+
+
+def provides_namespace(file_path: str, namespace: str) -> bool:
+    """Whether a file that declares `namespace` is the file `require` would load for it, from some source root."""
+    return root_needed(file_path, namespace) is not None

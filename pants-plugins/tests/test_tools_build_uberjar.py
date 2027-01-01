@@ -19,7 +19,6 @@ from pants.jvm.classpath import Classpath
 from pants.jvm.resolve import jvm_tool
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.goals.check import CHECK_REQUEST_FILE
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
 from pants_backend_clojure.scripts import read_script
@@ -121,7 +120,6 @@ def test_scripts_have_the_names_that_python_has() -> None:
     entry = read_script(f"{munge_namespace(AOT_ENTRY)}.clj").decode()
     assert f"(ns {AOT_ENTRY})" in entry
     assert f'(slurp "{AOT_NAMESPACES_FILE}")' in entry
-    assert f'(slurp "{CHECK_REQUEST_FILE}")' in read_script("pants_clojure_check.clj").decode()
 
 
 def test_build_settings_are_data_and_not_code() -> None:

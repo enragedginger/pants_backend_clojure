@@ -265,7 +265,7 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest, local: Chos
     )
     if all((entry.coord.group, entry.coord.artifact) in _CLOJURE_ITSELF for entry in lockfile.entries):
         return _NOTHING_PRECOMPILED
-    wanted = {namespace for required in first_party_files.analysis.requires.values() for namespace in required}
+    wanted = {namespace for required in first_party_files.requires.values() for namespace in required}
     wanted -= first_party.mapping.keys()
     if not wanted:
         return _NOTHING_PRECOMPILED

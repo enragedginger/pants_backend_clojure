@@ -171,8 +171,15 @@ def test_data_readers_file_is_not_code_to_check(rule_runner: RuleRunner) -> None
     result = check(rule_runner, "data_readers.clj", "{my/tag my.readers/read-tag}\n")
 
     assert result.exit_code == 0, result.stdout
-    assert "No namespaces to check" in result.stdout
     assert "Skipped: data_readers.clj" in result.stdout
+
+
+@pytest.mark.parametrize("path, ns_form", [("my/app.clj", "(ns my.app)\n"), ("my/script.clj", "")])
+def test_file_that_starts_if_it_is_given_arguments_is_only_loaded(rule_runner: RuleRunner, path: str, ns_form: str) -> None:
+    """A common way for a script to start. Those of the program that checks it are not its own."""
+    result = check(rule_runner, path, f'{ns_form}(when (seq *command-line-args*) (throw (Exception. "it started")))\n')
+
+    assert result.exit_code == 0, result.stdout
 
 
 # ===== An `ns` form, but not a plain one =====

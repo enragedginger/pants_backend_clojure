@@ -1,7 +1,8 @@
 ;; Runs the tests of one namespace, writes a JUnit XML report of them, and exits 0 if they all pass.
 ;;
-;; Its arguments are the namespace, the path of the report and, unless the file is allowed to run
-;; no tests, what to say if it runs none.
+;; Its arguments are `run`, the namespace, the path of the report and, unless the file is allowed to
+;; run no tests, what to say if it runs none. For a file that has no namespace the first is `no-namespace`,
+;; and the second a name for the report. Nothing is loaded then, and the last is what is wrong.
 ;;
 ;; What the run prints is what clojure.test prints, by its own `report` methods, untouched. The
 ;; script puts a method of its own in front of four of them (a test beginning, a test ending, a
@@ -19,7 +20,7 @@
 #_{:clj-kondo/ignore [:duplicate-require]}
 (require 'clojure.test 'clojure.stacktrace 'clojure.string 'clojure.java.io)
 
-(let [[ns-name report-path no-tests-message] *command-line-args*
+(let [[kind ns-name report-path no-tests-message] *command-line-args*
       test-ns (symbol ns-name)
       report clojure.test/report
       ;; :cases are the tests that have ended. :running are those that have not, the innermost
@@ -159,10 +160,13 @@
                             {:name "(not recorded in this report)" :nanos 0 :problems [{:tag "error" :message text :text text}]})))))
 
       outcome (try
-                (require test-ns)
-                (vreset! phase "running the tests")
-                (watch-the-run)
-                (clojure.test/run-tests test-ns)
+                (if (= kind "no-namespace")
+                  {}
+                  (do
+                    (require test-ns)
+                    (vreset! phase "running the tests")
+                    (watch-the-run)
+                    (clojure.test/run-tests test-ns)))
                 (catch Throwable thrown
                   (try (crashed thrown) (catch Throwable _))
                   thrown))
@@ -173,7 +177,7 @@
                        (every? #(zero? (get outcome % 0)) [:test :pass :fail :error]))]
   (when nothing-ran
     (swap! run update :cases conj
-           {:name "(no tests)"
+           {:name (if (= kind "no-namespace") "(finding the namespace)" "(no tests)")
             :nanos 0
             :problems [{:tag "error" :message (brief (first (clojure.string/split-lines no-tests-message))) :text no-tests-message}]})
     (binding [*out* *err*]

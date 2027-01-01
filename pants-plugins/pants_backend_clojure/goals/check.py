@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from pants.core.goals.check import CheckRequest, CheckResult, CheckResults
 from pants.core.target_types import FileSourceField
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
-from pants.core.util_rules.stripped_source_files import StrippedFileNameRequest, strip_file_name, strip_source_roots
+from pants.core.util_rules.stripped_source_files import strip_source_roots
 from pants.engine.addresses import Addresses
 from pants.engine.fs import CreateDigest, FileContent, MergeDigests
 from pants.engine.internals.graph import transitive_targets
@@ -24,7 +24,7 @@ from pants.util.logging import LogLevel
 
 from pants_backend_clojure import first_party_namespaces
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
-from pants_backend_clojure.scripts import read_script, settings_edn
+from pants_backend_clojure.scripts import read_script
 from pants_backend_clojure.subsystems.clojure_check import ClojureCheckSubsystem
 from pants_backend_clojure.target_types import ClojureSourceField, SkipClojureCheckField
 
@@ -49,15 +49,7 @@ class ClojureCheckRequest(CheckRequest):
     tool_name = "Clojure check"
 
 
-@dataclass(frozen=True)
-class ClojureCheckFieldSetRequest:
-    """Request to check a single Clojure field set."""
-
-    field_set: ClojureCheckFieldSet
-
-
-# What the script that loads the files is told. It reads this file.
-CHECK_REQUEST_FILE = "__check_request.edn"
+_LOADER = "__check_loader.clj"
 
 # Files at a classpath root that Clojure reads itself and that hold no code to load.
 _NOT_CODE = frozenset({"data_readers.clj", "data_readers.cljc"})
@@ -74,15 +66,13 @@ def _skip_reason(stripped_path: str) -> str | None:
     return None
 
 
-@rule(desc="Check single Clojure field set", level=LogLevel.DEBUG)
+@rule(desc="Check a Clojure file", level=LogLevel.DEBUG)
 async def check_clojure_field_set(
-    request: ClojureCheckFieldSetRequest,
+    field_set: ClojureCheckFieldSet,
     jvm: JvmSubsystem,
     clojure_check: ClojureCheckSubsystem,
 ) -> CheckResult:
-    """Check a single Clojure field set by loading its namespaces."""
-
-    field_set = request.field_set
+    """Check a Clojure file by loading it: by its namespace if it declares one, and else by its path."""
 
     # Get JDK and classpath for this target
     # Note: We rely on the user's classpath containing Clojure. This avoids scheduler
@@ -95,10 +85,9 @@ async def check_clojure_field_set(
         transitive_targets(TransitiveTargetsRequest([field_set.address]), **implicitly()),
     )
 
-    # Get source files and extract namespaces. What `file`, `files` and `relocated_files` targets
-    # hold is not on the classpath that Pants gives, and code can read it as it is loaded: it is
-    # put where `test` puts it.
-    sources, file_sources = await concurrently(
+    # What `file`, `files` and `relocated_files` targets hold is not on the classpath that Pants
+    # gives, and code can read it as it is loaded: it is put where `test` puts it.
+    source, file_sources = await concurrently(
         determine_source_files(SourceFilesRequest([field_set.sources])),
         determine_source_files(
             SourceFilesRequest(
@@ -109,55 +98,19 @@ async def check_clojure_field_set(
         ),
     )
 
-    # Strip source roots so files are at proper paths for Clojure's namespace resolution
-    stripped_sources = await strip_source_roots(sources)
-
-    found = await find_namespaces_of_files(
-        NamespacesOfFilesRequest(field_set.resolve.normalized_value(jvm), sources.snapshot.files), **implicitly()
+    # At its path from its source root, which is where it is on the classpath.
+    stripped_source, found = await concurrently(
+        strip_source_roots(source),
+        find_namespaces_of_files(NamespacesOfFilesRequest(field_set.resolve.normalized_value(jvm), source.snapshot.files), **implicitly()),
     )
+    [path] = stripped_source.snapshot.files
+    # None if the file declares no namespace, to Clojure at least: its `ns` form may be for ClojureScript alone.
+    namespace = next(iter(found.by_file.values()), None)
+    reason = None if namespace else _skip_reason(path)
+    if reason:
+        return CheckResult(exit_code=0, stdout=f"Skipped: {path} ({reason})", stderr="", partition_description=str(field_set.address))
 
-    # A file is checked by requiring its namespace. A file with no entry in what was found
-    # declares none (to Clojure, at least: its `ns` form may be for ClojureScript alone), so
-    # there is nothing to require. It is loaded by its path instead, relative to its source
-    # root, which is where it sits on the classpath.
-    namespaces = []
-    files_without_namespace = []
-    for file_path in sources.files:
-        namespace = found.by_file.get(file_path)
-        if namespace:
-            namespaces.append(namespace)
-        else:
-            files_without_namespace.append(file_path)
-
-    stripped = await concurrently(strip_file_name(StrippedFileNameRequest(file_path)) for file_path in files_without_namespace)
-    files = []
-    skipped = []
-    for name in stripped:
-        reason = _skip_reason(name.value)
-        if reason is None:
-            files.append(name.value)
-        else:
-            skipped.append(f"Skipped: {name.value} ({reason})")
-
-    if not namespaces and not files:
-        # Nothing to check, return success
-        return CheckResult(
-            exit_code=0,
-            stdout="\n".join(["No namespaces to check", *skipped]),
-            stderr="",
-            partition_description=str(field_set.address),
-        )
-
-    # `files` are relative to their source root, and so to the classpath.
-    request_edn = settings_edn(namespaces=namespaces, files=files, skipped=skipped)
-    loader_digest = await create_digest(
-        CreateDigest(
-            [
-                FileContent("check_loader.clj", read_script("pants_clojure_check.clj")),
-                FileContent(CHECK_REQUEST_FILE, request_edn.encode()),
-            ]
-        ),
-    )
+    loader_digest = await create_digest(CreateDigest([FileContent(_LOADER, read_script("pants_clojure_check.clj"))]))
 
     # Merge loader script with sources and classpath digests
     input_digest = await merge_digests(
@@ -165,7 +118,7 @@ async def check_clojure_field_set(
             [
                 loader_digest,
                 file_sources.snapshot.digest,
-                stripped_sources.snapshot.digest,
+                stripped_source.snapshot.digest,
                 *clspath.digests(),
             ]
         )
@@ -185,7 +138,7 @@ async def check_clojure_field_set(
     jvm_proc = JvmProcess(
         jdk=jdk,
         classpath_entries=classpath_entries,
-        argv=["clojure.main", "check_loader.clj"],
+        argv=["clojure.main", _LOADER, *(("namespace", namespace) if namespace else ("file", path))],
         input_digest=input_digest,
         description=f"Check Clojure compilation: {field_set.address}",
         level=LogLevel.DEBUG,
@@ -224,15 +177,12 @@ async def check_clojure(
     request: ClojureCheckRequest,
     clojure_check: ClojureCheckSubsystem,
 ) -> CheckResults:
-    """Validate Clojure sources by loading all namespaces in parallel."""
+    """Check each Clojure file by loading it, in a JVM of its own."""
 
     if clojure_check.skip:
         return CheckResults([], checker_name="Clojure check")
 
-    # Process all field sets in parallel using concurrently
-    results = await concurrently(
-        check_clojure_field_set(ClojureCheckFieldSetRequest(field_set), **implicitly()) for field_set in request.field_sets
-    )
+    results = await concurrently(check_clojure_field_set(field_set, **implicitly()) for field_set in request.field_sets)
 
     return CheckResults(results, checker_name="Clojure check")
 

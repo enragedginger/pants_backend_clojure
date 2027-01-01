@@ -14,10 +14,6 @@ from pants.core.target_types import (
     ResourcesGeneratingSourcesField,
     ResourceSourceField,
 )
-from pants.core.util_rules.source_files import (
-    SourceFilesRequest,
-    determine_source_files,
-)
 from pants.engine.addresses import Address
 from pants.engine.internals.graph import (
     determine_explicitly_provided_dependencies,
@@ -53,6 +49,7 @@ from pants_backend_clojure.first_party_namespaces import (
     FirstPartyClojureNamespacesRequest,
     analyze_first_party_clojure_files,
     map_first_party_clojure_namespaces,
+    path_of,
 )
 from pants_backend_clojure.git_dependencies import GitLibraryNeedsRequest, find_needs_of_git_libraries
 from pants_backend_clojure.target_types import ClojureSourceField
@@ -95,29 +92,23 @@ async def infer_clojure_source_dependencies(
 
     my_resolve = field_set.resolve.normalized_value(jvm)
 
-    # Get explicitly provided dependencies for disambiguation, the source file, and the maps of
+    # Get explicitly provided dependencies for disambiguation, and the maps of
     # namespaces this resolve's first-party files and third-party artifacts provide. There is no
     # looking in another resolve's maps: such a dependency could not be built.
-    explicitly_provided_deps, source_files, first_party, third_party = await concurrently(
+    #
+    # What clj-kondo found in the file is part of what it found in all files of the resolve, which
+    # the map of first-party namespaces is made from.
+    explicitly_provided_deps, first_party, third_party, namespace_analysis = await concurrently(
         determine_explicitly_provided_dependencies(
             ExplicitlyProvidedDependenciesRequest(field_set.dependencies),
             **implicitly(),
         ),
-        determine_source_files(SourceFilesRequest([field_set.source])),
         map_first_party_clojure_namespaces(FirstPartyClojureNamespacesRequest(my_resolve), **implicitly()),
         map_third_party_clojure_namespaces(ClojureNamespaceProvidersRequest(my_resolve), **implicitly()),
+        analyze_first_party_clojure_files(FirstPartyClojureNamespacesRequest(my_resolve), **implicitly()),
     )
 
-    if not source_files.files:
-        return InferredDependencies([])
-
-    # What clj-kondo found in the file is part of what it found in all files of the resolve, which
-    # the map of first-party namespaces was made from.
-    first_party_analysis = await analyze_first_party_clojure_files(FirstPartyClojureNamespacesRequest(my_resolve), **implicitly())
-    namespace_analysis = first_party_analysis.analysis
-
-    # Get the file path to look up in analysis results
-    file_path = source_files.files[0]
+    file_path = path_of(field_set.source)
 
     # Get required Clojure namespaces and Java classes from analysis.
     #

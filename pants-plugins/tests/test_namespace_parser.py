@@ -1,6 +1,6 @@
 """Tests for Clojure namespace utility functions."""
 
-from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace
+from pants_backend_clojure.utils.namespace_parser import munge_namespace, namespace_to_paths, provides_namespace, root_needed
 
 
 def test_namespace_to_paths():
@@ -29,3 +29,9 @@ def test_provides_namespace():
     assert not provides_namespace("src/other_example/project_a/core.clj", "example.project-a.core")
     assert not provides_namespace("example/project_a/core.clj", "example.project-a.other")
     assert not provides_namespace("example/project_a/core.cljs", "example.project-a.core")
+
+
+def test_root_needed():
+    assert root_needed("my_app/core.clj", "my-app.core") == "."
+    assert root_needed("src/clj/my_app/core.cljc", "my-app.core") == "src/clj"
+    assert root_needed("src/my_app/other.clj", "my-app.core") is None

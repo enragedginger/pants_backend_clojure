@@ -45,20 +45,14 @@ class _ExportJvmClasspathRequest:
 
 
 @dataclass(frozen=True)
-class _ResolveJarsRequest:
-    resolve: str
-
-
-@dataclass(frozen=True)
 class _ResolveJars:
     entries: ResolvedClasspathEntries
     lockfile_is_outdated: bool
 
 
-@rule(desc="Fetch the JARs of a JVM resolve", level=LogLevel.DEBUG)
-async def fetch_resolve_jars(request: _ResolveJarsRequest, jvm: JvmSubsystem, all_artifacts: AllJvmArtifactTargets) -> _ResolveJars:
+# Awaited by the rule below, and so defined above it.
+async def _fetch_resolve_jars(resolve: str, jvm: JvmSubsystem, all_artifacts: AllJvmArtifactTargets) -> _ResolveJars:
     """Every artifact of a resolve's lockfile. What goes wrong is said to be about that resolve."""
-    resolve = request.resolve
     loaded = await load_lockfile_of_resolve(ResolveLockfileRequest(resolve), **implicitly())
     lockfile = loaded.lockfile
 
@@ -86,11 +80,15 @@ async def fetch_resolve_jars(request: _ResolveJarsRequest, jvm: JvmSubsystem, al
 
 @rule(desc="Export the classpath of a JVM resolve", level=LogLevel.DEBUG)
 async def export_jvm_classpath(
-    request: _ExportJvmClasspathRequest, jvm: JvmSubsystem, build_root: BuildRoot, dist_dir: DistDir
+    request: _ExportJvmClasspathRequest,
+    jvm: JvmSubsystem,
+    all_artifacts: AllJvmArtifactTargets,
+    build_root: BuildRoot,
+    dist_dir: DistDir,
 ) -> ExportResult:
     resolve = request.resolve
     fetched, roots = await concurrently(
-        fetch_resolve_jars(_ResolveJarsRequest(resolve), **implicitly()),
+        _fetch_resolve_jars(resolve, jvm, all_artifacts),
         find_resolve_source_roots(ResolveSourceRootsRequest(resolve, java=True), **implicitly()),
     )
 
