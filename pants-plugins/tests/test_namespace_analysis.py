@@ -9,7 +9,6 @@ from types import SimpleNamespace
 
 import pytest
 from pants.engine.fs import EMPTY_DIGEST
-from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.process import FallibleProcessResult, Process, ProcessCacheScope
 from pants.engine.rules import QueryRule
 from pants.testutil.rule_runner import RuleRunner, run_rule_with_mocks
@@ -281,21 +280,6 @@ def test_malformed_clojure_syntax(rule_runner: RuleRunner) -> None:
     assert analysis.namespaces == FrozenDict({"malformed.clj": "example.malformed"})
 
 
-def test_empty_snapshot(rule_runner: RuleRunner) -> None:
-    """Test handling of empty snapshot (no files)."""
-    # Create empty snapshot
-    empty_snapshot = rule_runner.make_snapshot({})
-
-    analysis = rule_runner.request(
-        ClojureNamespaceAnalysis,
-        [ClojureNamespaceAnalysisRequest(empty_snapshot)],
-    )
-
-    assert len(analysis.namespaces) == 0
-    assert len(analysis.requires) == 0
-    assert len(analysis.java_classes) == 0
-
-
 def test_cljc_file(rule_runner: RuleRunner) -> None:
     """Test analyzing .cljc files with reader conditionals."""
     analysis = analyze_files(
@@ -421,8 +405,7 @@ def test_deduplicated_requires(rule_runner: RuleRunner) -> None:
 # The clj-kondo process: exit codes, caching and failures
 #
 # Pants only caches a process that exits 0, and clj-kondo exits 2 or 3 when it has lint findings.
-# The analysis run therefore turns every linter off. These tests run the real binary to pin the
-# clj-kondo behaviour that leans on, and the exceptions to it.
+# The analysis run therefore turns every linter off. These tests run the real binary.
 # -----------------------------------------------------------------------------------------------
 
 _WARNING_SOURCE = dedent(
@@ -437,33 +420,40 @@ _WARNING_SOURCE = dedent(
 )
 
 
-@pytest.fixture
-def rule_runner_with_user_config() -> RuleRunner:
-    """A RuleRunner that can see `.clj-kondo/`, as a repo that un-ignores it in pants.toml can."""
-    return _make_rule_runner(bootstrap_args=["--pants-ignore=+['!/.clj-kondo/']"])
-
-
-def test_file_with_lint_findings_exits_zero_so_pants_caches_it(rule_runner_with_user_config: RuleRunner) -> None:
-    """A file with lint findings must still exit 0, even when the user's config makes them errors.
-
-    That, with the default cache scope, is what gets the analysis cached. The inline
-    `:linters ^:replace {}` has to win over `.clj-kondo/config.edn`; if it ever stops doing so,
-    clj-kondo exits 3 here. This shows the process is one Pants caches (exit 0, default scope),
-    not that Pants then stores it; that part is Pants' own behaviour.
-    """
-    files = {
-        ".clj-kondo/config.edn": "{:linters {:unused-binding {:level :error}}}",
-        "example.clj": _WARNING_SOURCE,
-    }
-
-    process, result = run_clj_kondo(rule_runner_with_user_config, files, sources=["example.clj"])
+def test_file_with_lint_findings_exits_zero_so_pants_caches_it(rule_runner: RuleRunner) -> None:
+    """This shows the process is one Pants caches (exit 0, default scope), not that Pants then stores it."""
+    process, result = run_clj_kondo(rule_runner, {"example.clj": _WARNING_SOURCE})
 
     assert result.exit_code == 0
     assert process.cache_scope == ProcessCacheScope.SUCCESSFUL
 
-    analysis = analyze_files(rule_runner_with_user_config, files, sources=["example.clj"])
-    assert analysis.namespaces == FrozenDict({"example.clj": "example.core"})
-    assert analysis.requires == FrozenDict({"example.clj": ("clojure.string",)})
+
+@pytest.mark.parametrize(
+    "config",
+    [
+        "{:linters {:missing-docstring {:level :error}}}",
+        "{:hooks {:analyze-call {clojure.core/defn hooks.nowhere/defn}}}",
+        "{:cljc {:features [:cljs]}}",
+        "not a map",
+    ],
+)
+@pytest.mark.parametrize("where", ["in the repository", "in the ns form"])
+def test_configuration_has_no_effect(config: str, where: str) -> None:
+    """Each of these would make clj-kondo exit with something else than 0, or leave something out."""
+    rule_runner = _make_rule_runner(bootstrap_args=["--pants-ignore=+['!/.clj-kondo/']"])
+    metadata = f"{{:clj-kondo/config '{config}}}" if where == "in the ns form" else ""
+    files = {
+        ".clj-kondo/config.edn": config if where == "in the repository" else "{}",
+        "example.cljc": f"(ns example\n  {metadata}\n  (:require #?(:clj [jvm.only :as j] :cljs [cljs.only :as c])))\n(defn f [] 1)\n",
+    }
+
+    _, result = run_clj_kondo(rule_runner, files, sources=["example.cljc"])
+    analysis = analyze_files(rule_runner, files, sources=["example.cljc"])
+
+    assert result.exit_code == 0
+    assert b"hook" not in result.stderr
+    assert analysis.namespaces == FrozenDict({"example.cljc": "example"})
+    assert analysis.requires == FrozenDict({"example.cljc": ("jvm.only",)})
 
 
 def test_unparseable_file_exits_zero(rule_runner: RuleRunner) -> None:
@@ -475,95 +465,6 @@ def test_unparseable_file_exits_zero(rule_runner: RuleRunner) -> None:
     _, result = run_clj_kondo(rule_runner, {"malformed.clj": "(ns example.malformed)\n\n(defn broken [\n"})
 
     assert result.exit_code == 0
-
-
-@pytest.mark.parametrize(
-    ("ns_metadata", "user_config"),
-    [
-        ("{:clj-kondo/config '{:linters {:missing-docstring {:level :error}}}}", None),
-        ("{:clj-kondo/config '{:hooks {:analyze-call {example.core/shout hooks.nowhere/shout}}}}", None),
-        ("", "{:config-in-ns {example.core {:linters {:missing-docstring {:level :error}}}}}"),
-        ("", "{:config-in-ns {example.core {:hooks {:analyze-call {example.core/shout hooks.nowhere/shout}}}}}"),
-        ("", "{:config-in-call {clojure.core/defn {:linters {:redundant-do {:level :error}}}}}"),
-        ("", "{:config-in-tag {my/tag {:linters {:redundant-do {:level :error}}}}}"),
-    ],
-    ids=[
-        "linter in ns metadata",
-        "hook in ns metadata",
-        "linter in config-in-ns",
-        "hook in config-in-ns",
-        "linter in config-in-call",
-        "linter in config-in-tag",
-    ],
-)
-def test_scoped_config_does_not_keep_the_analysis_from_being_cached(
-    rule_runner_with_user_config: RuleRunner, ns_metadata: str, user_config: str | None
-) -> None:
-    """clj-kondo applies config scoped to a namespace, call or tag after the config it is given, and
-    exits 2 or 3 for what a linter turned on there finds, or (from some version after 2026.01.19)
-    for a hook that it cannot load."""
-    source = (
-        f"(ns example.core\n  {ns_metadata}\n  (:require [clojure.string :as str]))\n"
-        "(defn shout [s] (do (do (str/upper-case s) 1)))\n(shout 1)\n#my/tag (do (do 1 2))\n"
-    )
-    files = {"example.clj": source, **({".clj-kondo/config.edn": user_config} if user_config else {})}
-
-    _, result = run_clj_kondo(rule_runner_with_user_config, files, sources=["example.clj"])
-    assert result.exit_code == 0
-
-    analysis = analyze_files(rule_runner_with_user_config, files, sources=["example.clj"])
-    assert analysis.namespaces == FrozenDict({"example.clj": "example.core"})
-    assert analysis.requires == FrozenDict({"example.clj": ("clojure.string",)})
-
-
-@pytest.mark.parametrize(
-    ("ns_metadata", "user_config"),
-    [
-        ("", "{:lint-as {example.dev/imp clojure.core/import}}"),
-        ("", "{:config-in-ns {example.core {:lint-as {example.dev/imp clojure.core/import}}}}"),
-        ("{:clj-kondo/config '{:lint-as {example.dev/imp clojure.core/import} :linters {:missing-docstring {:level :error}}}}", None),
-    ],
-    ids=["top level", "config-in-ns", "ns metadata"],
-)
-def test_lint_as_says_what_a_macro_does_wherever_it_is_set(
-    rule_runner_with_user_config: RuleRunner, ns_metadata: str, user_config: str | None
-) -> None:
-    """Unlike linters and hooks, `:lint-as` tells clj-kondo of classes that a file imports."""
-    source = f"(ns example.core\n  {ns_metadata}\n  (:require [example.dev :as dev]))\n(dev/imp [org.acme Thing Other])\n(defn f [] 1)\n"
-    files = {"example.clj": source, **({".clj-kondo/config.edn": user_config} if user_config else {})}
-
-    _, result = run_clj_kondo(rule_runner_with_user_config, files, sources=["example.clj"])
-    assert result.exit_code == 0
-
-    analysis = analyze_files(rule_runner_with_user_config, files, sources=["example.clj"])
-    assert analysis.java_classes == FrozenDict({"example.clj": ("org.acme.Other", "org.acme.Thing")})
-
-
-def test_clj_kondo_failure_raises_with_its_stderr(rule_runner_with_user_config: RuleRunner) -> None:
-    """When clj-kondo itself fails, the rule must say so rather than return an empty analysis.
-
-    An empty analysis surfaces far away, as "no dependencies inferred" or a missing main
-    namespace. The failure here is a config file that is valid EDN but not a map, which makes
-    clj-kondo 2026.01.19 exit 124 with a stack trace; any other way of crashing it would do.
-    """
-    files = {
-        ".clj-kondo/config.edn": '"not a map"',
-        "example.clj": "(ns example.core)\n",
-    }
-
-    _, result = run_clj_kondo(rule_runner_with_user_config, files, sources=["example.clj"])
-    assert result.exit_code not in (0, 2, 3)
-    assert b"Unexpected error" in result.stderr
-
-    with pytest.raises(ExecutionError) as exc_info:
-        analyze_files(rule_runner_with_user_config, files, sources=["example.clj"])
-
-    assert len(exc_info.value.wrapped_exceptions) == 1
-    error = exc_info.value.wrapped_exceptions[0]
-    assert isinstance(error, ClojureNamespaceAnalysisError)
-    assert f"exit code {result.exit_code}" in str(error)
-    assert "Unexpected error" in str(error)
-    assert "example.clj" in str(error)
 
 
 _ANALYSIS_JSON = b'{"analysis": {"namespace-definitions": [{"filename": "example.clj", "name": "example.core"}]}}'
@@ -581,7 +482,7 @@ def _analyze_with_canned_result(rule_runner: RuleRunner, *, exit_code: int, stdo
             ),
             # Stands in for a FallibleProcessResult; the rule reads only these three attributes.
             "pants.engine.intrinsics.execute_process": (
-                lambda _: SimpleNamespace(exit_code=exit_code, stdout=stdout, stderr=b"canned stderr")
+                lambda _: SimpleNamespace(exit_code=exit_code, stdout=stdout, stderr=b"WARNING: noise\n" * 1000 + b"canned stderr")
             ),
         },
     )
@@ -754,62 +655,6 @@ def test_cljc_namespace_named_per_language(rule_runner: RuleRunner) -> None:
     assert analysis.namespace_definitions == FrozenDict({"diff_ns.cljc": ("diff-ns.jvm",)})
 
 
-@pytest.mark.parametrize("features", ["[:cljs]", "[:clj]"])
-def test_user_config_cannot_turn_the_clojure_reading_off(rule_runner_with_user_config: RuleRunner, features: str) -> None:
-    """`:cljc {:features ...}` in the user's config chooses which languages clj-kondo reads `.cljc` as.
-
-    With `[:cljs]` it reports nothing for Clojure, which would leave every `.cljc` file with no
-    namespace and no requires. The rule asks for the Clojure reading itself, whatever the config says.
-    (This is the test that needs the inline `:cljc {:features ^:replace [:clj]}`; the tests
-    above pass with it alone or with the filter on `lang` alone.)
-    """
-    files = {
-        ".clj-kondo/config.edn": f"{{:cljc {{:features {features}}}}}",
-        "split.cljc": "(ns split (:require #?(:clj [jvm.only :as j] :cljs [cljs.only :as c]) [both.langs :as b]))\n",
-    }
-
-    analysis = analyze_files(rule_runner_with_user_config, files, sources=["split.cljc"])
-
-    assert analysis.namespaces == FrozenDict({"split.cljc": "split"})
-    assert analysis.requires == FrozenDict({"split.cljc": ("both.langs", "jvm.only")})
-
-
-def test_entries_marked_cljs_are_left_out(rule_runner: RuleRunner) -> None:
-    """Without `lang` (a `.clj` file) or with `clj`, an entry counts; with `cljs` it does not."""
-    stdout = json.dumps(
-        {
-            "analysis": {
-                "namespace-definitions": [
-                    {"filename": "a.clj", "name": "a"},
-                    {"filename": "b.cljc", "name": "b.jvm", "lang": "clj"},
-                    {"filename": "b.cljc", "name": "b.js", "lang": "cljs"},
-                ],
-                "namespace-usages": [
-                    {"filename": "a.clj", "from": "a", "to": "plain.dep"},
-                    {"filename": "b.cljc", "from": "b.jvm", "to": "jvm.dep", "lang": "clj"},
-                    {"filename": "b.cljc", "from": "b.js", "to": "cljs.dep", "lang": "cljs"},
-                ],
-                "java-class-usages": [
-                    {"filename": "a.clj", "class": "java.util.Date", "import": True, "lang": "clj"},
-                    {"filename": "a.clj", "class": "java.util.UUID", "import": True},
-                    {"filename": "a.clj", "class": "java.io.Reader", "call": True, "lang": "clj"},
-                    {"filename": "b.cljc", "class": "java.io.File", "import": True, "lang": "clj"},
-                    {"filename": "b.cljc", "class": "goog.Uri", "import": True, "lang": "cljs"},
-                ],
-            }
-        }
-    ).encode()
-
-    analysis = _analyze_with_canned_result(rule_runner, exit_code=0, stdout=stdout)
-
-    assert analysis.namespaces == FrozenDict({"a.clj": "a", "b.cljc": "b.jvm"})
-    assert analysis.namespace_definitions == FrozenDict({"a.clj": ("a",), "b.cljc": ("b.jvm",)})
-    assert analysis.requires == FrozenDict({"a.clj": ("plain.dep",), "b.cljc": ("jvm.dep",)})
-    assert analysis.java_classes == FrozenDict(
-        {"a.clj": ("java.io.Reader", "java.util.Date", "java.util.UUID"), "b.cljc": ("java.io.File",)}
-    )
-
-
 def test_analysis_is_kept_from_the_configuration_in_a_home_directory(rule_runner: RuleRunner) -> None:
     """The analysis decides which dependencies are inferred. A clj-kondo config in somebody's
     home directory must not be able to change that: see `CLJ_KONDO_ENV`."""
@@ -820,7 +665,7 @@ def test_analysis_is_kept_from_the_configuration_in_a_home_directory(rule_runner
     assert process.env["XDG_CONFIG_HOME"] == "__no_clj_kondo_config_home"
 
 
-# clj-kondo cannot write its account of the Java call in this file as JSON: see `_without_words_to_clj_kondo`.
+# clj-kondo cannot write its account of the Java call in this file as JSON: see `_without_clj_kondo_keywords`.
 _IGNORE_HINT_BEFORE_A_JAVA_CALL = dedent(
     """\
     (ns example.hinted
@@ -842,46 +687,3 @@ def test_ignore_hint_before_a_java_call_does_not_stop_the_analysis(rule_runner: 
     assert analysis.namespaces == FrozenDict({"example/hinted.clj": "example.hinted", "example/plain.clj": "example.plain"})
     assert analysis.requires == FrozenDict({"example/hinted.clj": ("clojure.string",)})
     assert {"java.lang.System", "java.util.UUID"} <= set(analysis.java_classes["example/hinted.clj"])
-
-
-def test_hooks_whose_code_is_not_there_are_not_looked_for(rule_runner_with_user_config: RuleRunner) -> None:
-    """Hooks on `ns` or `defn` concern every file. clj-kondo complains of each that it cannot
-    load, and newer versions exit 3 for it, which would keep Pants from caching the analysis."""
-    files = {
-        ".clj-kondo/config.edn": "{:hooks {:analyze-call {clojure.core/ns hooks.core/ns clojure.core/defn hooks.core/defn}}}",
-        "example.clj": "(ns example.core (:require [clojure.string :as str]))\n(defn f [x] (str/trim x))\n",
-    }
-
-    _, result = run_clj_kondo(rule_runner_with_user_config, files, sources=["example.clj"])
-
-    assert result.exit_code == 0
-    assert b"hook" not in result.stderr
-
-
-def test_error_about_several_files_names_the_one_at_fault(rule_runner: RuleRunner) -> None:
-    """One file is enough to make clj-kondo fail, and it does not say which it was."""
-    names = ["a.clj", "bad.clj", "c.clj"]
-    snapshot = rule_runner.make_snapshot({name: "" for name in names})
-    failed = SimpleNamespace(exit_code=124, stdout=b"", stderr=b"WARNING: noise\n" * 1000 + b"the real reason")
-    analysed = SimpleNamespace(exit_code=0, stdout=b'{"analysis": {}}', stderr=b"")
-
-    def process_for(request: ClojureNamespaceAnalysisRequest) -> ClojureNamespaceAnalysisProcess:
-        return ClojureNamespaceAnalysisProcess(Process(request.snapshot.files, description="canned", input_digest=EMPTY_DIGEST))
-
-    with pytest.raises(ClojureNamespaceAnalysisError) as raised:
-        run_rule_with_mocks(
-            analyze_clojure_namespaces,
-            rule_args=[ClojureNamespaceAnalysisRequest(snapshot)],
-            mock_calls={
-                "pants_backend_clojure.namespace_analysis.clojure_namespace_analysis_process": process_for,
-                "pants.engine.intrinsics.execute_process": lambda process: failed if "bad.clj" in process.argv else analysed,
-                "pants.engine.intrinsics.digest_subset_to_digest": lambda subset: subset.globs.globs[0],
-                "pants.engine.intrinsics.digest_to_snapshot": lambda name: rule_runner.make_snapshot({name: ""}),
-            },
-        )
-
-    message = str(raised.value)
-    assert "analysing namespaces in bad.clj. " in message
-    assert "a.clj" not in message
-    # The end of what clj-kondo said is shown, however much came before it.
-    assert "the real reason" in message

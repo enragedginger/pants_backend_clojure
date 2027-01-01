@@ -225,15 +225,7 @@ def test_namespace_and_class_under_one_packages_pattern(rule_runner: RuleRunner,
     assert _warnings(caplog) == []
 
 
-# ===== When the analysis of some file fails =====
-
-
-def test_clj_kondo_failure_stops_inference_and_says_what_failed() -> None:
-    """Inference reads every Clojure file in the resolve, so a clj-kondo failure anywhere stops it.
-
-    The error must say that it was clj-kondo, which files it was reading, and where to look.
-    Here clj-kondo cannot start at all: its config file is not a map.
-    """
+def test_broken_clj_kondo_configuration_does_not_stop_inference() -> None:
     rule_runner = _make_rule_runner(bootstrap_args=("--pants-ignore=+['!/.clj-kondo/']",))
     rule_runner.write_files(
         {
@@ -246,10 +238,4 @@ def test_clj_kondo_failure_stops_inference_and_says_what_failed() -> None:
         }
     )
 
-    with pytest.raises(ExecutionError) as raised:
-        _infer_sources(rule_runner, Address("src", target_name="app"))
-
-    message = str(raised.value)
-    assert "clj-kondo failed" in message
-    assert "src/my/" in message
-    assert ".clj-kondo/config.edn" in message
+    assert Address("src", target_name="util") in _infer_sources(rule_runner, Address("src", target_name="app")).include

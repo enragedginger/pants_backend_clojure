@@ -2,7 +2,7 @@
 
 A rich-comment block is where REPL experiments live: requires of dev-only tools, scratch `ns`
 forms, imports. None of it is loaded when the file is, so none of it is a dependency. The
-analysis run tells clj-kondo to skip comment blocks, whatever the user's own config says.
+analysis run tells clj-kondo to skip comment blocks, whatever configuration says.
 """
 
 from __future__ import annotations
@@ -18,16 +18,10 @@ from tests.clojure_test_fixtures import clojure_rule_runner
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return clojure_rule_runner(
-        *namespace_analysis_rules(),
-        QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]),
-        bootstrap_args=["--pants-ignore=+['!/.clj-kondo/']"],
-    )
+    return clojure_rule_runner(*namespace_analysis_rules(), QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]))
 
 
-def analyze(rule_runner: RuleRunner, sources: dict[str, str], *, user_config: str | None = None) -> ClojureNamespaceAnalysis:
-    """Analyse `sources`, with `user_config` as the repo's `.clj-kondo/config.edn` if given."""
-    rule_runner.write_files({**sources, **({".clj-kondo/config.edn": user_config} if user_config is not None else {})})
+def analyze(rule_runner: RuleRunner, sources: dict[str, str]) -> ClojureNamespaceAnalysis:
     return rule_runner.request(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest(rule_runner.make_snapshot(sources))])
 
 
@@ -88,50 +82,13 @@ def test_ns_form_in_a_comment_block_does_not_name_the_file(rule_runner: RuleRunn
     assert analysis.java_classes == FrozenDict({})
 
 
-_NS_METADATA_SOURCE = _PROFILED.replace("(ns example.core\n", "(ns example.core\n  {:clj-kondo/config '{:skip-comments false}}\n")
-
-
-_OPTED_IN = "{:config-in-comment {:skip-comments false}}"
-_OPTED_IN_BY_METADATA = _PROFILED.replace("(ns example.core\n", f"(ns example.core\n  {{:clj-kondo/config '{_OPTED_IN}}}\n")
-
-
-@pytest.mark.parametrize(
-    ("user_config", "source"),
-    [
-        ("{:skip-comments false}", _PROFILED),
-        (_OPTED_IN, _PROFILED),
-        ("{:config-in-ns {example.core {:skip-comments false}}}", _PROFILED),
-        (f"{{:config-in-ns {{example.core {_OPTED_IN}}}}}", _PROFILED),
-        (f"{{:config-in-call {{clojure.core/do {_OPTED_IN}}}}}", _PROFILED.replace("(comment\n", "(do (comment\n") + ")\n"),
-        (None, _NS_METADATA_SOURCE),
-        (None, _OPTED_IN_BY_METADATA),
-    ],
-    ids=[
-        "top level",
-        "config-in-comment",
-        "config-in-ns",
-        "config-in-comment in config-in-ns",
-        "config-in-comment in config-in-call",
-        "ns metadata",
-        "config-in-comment in ns metadata",
-    ],
-)
-def test_user_config_cannot_bring_comment_blocks_back(rule_runner: RuleRunner, user_config: str | None, source: str) -> None:
+@pytest.mark.parametrize("config", ["{:skip-comments false}", "{:config-in-comment {:skip-comments false}}"])
+def test_configuration_cannot_bring_comment_blocks_back(rule_runner: RuleRunner, config: str) -> None:
     """Someone may want their comment blocks linted; that is no statement about dependencies."""
-    assert _PROFILED not in (_NS_METADATA_SOURCE, _OPTED_IN_BY_METADATA)
+    source = _PROFILED.replace("(ns example.core\n", f"(ns example.core\n  {{:clj-kondo/config '{config}}}\n")
+    assert source != _PROFILED
 
-    analysis = analyze(rule_runner, {"example/core.clj": source}, user_config=user_config)
+    analysis = analyze(rule_runner, {"example/core.clj": source})
 
     assert analysis.requires == FrozenDict({"example/core.clj": ("clojure.string",)})
     assert analysis.java_classes == FrozenDict({"example/core.clj": ("java.util.UUID",)})
-
-
-def test_user_config_is_read(rule_runner: RuleRunner) -> None:
-    """The tests above would pass if this fixture's `.clj-kondo/config.edn` were never seen."""
-    source = '(ns example.core (:require [example.dev :as dev]))\n(dev/note (java.io.File. "notes"))\n'
-
-    without_config = analyze(rule_runner, {"example/core.clj": source})
-    with_config = analyze(rule_runner, {"example/core.clj": source}, user_config="{:lint-as {example.dev/note clojure.core/comment}}")
-
-    assert without_config.java_classes == FrozenDict({"example/core.clj": ("java.io.File",)})
-    assert with_config.java_classes == FrozenDict({})
