@@ -158,7 +158,10 @@ def test_configuration_of_a_library_beside_an_empty_one(rule_runner: RuleRunner,
 @pytest.mark.parametrize(
     "config", ["{:linters {:type-mismatch {:level :off}}}", "{:ignore true}", "{:auto-load-configs false}", "{:skip-comments true}"]
 )
-def test_settings_that_make_clj_kondo_see_less(rule_runner: RuleRunner, config: str) -> None:
+@pytest.mark.parametrize("options", [(), ("--clj-kondo-single-analysis-pass",)])
+def test_settings_that_make_clj_kondo_see_less(
+    rule_runner: RuleRunner, config: str, options: tuple[str, ...], caplog: pytest.LogCaptureFixture
+) -> None:
     """They count for the module that has them, and do not change what is known about the others."""
     files = write(
         rule_runner,
@@ -172,9 +175,10 @@ def test_settings_that_make_clj_kondo_see_less(rule_runner: RuleRunner, config: 
         },
     )
 
-    found = findings(lint(rule_runner, files, one_batch_per_file=True))
+    found = findings(lint(rule_runner, files, options=options, one_batch_per_file=True))
 
     assert found == ["two/src/two.clj:4:6: error: Expected: number, received: string."]
+    assert "single_analysis_pass" not in caplog.text
 
 
 def test_type_that_is_known_from_another_module(rule_runner: RuleRunner) -> None:

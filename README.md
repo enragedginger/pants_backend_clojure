@@ -692,18 +692,21 @@ library_configs_only = true
 ```
 
 In a large repository whose macros carry clj-kondo configuration in their metadata
-(`:clj-kondo/lint-as` and the like), linting after an edit can be made faster. Pants has clj-kondo
-analyse all of your files twice if a hook calls `ns-analysis`, because such a hook may generate
-definitions from what it finds. If all of your hooks, and those that your libraries ship, only use
-it to report findings, one pass is enough:
+(`:clj-kondo/lint-as` and the like), linting after an edit can be made faster. clj-kondo applies such
+configuration only from its next run on, so Pants has it analyse all of your files twice. This has it
+analyse the few files with such macros first, and then all files once:
 
 ```toml
 [clj-kondo]
-two_passes_for_hooks = false
+single_analysis_pass = true
 ```
 
-This makes no difference if one of your `.clj` files has a `:refer :all` or a `use` of a namespace
-other than Clojure's own, such as `clojure.test`. Two passes are always needed then.
+Leave it off if any of these is true. Pants does not check, and findings can then be wrong or missing:
+
+- A `.clj` file has, or a hook generates, a `:refer :all` or a `use` of one of your own namespaces.
+- `:lint-as` has clj-kondo read a macro as `clojure.core/use`.
+- A hook generates definitions from what `ns-analysis` returns. Hooks that only use it to report
+  findings are fine.
 
 ### Formatting with cljfmt
 

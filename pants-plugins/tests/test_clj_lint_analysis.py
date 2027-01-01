@@ -27,9 +27,11 @@ from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
 from pants.jvm.target_types import JvmArtifactTarget
 from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
+from pants_backend_clojure import clj_kondo_analysis
+from pants_backend_clojure.clj_kondo_analysis import clj_kondo_process, may_configure_macros
+from pants_backend_clojure.clj_kondo_user_config import libraries_configured_in
 from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
-from pants_backend_clojure.goals import lint as lint_goal
-from pants_backend_clojure.goals.lint import CljKondoRequest, clj_kondo_process, libraries_configured_in
+from pants_backend_clojure.goals.lint import CljKondoRequest
 from pants_backend_clojure.goals.lint import rules as lint_rules
 from pants_backend_clojure.target_types import (
     ClojureSourcesGeneratorTarget,
@@ -380,6 +382,35 @@ def test_file_that_cannot_be_read_does_not_stop_the_others_from_being_linted(rul
     assert all(finding.startswith(("src/app/b.clj:", "src/app/broken.clj:")) for finding in found)
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(ns a)\n\n(defmacro m {:clj-kondo/lint-as 'clojure.core/def} [x] x)\n",
+        "(ns a)\n\n(defmacro ^{:private true :clj-kondo/lint-as 'clojure.core/let} m [x] x)\n",
+        "(ns a)\n\n(defn f {:clj-kondo/ignore [:unresolved-symbol]} [x] x)\n",
+        "(ns a)\n\n(defmacro m #:clj-kondo{:lint-as 'clojure.core/def} [x] x)\n",
+        "(ns a {:clj-kondo/config '{:linters {}}}\n  (:require [b]))\n\n(defmacro m {:clj-kondo/lint-as 'clojure.core/def} [x] x)\n",
+        "(defmacro m {:clj-kondo/lint-as 'clojure.core/def} [x] x)\n",
+        "(ns a)\n\n#?(:clj (defmacro m {:clj-kondo/lint-as 'clojure.core/def} [x] x))\n",
+    ],
+)
+def test_file_that_may_configure_macros(source: str) -> None:
+    assert may_configure_macros(source.encode())
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "(ns a)\n\n(defn f [x] x)\n",
+        "(ns a)\n\n#_:clj-kondo/ignore\n(defn f [x] x)\n",
+        "(ns a)\n\n(defn f [x]\n  #_{:clj-kondo/ignore [:unused-binding :redundant-do]}\n  (do x))\n",
+        "(ns a\n  {:clj-kondo/config '{:linters {:unused-binding {:level :off}}}}\n  (:require [b]))\n\n(defn f [x] x)\n",
+    ],
+)
+def test_file_that_names_clj_kondo_for_other_reasons(source: str) -> None:
+    assert not may_configure_macros(source.encode())
+
+
 # A macro that says in its own metadata how clj-kondo is to read it, a file that defines a var
 # with it, and a file that uses that var and one that is not there.
 _MACRO_FILES = {
@@ -418,7 +449,7 @@ def analyses(monkeypatch: pytest.MonkeyPatch) -> list[int]:
             counts.append(len(argv) - argv.index("--lint") - 1)
         return clj_kondo_process(argv, input_digest, description, *args)
 
-    monkeypatch.setattr(lint_goal, "clj_kondo_process", recorded)
+    monkeypatch.setattr(clj_kondo_analysis, "clj_kondo_process", recorded)
     return counts
 
 
@@ -429,51 +460,51 @@ def _write_macro_files(rule_runner: RuleRunner, extra: dict[str, str] | None = N
 
 
 _MACRO_FILES_FINDING = "src/app/third.clj:6:17: warning: Unresolved var: u/nothing"
+_IN_ONE_PASS = ("--clj-kondo-single-analysis-pass",)
 
 
-def test_configuration_in_a_macros_metadata_reaches_the_files_that_use_the_macro(rule_runner: RuleRunner, analyses: list[int]) -> None:
+@pytest.mark.parametrize("options, expected", [((), [3, 3]), (_IN_ONE_PASS, [1, 3])])
+def test_configuration_in_a_macros_metadata_reaches_the_files_that_use_the_macro(
+    rule_runner: RuleRunner, analyses: list[int], options: tuple[str, ...], expected: list[int]
+) -> None:
     """clj-kondo notes such configuration down when it analyses the macro, and applies it from its next run on.
 
-    So the file with the macro is analysed first, by itself, and then all three are, once. Each
+    So all three files are analysed twice, or first the one with the macro, and then all three. Each
     file here is then linted in a process of its own: `answer` is known to be defined, in the file
     that defines it and in the one that uses it, and the var that does not exist is found.
     """
     files = _write_macro_files(rule_runner)
 
-    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
-    assert analyses == [1, 3]
+    assert findings(lint(rule_runner, files, options=options, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
+    assert analyses == expected
 
 
 def test_configuration_in_macros_that_is_not_seen_at_first(rule_runner: RuleRunner, analyses: list[int]) -> None:
     """The macro looks like a part of the `ns` form, and the analysis of all files is what finds its configuration."""
     files = _write_macro_files(rule_runner, {"src/app/macros.clj": _MACRO_FILES["src/app/macros.clj"].replace("\n(def", "\n (def")})
 
-    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
+    assert findings(lint(rule_runner, files, options=_IN_ONE_PASS, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
     assert analyses == [3, 3]
 
 
-def test_namespace_of_two_files(rule_runner: RuleRunner, analyses: list[int]) -> None:
+# In one pass, this takes the files with macros, all files with what that found, and all files as if that had not been done.
+@pytest.mark.parametrize("options, expected", [((), [4]), (_IN_ONE_PASS, [1, 4, 4])])
+def test_namespace_of_two_files(
+    rule_runner: RuleRunner, analyses: list[int], caplog: pytest.LogCaptureFixture, options: tuple[str, ...], expected: list[int]
+) -> None:
     """clj-kondo goes by the last of them, which has no macro, so nothing says that `answer` is defined."""
     files = _write_macro_files(rule_runner, {"test/app/macros.clj": "(ns app.macros)\n", "test/app/BUILD": _SOURCES_BUILD})
 
-    found = findings(lint(rule_runner, [file for file in files if file.endswith(".clj")], one_batch_per_file=True))
+    found = findings(lint(rule_runner, [file for file in files if file.endswith(".clj")], options=options, one_batch_per_file=True))
 
     assert "src/app/uses.clj:4:13: error: Unresolved symbol: answer" in found
-    # The macro by itself, all files with what that found, and all files without it.
-    assert analyses == [1, 4, 4]
+    assert analyses == expected
+    assert ("`[clj-kondo].single_analysis_pass` does not work for the resolve `jvm-default`" in caplog.text) == bool(options)
 
 
-@pytest.mark.parametrize(
-    "clause",
-    [
-        "(:require [clojure.test :refer :all] [app.macros :refer :all])",
-        "(:require [clojure.test :refer :all] [app.macros :exclude [other] :refer :all])",
-        "(:use [clojure.test]) (:use [app.macros])",
-        "(:use [clojure.test] (app [macros :exclude (other)]))",
-    ],
-)
+@pytest.mark.parametrize("clause", ["(:require [app.macros :refer :all])", "(:use [app.macros])"])
 def test_macro_that_is_referred_to_with_all_the_others(rule_runner: RuleRunner, analyses: list[int], clause: str) -> None:
-    """Which names `:refer :all` brings, clj-kondo knows only from an earlier run, and so analyses all files twice."""
+    """Which names `:refer :all` brings, clj-kondo knows only from an earlier run."""
     uses = f"(ns app.uses\n  {clause})\n\n(defthing answer 42)\n\n(defn f [] answer)\n"
     files = _write_macro_files(rule_runner, {"src/app/uses.clj": uses})
 
@@ -484,38 +515,29 @@ def test_macro_that_is_referred_to_with_all_the_others(rule_runner: RuleRunner, 
     assert analyses == [3, 3]
 
 
-_MACRO_THAT_DEFINES_A_MACRO = {
-    "src/app/makes.clj": "(ns app.makes)\n\n(defmacro defmac\n  {:clj-kondo/lint-as 'clojure.core/defmacro}\n"
-    "  [& body]\n  `(defmacro ~@body))\n",
-    "src/app/macros.clj": _MACRO_FILES["src/app/macros.clj"]
-    .replace("(ns app.macros)", "(ns app.macros\n  (:require [app.makes :as makes]))")
-    .replace("(defmacro defthing", "(makes/defmac defthing"),
-}
-
-
-def test_macro_that_defines_another_macro(rule_runner: RuleRunner, analyses: list[int]) -> None:
+@pytest.mark.parametrize("options, expected", [((), [4, 4, 4]), (_IN_ONE_PASS, [2, 4, 4, 4, 4])])
+def test_macro_that_defines_another_macro(
+    rule_runner: RuleRunner, analyses: list[int], caplog: pytest.LogCaptureFixture, options: tuple[str, ...], expected: list[int]
+) -> None:
     """How `defthing` is to be read is known when `defmac` is understood, which takes a run, and is applied in the next."""
-    files = _write_macro_files(rule_runner, _MACRO_THAT_DEFINES_A_MACRO)
-
-    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
-    assert analyses == [2, 4, 4]
-
-
-def test_macro_that_defines_another_macro_where_all_files_are_analysed_twice(rule_runner: RuleRunner, analyses: list[int]) -> None:
-    """Twice is not enough here: the second analysis is the first to see how `defthing` is to be read."""
     files = _write_macro_files(
         rule_runner,
-        {**_MACRO_THAT_DEFINES_A_MACRO, "src/app/refers.clj": "(ns app.refers\n  (:require [app.makes :refer :all]))\n"},
+        {
+            "src/app/makes.clj": "(ns app.makes)\n\n(defmacro defmac\n  {:clj-kondo/lint-as 'clojure.core/defmacro}\n"
+            "  [& body]\n  `(defmacro ~@body))\n",
+            "src/app/macros.clj": _MACRO_FILES["src/app/macros.clj"]
+            .replace("(ns app.macros)", "(ns app.macros\n  (:require [app.makes :as makes]))")
+            .replace("(defmacro defthing", "(makes/defmac defthing"),
+        },
     )
 
-    found = findings(lint(rule_runner, files, one_batch_per_file=True))
-
-    assert [finding for finding in found if not finding.startswith("src/app/refers.clj:")] == [_MACRO_FILES_FINDING]
-    assert analyses == [5, 5, 5]
+    assert findings(lint(rule_runner, files, options=options, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
+    assert analyses == expected
+    assert ("`[clj-kondo].single_analysis_pass` does not work for the resolve `jvm-default`" in caplog.text) == bool(options)
 
 
 def test_hook_that_defines_what_another_namespace_defines(rule_runner_that_sees_clj_kondo_config: RuleRunner, analyses: list[int]) -> None:
-    """The hook asks an earlier run what the other namespace defines, so all files are analysed twice."""
+    """The hook asks an earlier run what the other namespace defines, so one analysis of all files is not enough."""
     hook = dedent(
         """\
         (ns hooks.exports
@@ -548,7 +570,7 @@ def test_hook_that_defines_what_another_namespace_defines(rule_runner_that_sees_
 
 
 def test_hook_that_only_reports(rule_runner_that_sees_clj_kondo_config: RuleRunner, analyses: list[int]) -> None:
-    """With `two_passes_for_hooks` off, one pass is done, and the hook reports what it finds all the same."""
+    """One pass is enough for such a hook."""
     hook = dedent(
         """\
         (ns hooks.known
@@ -578,7 +600,7 @@ def test_hook_that_only_reports(rule_runner_that_sees_clj_kondo_config: RuleRunn
     assert analyses == [5, 5]
 
     analyses.clear()
-    once = lint(rule_runner_that_sees_clj_kondo_config, files, options=("--no-clj-kondo-two-passes-for-hooks",), one_batch_per_file=True)
+    once = lint(rule_runner_that_sees_clj_kondo_config, files, options=_IN_ONE_PASS, one_batch_per_file=True)
     assert findings(once) == expected
     assert analyses == [1, 5]
 
@@ -672,9 +694,11 @@ _USES_A_PAIR = dedent(
 _PAIR_FINDING = "src/app/far.clj:6:17: warning: Unresolved var: t/nothing"
 
 
-@pytest.mark.parametrize("two_passes_for_hooks", [True, False])
+@pytest.mark.parametrize("options", [(), _IN_ONE_PASS])
 @pytest.mark.parametrize("helper_in", ["same_file", "other_file"])
-def test_macro_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner, helper_in: str, two_passes_for_hooks: bool) -> None:
+def test_macro_that_clj_kondo_copies_to_expand_it(
+    rule_runner: RuleRunner, helper_in: str, options: tuple[str, ...], caplog: pytest.LogCaptureFixture
+) -> None:
     """The copy reaches the analysis and the lint: without it, each use of the macro is an error."""
     files = {f"src/{path}": content for path, content in _PAIR_FILES.items()}
     if helper_in == "other_file":
@@ -697,12 +721,13 @@ def test_macro_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner, helpe
     output = lint(
         rule_runner,
         ["src/app/far.clj", *(path for path in files if path.endswith(".clj"))],
-        options=(*_CLJ_KONDO_THAT_COPIES_MACROS, f"--clj-kondo-two-passes-for-hooks={two_passes_for_hooks}"),
+        options=(*_CLJ_KONDO_THAT_COPIES_MACROS, *options),
         one_batch_per_file=True,
     )
 
     assert findings(output) == [_PAIR_FINDING]
     assert "not found while loading hook" not in output
+    assert "single_analysis_pass" not in caplog.text
 
 
 def test_macro_of_a_library_that_clj_kondo_copies_to_expand_it(rule_runner: RuleRunner) -> None:
@@ -719,19 +744,6 @@ def test_macro_of_a_library_that_clj_kondo_copies_to_expand_it(rule_runner: Rule
     output = lint(rule_runner, ["src/app/far.clj", "src/app/own.clj"], options=_CLJ_KONDO_THAT_COPIES_MACROS, one_batch_per_file=True)
 
     assert findings(output) == [_PAIR_FINDING]
-
-
-def test_hook_in_the_metadata_of_a_librarys_macro(rule_runner: RuleRunner, analyses: list[int]) -> None:
-    """The decision to analyse all files twice looks at what the macros of libraries say, too: this hook calls `ns-analysis`."""
-    hook = "(fn [{:keys [node]}] (clj-kondo.hooks-api/ns-analysis (quote app.uses)) {:node node})"
-    config = f"'{{:hooks {{:analyze-call {{macros.core/ask {hook!r}}}}}}}".replace(repr(hook), f'"{hook}"')
-    library = {"macros/core.clj": f"(ns macros.core)\n\n(defmacro ask\n  {{:clj-kondo/config {config}}}\n  [] nil)\n"}
-    files = _write_macro_files(rule_runner)
-    rule_runner.write_files(local_jar_artifacts({"macros": library}))
-
-    assert findings(lint(rule_runner, files, one_batch_per_file=True)) == [_MACRO_FILES_FINDING]
-    # The JAR, also twice, and then the three files.
-    assert analyses == [1, 1, 3, 3]
 
 
 def test_old_copy_of_a_macro_in_the_workspace_is_not_used(rule_runner_that_sees_clj_kondo_config: RuleRunner) -> None:
