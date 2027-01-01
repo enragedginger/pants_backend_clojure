@@ -13,17 +13,15 @@ from pants.core.goals.generate_lockfiles import GenerateLockfilesGoal
 from pants.core.goals.generate_lockfiles import rules as generate_lockfiles_rules
 from pants.engine.addresses import Address, Addresses
 from pants.engine.fs import FileDigest, PathGlobs, Paths
-from pants.engine.internals.parametrize import Parametrize
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import Dependencies, DependenciesRequest, InvalidFieldException
 from pants.jvm.classpath import Classpath
-from pants.jvm.goals.lockfile import rules as jvm_lockfile_rules
 from pants.jvm.resolve.coordinate import Coordinate, Coordinates
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, GoalRuleResult, RuleRunner
+from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.git_dependencies import (
-    ClojureGitDepTarget,
     GitDepsRootField,
     GitLibraryError,
     GitLibraryNeeds,
@@ -45,27 +43,20 @@ from pants_backend_clojure.goals.fetch_git_deps import (
 from pants_backend_clojure.goals.fetch_git_deps import rules as fetch_git_deps_rules
 from pants_backend_clojure.goals.generate_deps import GenerateDepsEdn
 from pants_backend_clojure.goals.generate_deps import rules as generate_deps_rules
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, deploy_jar_rule_runner, local_jar_artifacts
-
-_RESOLVES = ("--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock'}", "--jvm-default-resolve=jvm-default")
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, clojure_rule_runner, local_jar_artifacts
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return deploy_jar_rule_runner(
-        extra_rules=[
-            *fetch_git_deps_rules(),
-            *generate_deps_rules(),
-            *generate_lockfiles_rules(),
-            *jvm_lockfile_rules(),
-            QueryRule(Addresses, [DependenciesRequest]),
-            QueryRule(Classpath, [Addresses]),
-            QueryRule(GitLibraryNeeds, [GitLibraryNeedsRequest]),
-            QueryRule(Paths, [PathGlobs]),
-        ],
-        extra_target_types=[ClojureGitDepTarget],
-        options=_RESOLVES,
-        objects={"parametrize": Parametrize},
+    return clojure_rule_runner(
+        *dependency_inference_rules(),
+        *fetch_git_deps_rules(),
+        *generate_deps_rules(),
+        *generate_lockfiles_rules(),
+        QueryRule(Addresses, [DependenciesRequest]),
+        QueryRule(Classpath, [Addresses]),
+        QueryRule(GitLibraryNeeds, [GitLibraryNeedsRequest]),
+        QueryRule(Paths, [PathGlobs]),
     )
 
 
@@ -99,7 +90,7 @@ def _target(repository: Path, sha: str, name: str = "lib", **fields: object) -> 
 
 
 def _run(rule_runner: RuleRunner, goal: type, *args: str) -> GoalRuleResult:
-    return rule_runner.run_goal_rule(goal, global_args=_RESOLVES, args=args, env_inherit={*PYTHON_BOOTSTRAP_ENV, "HOME"})
+    return rule_runner.run_goal_rule(goal, args=args, env_inherit=PYTHON_BOOTSTRAP_ENV)
 
 
 def _generate_lockfile(rule_runner: RuleRunner) -> None:
@@ -170,7 +161,7 @@ def test_needs_with_several_resolves(rule_runner: RuleRunner, tmp_path: Path) ->
     ]
     resolves = "--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock', 'other': '3rdparty/jvm/default.lock'}"
     rule_runner.write_files({"3rdparty/jvm/BUILD": build})
-    options = {"global_args": [resolves, _RESOLVES[1]], "env_inherit": {*PYTHON_BOOTSTRAP_ENV, "HOME"}}
+    options = {"global_args": [resolves], "env_inherit": PYTHON_BOOTSTRAP_ENV}
     result = rule_runner.run_goal_rule(FetchGitDeps, args=["::"], **options)  # type: ignore[arg-type]
     assert result.stdout.count("Wrote") == 2
     rule_runner.run_goal_rule(GenerateLockfilesGoal, args=["--resolve=jvm-default"], **options)  # type: ignore[arg-type]
@@ -421,9 +412,7 @@ def test_settings_of_the_user(rule_runner: RuleRunner, tmp_path: Path, format: s
 
     def run(spec: str) -> GoalRuleResult:
         env = {"GIT_CONFIG_GLOBAL": str(config)}
-        return rule_runner.run_goal_rule(
-            FetchGitDeps, global_args=_RESOLVES, args=[spec], env=env, env_inherit={*PYTHON_BOOTSTRAP_ENV, "HOME"}
-        )
+        return rule_runner.run_goal_rule(FetchGitDeps, args=[spec], env=env, env_inherit=PYTHON_BOOTSTRAP_ENV)
 
     assert run("3rdparty/jvm::").exit_code == 0
     assert _jars(rule_runner) == {f"acme_lib-{sha[:12]}.jar": {"a.clj": "1"}}
@@ -450,7 +439,7 @@ def test_jar_has_what_the_commit_has(rule_runner: RuleRunner, tmp_path: Path) ->
     rule_runner.write_files({"3rdparty/jvm/BUILD": _target(repository, sha)})
 
     env = {"GIT_CONFIG_GLOBAL": str(config)}
-    rule_runner.run_goal_rule(FetchGitDeps, global_args=_RESOLVES, args=["::"], env=env, env_inherit={*PYTHON_BOOTSTRAP_ENV, "HOME"})
+    rule_runner.run_goal_rule(FetchGitDeps, args=["::"], env=env, env_inherit=PYTHON_BOOTSTRAP_ENV)
 
     assert list(_jars(rule_runner).values()) == [{**files, "windows.clj": "a\r\n", "foo.clj": "foo.clj", "Foo.clj": "Foo.clj"}]
 
@@ -473,10 +462,10 @@ def test_ids_that_are_not_of_a_commit(rule_runner: RuleRunner, tmp_path: Path) -
 def test_jar_that_pants_ignores(tmp_path: Path, pattern: str, follow_advice: bool) -> None:
     """To say that the JAR is missing would send the user in a circle."""
     advice = ["!/3rdparty/jvm/git/", "!/3rdparty/jvm/git/*.jar"]
-    rule_runner = deploy_jar_rule_runner(
-        extra_rules=[*fetch_git_deps_rules(), *generate_lockfiles_rules(), *jvm_lockfile_rules()],
-        extra_target_types=[ClojureGitDepTarget],
-        options=_RESOLVES,
+    rule_runner = clojure_rule_runner(
+        *dependency_inference_rules(),
+        *fetch_git_deps_rules(),
+        *generate_lockfiles_rules(),
         bootstrap_args=[f"--pants-ignore={[pattern, *(advice if follow_advice else [])]}"],
     )
     sha = _commit(tmp_path / "lib", {"src/a.clj": "1"})

@@ -8,34 +8,25 @@ analysis run tells clj-kondo to skip comment blocks, whatever the user's own con
 from __future__ import annotations
 
 import pytest
-from pants.core.util_rules import config_files, external_tool, source_files
 from pants.engine.rules import QueryRule
 from pants.testutil.rule_runner import RuleRunner
 from pants.util.frozendict import FrozenDict
 from pants_backend_clojure.namespace_analysis import ClojureNamespaceAnalysis, ClojureNamespaceAnalysisRequest
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourceTarget
+from tests.clojure_test_fixtures import clojure_rule_runner
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    """A RuleRunner that can see `.clj-kondo/`, as a repo that un-ignores it in pants.toml can."""
-    return RuleRunner(
+    return clojure_rule_runner(
+        *namespace_analysis_rules(),
+        QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]),
         bootstrap_args=["--pants-ignore=+['!/.clj-kondo/']"],
-        rules=[
-            *config_files.rules(),
-            *external_tool.rules(),
-            *source_files.rules(),
-            *namespace_analysis_rules(),
-            QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]),
-        ],
-        target_types=[ClojureSourceTarget],
     )
 
 
 def analyze(rule_runner: RuleRunner, sources: dict[str, str], *, user_config: str | None = None) -> ClojureNamespaceAnalysis:
     """Analyse `sources`, with `user_config` as the repo's `.clj-kondo/config.edn` if given."""
-    rule_runner.set_options(["--backend-packages=pants_backend_clojure"], env_inherit={"PATH", "PYENV_ROOT", "HOME"})
     rule_runner.write_files({**sources, **({".clj-kondo/config.edn": user_config} if user_config is not None else {})})
     return rule_runner.request(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest(rule_runner.make_snapshot(sources))])
 

@@ -4,53 +4,23 @@ from textwrap import dedent
 
 import pytest
 from pants.core.goals.lint import LintResult
-from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.partitions import Partitions
 from pants.engine.addresses import Address
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.jvm import classpath, jvm_common, non_jvm_dependencies
-from pants.jvm.resolve.coursier_fetch import rules as coursier_fetch_rules
-from pants.jvm.resolve.coursier_setup import rules as coursier_setup_rules
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.lint import CljKondoRequest
 from pants_backend_clojure.goals.lint import rules as lint_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestTarget,
-)
-from pants_backend_clojure.target_types import rules as target_types_rules
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options
 
 
 def _rule_runner(bootstrap_args: tuple[str, ...] = ()) -> RuleRunner:
-    rule_runner = RuleRunner(
+    return clojure_rule_runner(
+        *lint_rules(),
+        QueryRule(Partitions, [CljKondoRequest.PartitionRequest]),
+        QueryRule(LintResult, [CljKondoRequest.Batch]),
         bootstrap_args=bootstrap_args,
-        rules=[
-            *classpath.rules(),
-            *config_files.rules(),
-            *coursier_fetch_rules(),
-            *coursier_setup_rules(),
-            *external_tool.rules(),
-            *jdk_util_rules(),
-            *jvm_common.rules(),
-            *lint_rules(),
-            *non_jvm_dependencies.rules(),
-            *source_files.rules(),
-            *target_types_rules(),
-            QueryRule(Partitions, [CljKondoRequest.PartitionRequest]),
-            QueryRule(LintResult, [CljKondoRequest.Batch]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            JvmArtifactTarget,
-        ],
     )
-    return rule_runner
 
 
 @pytest.fixture
@@ -77,13 +47,12 @@ def run_clj_kondo(
     are left out of it. test_clj_lint_analysis.py has the tests of what clj-kondo knows about
     other namespaces, dependencies included.
     """
-    rule_runner.set_options(
+    set_options(
+        rule_runner,
         [
-            "--backend-packages=pants_backend_clojure",
             "--no-clj-kondo-use-classpath",
             *(extra_args or []),
         ],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
     )
     field_sets = [CljKondoRequest.field_set_type.create(rule_runner.get_target(address)) for address in targets]
     [partition] = rule_runner.request(Partitions, [CljKondoRequest.PartitionRequest(tuple(field_sets))])
@@ -428,10 +397,7 @@ def test_clj_kondo_skip_option_leaves_nothing_to_lint(rule_runner: RuleRunner, o
     """`[clj-kondo].skip` is for this backend to honour: it makes its own partitions, and with the
     option set there are to be none, so nothing is analysed and nothing linted."""
     rule_runner.write_files({"BUILD": "clojure_source(name='example', source='example.clj')", "example.clj": "(ns example)\n"})
-    rule_runner.set_options(
-        ["--backend-packages=pants_backend_clojure", "--no-clj-kondo-use-classpath", option],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
-    )
+    set_options(rule_runner, ["--no-clj-kondo-use-classpath", option])
     field_set = CljKondoRequest.field_set_type.create(rule_runner.get_target(Address("", target_name="example")))
 
     made = rule_runner.request(Partitions, [CljKondoRequest.PartitionRequest((field_set,))])
@@ -702,10 +668,7 @@ def test_skipped_clj_kondo_does_not_look_at_the_rest_of_the_repository(rule_runn
             "elsewhere/BUILD": "no_such_target_type(name='broken')\n",
         }
     )
-    rule_runner.set_options(
-        ["--backend-packages=pants_backend_clojure", "--no-clj-kondo-use-classpath", "--clj-kondo-skip"],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
-    )
+    set_options(rule_runner, ["--no-clj-kondo-use-classpath", "--clj-kondo-skip"])
     field_set = CljKondoRequest.field_set_type.create(rule_runner.get_target(Address("", target_name="example")))
 
     assert len(list(rule_runner.request(Partitions, [CljKondoRequest.PartitionRequest((field_set,))]))) == 0

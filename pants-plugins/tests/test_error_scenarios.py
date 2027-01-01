@@ -6,51 +6,25 @@ from textwrap import dedent
 
 import pytest
 from pants.core.goals.check import CheckResults
-from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
-from pants.core.goals.test import rules as core_test_rules
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.internals.scheduler import ExecutionError
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
+from pants.testutil.rule_runner import QueryRule, RuleRunner
 from pants_backend_clojure.goals import check as check_goal
 from pants_backend_clojure.goals.check import ClojureCheckFieldSet, ClojureCheckRequest
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestTarget,
-)
-from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
+from tests.clojure_test_fixtures import clojure_rule_runner, write_clojure_project
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *artifact_mapper.rules(),
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *check_goal.rules(),
-            *clojure_test_rules(),
-            *core_test_rules(),
-            *package_rules(),
-            QueryRule(CheckResults, [ClojureCheckRequest]),
-            QueryRule(TestResult, [ClojureTestRequest.Batch]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            JvmArtifactTarget,
-        ],
+    return clojure_rule_runner(
+        *check_goal.rules(),
+        *clojure_test_rules(),
+        QueryRule(CheckResults, [ClojureCheckRequest]),
+        QueryRule(TestResult, [ClojureTestRequest.Batch]),
     )
-    return rule_runner
 
 
 def test_check_with_malformed_clojure_syntax(rule_runner: RuleRunner) -> None:
@@ -63,11 +37,6 @@ def test_check_with_malformed_clojure_syntax(rule_runner: RuleRunner) -> None:
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
     tgt = rule_runner.get_target(Address(spec_path="", target_name="", relative_file_path="malformed.clj"))
     field_set = ClojureCheckFieldSet.create(tgt)
     results = rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])
@@ -96,11 +65,6 @@ def test_test_runner_with_missing_dependency(rule_runner: RuleRunner) -> None:
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
     tgt = rule_runner.get_target(Address(spec_path="", target_name="test"))
     field_set = ClojureTestFieldSet.create(tgt)
     result = rule_runner.request(
@@ -142,12 +106,6 @@ def test_check_with_circular_namespace_reference(rule_runner: RuleRunner) -> Non
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
-
     # Circular dependencies should be detected by Pants at the graph level
     tgt = rule_runner.get_target(Address(spec_path="", target_name="a"))
     field_set = ClojureCheckFieldSet.create(tgt)
@@ -176,11 +134,6 @@ def test_empty_namespace_declaration(rule_runner: RuleRunner) -> None:
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
     tgt = rule_runner.get_target(Address(spec_path="", target_name="", relative_file_path="no_ns.clj"))
     field_set = ClojureCheckFieldSet.create(tgt)
     results = rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])
@@ -210,11 +163,6 @@ def test_deftest_with_no_body_is_a_test_that_passes(rule_runner: RuleRunner) -> 
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
     tgt = rule_runner.get_target(Address(spec_path="", target_name="invalid"))
     field_set = ClojureTestFieldSet.create(tgt)
     result = rule_runner.request(
@@ -247,11 +195,6 @@ def test_check_with_unicode_characters(rule_runner: RuleRunner) -> None:
         },
     )
 
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
     tgt = rule_runner.get_target(Address(spec_path="", target_name="", relative_file_path="unicode.clj"))
     field_set = ClojureCheckFieldSet.create(tgt)
     results = rule_runner.request(CheckResults, [ClojureCheckRequest([field_set])])

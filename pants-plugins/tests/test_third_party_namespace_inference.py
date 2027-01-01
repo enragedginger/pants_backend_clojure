@@ -10,57 +10,36 @@ from __future__ import annotations
 import logging
 
 import pytest
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.fs import Digest, DigestSubset, PathGlobs
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.engine.target import InferredDependencies
-from pants.jvm import jdk_rules
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.resolve import jvm_tool
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.clojure_symbol_mapping import ClojureNamespaceProviders, ClojureNamespaceProvidersRequest
-from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
 from pants_backend_clojure.dependency_inference import ClojureSourceDependenciesInferenceFieldSet, InferClojureSourceDependencies
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.jar_entries import JarEntries, JarEntriesRequest
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourceTarget
 from tests.clojure_test_fixtures import (
     CLOJURE_3RDPARTY_BUILD,
     CLOJURE_AND_DATA_JSON_3RDPARTY_BUILD,
     EMPTY_LOCKFILE,
-    JVM_BASE_RULES,
     LOCKFILE_WITH_DATA_JSON,
+    clojure_rule_runner,
     local_jar_artifacts,
+    set_options,
 )
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *dependency_inference_rules(),
-            *clojure_symbol_mapping_rules(),
-            *namespace_analysis_rules(),
-            *jdk_rules.rules(),
-            *artifact_mapper.rules(),
-            *jvm_symbol_mapper.rules(),
-            QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
-            QueryRule(ClojureNamespaceProviders, [ClojureNamespaceProvidersRequest]),
-            QueryRule(JarEntries, [JarEntriesRequest]),
-            QueryRule(Digest, [DigestSubset]),
-        ],
-        target_types=[ClojureSourceTarget, JvmArtifactTarget],
+    return clojure_rule_runner(
+        *dependency_inference_rules(),
+        QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
+        QueryRule(ClojureNamespaceProviders, [ClojureNamespaceProvidersRequest]),
+        QueryRule(JarEntries, [JarEntriesRequest]),
+        QueryRule(Digest, [DigestSubset]),
     )
-    rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
-    return rule_runner
 
 
 _TWO_RESOLVES = ["--jvm-resolves={'one': '3rdparty/jvm/one.lock', 'two': '3rdparty/jvm/two.lock'}", "--jvm-default-resolve=one"]
@@ -300,7 +279,7 @@ def test_packages_claim_stays_in_its_resolve(rule_runner: RuleRunner) -> None:
             ),
         }
     )
-    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _TWO_RESOLVES)
 
     assert _third_party_providers(rule_runner, "shared.core", "one") == (_artifact("owner", "3rdparty/one"),)
     assert _third_party_providers(rule_runner, "shared.other", "one") == (_artifact("owner", "3rdparty/one"),)
@@ -335,7 +314,7 @@ def test_missing_local_jar_in_another_resolve_does_not_break_this_one(rule_runne
     files = _two_resolves_with_a_library_each()
     del files["3rdparty/two/other.jar"]
     rule_runner.write_files(files)
-    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _TWO_RESOLVES)
 
     assert _infer_requires(rule_runner, "lib.core") == InferredDependencies([_artifact("lib", "3rdparty/one")])
     assert _warnings(caplog) == []
@@ -345,7 +324,7 @@ def test_broken_lockfile_in_another_resolve_is_not_read(rule_runner: RuleRunner,
     files = _two_resolves_with_a_library_each()
     files["3rdparty/jvm/two.lock"] = "this is not a lockfile\n"
     rule_runner.write_files(files)
-    rule_runner.set_options(_TWO_RESOLVES, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _TWO_RESOLVES)
 
     assert _infer_requires(rule_runner, "lib.core") == InferredDependencies([_artifact("lib", "3rdparty/one")])
     assert _warnings(caplog) == []

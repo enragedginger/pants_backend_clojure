@@ -10,25 +10,20 @@ import re
 from pathlib import Path
 
 import pytest
-from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
 from pants.engine.fs import PathGlobs, Snapshot
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.jvm.target_types import JvmArtifactExclusion
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, GoalRuleResult, RuleRunner
+from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.goals.generate_deps import GENERATED_HEADER, GenerateDepsEdn
 from pants_backend_clojure.goals.generate_deps import rules as generate_deps_edn_rules
-from pants_backend_clojure.target_types import ClojureTestsGeneratorTarget, ClojureTestTarget
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, deploy_jar_rule_runner, write_clojure_project
-
-_RESOLVES = ["--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock'}", "--jvm-default-resolve=jvm-default"]
-_TARGET_TYPES = [ClojureTestTarget, ClojureTestsGeneratorTarget, ResourcesGeneratorTarget, ResourceTarget]
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, clojure_rule_runner, write_clojure_project
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     """A runner with dependency inference, as a repository that uses the plugin has it."""
-    return deploy_jar_rule_runner(extra_rules=generate_deps_edn_rules(), extra_target_types=_TARGET_TYPES)
+    return clojure_rule_runner(*dependency_inference_rules(), *generate_deps_edn_rules())
 
 
 def _generate(
@@ -37,9 +32,7 @@ def _generate(
     """Run the goal in a repository of `files`, with `options` besides the resolve's."""
     if files is not None:
         write_clojure_project(rule_runner, files)
-    return rule_runner.run_goal_rule(
-        GenerateDepsEdn, global_args=[*_RESOLVES, *options], args=[f"--output-path={at}"], env_inherit=PYTHON_BOOTSTRAP_ENV
-    )
+    return rule_runner.run_goal_rule(GenerateDepsEdn, global_args=options, args=[f"--output-path={at}"], env_inherit=PYTHON_BOOTSTRAP_ENV)
 
 
 def _written(rule_runner: RuleRunner, at: str = "deps.edn") -> str:
@@ -176,9 +169,7 @@ def test_dependencies_are_the_jvm_artifacts_of_the_resolve(rule_runner: RuleRunn
 
 
 def test_dependencies_have_the_exclusions_of_their_jvm_artifact() -> None:
-    rule_runner = deploy_jar_rule_runner(
-        extra_rules=generate_deps_edn_rules(), extra_target_types=_TARGET_TYPES, objects={"jvm_exclude": JvmArtifactExclusion}
-    )
+    rule_runner = clojure_rule_runner(*dependency_inference_rules(), *generate_deps_edn_rules())
     declared = (
         "jvm_artifact(name='org.clojure_clojure', group='org.clojure', artifact='clojure', version='1.12.3',\n"
         "    exclusions=[jvm_exclude(group='org.clojure', artifact='tools.unused'), jvm_exclude(group='org.slf4j')])\n"
@@ -206,10 +197,7 @@ def test_what_is_of_another_resolve_is_not_in_the_file(rule_runner: RuleRunner) 
         "elsewhere/test/other/core_test.clj": f"(ns other.core-test\n  {_REQUIRES})\n\n(deftest t\n  (is true))\n",
     }
     write_clojure_project(rule_runner, files)
-    resolves = [
-        "--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock', 'other': '3rdparty/jvm/other.lock'}",
-        "--jvm-default-resolve=jvm-default",
-    ]
+    resolves = ["--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock', 'other': '3rdparty/jvm/other.lock'}"]
 
     result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[*resolves, _ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
 
@@ -300,9 +288,10 @@ def test_deps_edn_that_pants_does_not_see_is_seen_all_the_same() -> None:
     would write over it.
     """
     # What Pants ignores is settled when it starts, so the runner is made with it.
-    rule_runner = deploy_jar_rule_runner(
-        extra_rules=[*generate_deps_edn_rules(), QueryRule(Snapshot, [PathGlobs])],
-        extra_target_types=_TARGET_TYPES,
+    rule_runner = clojure_rule_runner(
+        *dependency_inference_rules(),
+        *generate_deps_edn_rules(),
+        QueryRule(Snapshot, [PathGlobs]),
         bootstrap_args=["--pants-ignore=['/deps.edn']"],
     )
     write_clojure_project(rule_runner, {**_PROJECT, "deps.edn": _BY_HAND})
@@ -310,7 +299,7 @@ def test_deps_edn_that_pants_does_not_see_is_seen_all_the_same() -> None:
     assert Path(rule_runner.build_root, "deps.edn").is_file()
     assert rule_runner.request(Snapshot, [PathGlobs(["deps.edn"])]).files == ()
 
-    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[*_RESOLVES, _ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
+    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[_ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
 
     assert result.exit_code == 1
     assert "deps.edn is there already" in result.stderr
@@ -340,7 +329,7 @@ def test_output_path_that_is_no_place_for_the_file(rule_runner: RuleRunner, path
 def test_resolve_that_is_not_one(rule_runner: RuleRunner) -> None:
     write_clojure_project(rule_runner, _PROJECT)
 
-    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=_RESOLVES, args=["--resolve=java99"], env_inherit=PYTHON_BOOTSTRAP_ENV)
+    result = rule_runner.run_goal_rule(GenerateDepsEdn, args=["--resolve=java99"], env_inherit=PYTHON_BOOTSTRAP_ENV)
 
     assert result.exit_code == 1
     assert "There is no JVM resolve named `java99`" in result.stderr
@@ -350,7 +339,7 @@ def test_resolve_that_is_not_one(rule_runner: RuleRunner) -> None:
 def test_resolve_with_no_lockfile_yet(rule_runner: RuleRunner) -> None:
     rule_runner.write_files(_PROJECT)
 
-    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[*_RESOLVES, _ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
+    result = rule_runner.run_goal_rule(GenerateDepsEdn, global_args=[_ROOTS], args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
 
     assert result.exit_code == 1
     assert "The lockfile `3rdparty/jvm/default.lock` of the resolve `jvm-default` does not exist" in result.stderr

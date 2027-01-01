@@ -14,18 +14,14 @@ import pytest
 from pants.core.goals import generate_lockfiles
 from pants.core.goals.generate_lockfiles import GenerateLockfilesGoal
 from pants.core.goals.repl import ReplRequest
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
 from pants.jvm.resolve.coursier_fetch import CoursierResolvedLockfile
-from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.goals.repl import ClojureRebelRepl
 from pants_backend_clojure.goals.repl import rules as repl_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourcesGeneratorTarget, ClojureSourceTarget
-from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options, write_clojure_project
 
 _MAIN = ("clojure.main", "-m", "rebel-readline.main")
 _REBEL = "com.bhauman_rebel-readline_0.1.4.jar"
@@ -35,17 +31,7 @@ _CLOJARS = "--coursier-repos=['https://repo.clojars.org/', 'https://repo1.maven.
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *repl_rules(),
-            *generate_lockfiles.rules(),
-            QueryRule(ReplRequest, [ClojureRebelRepl]),
-        ],
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, JvmArtifactTarget],
-    )
+    return clojure_rule_runner(*repl_rules(), *generate_lockfiles.rules(), QueryRule(ReplRequest, [ClojureRebelRepl]))
 
 
 def _shipped() -> bytes:
@@ -62,10 +48,7 @@ def _rebel_request(rule_runner: RuleRunner, options: Iterable[str] = (), files: 
             **(files or {}),
         },
     )
-    rule_runner.set_options(
-        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", "--source-root-patterns=['src']", _CLOJARS, *options],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, ["--source-root-patterns=['src']", _CLOJARS, *options])
     tgt = rule_runner.get_target(Address(spec_path="src/app", target_name="lib", relative_file_path="core.clj"))
     return rule_runner.request(ReplRequest, [ClojureRebelRepl(targets=(tgt,))])
 

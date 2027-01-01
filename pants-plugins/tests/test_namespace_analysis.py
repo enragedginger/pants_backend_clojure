@@ -8,7 +8,6 @@ from textwrap import dedent
 from types import SimpleNamespace
 
 import pytest
-from pants.core.util_rules import config_files, external_tool, source_files
 from pants.engine.fs import EMPTY_DIGEST
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.process import FallibleProcessResult, Process, ProcessCacheScope
@@ -23,22 +22,16 @@ from pants_backend_clojure.namespace_analysis import (
     analyze_clojure_namespaces,
 )
 from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourceTarget
+from tests.clojure_test_fixtures import clojure_rule_runner
 
 
 def _make_rule_runner(bootstrap_args: Iterable[str] = ()) -> RuleRunner:
-    return RuleRunner(
+    return clojure_rule_runner(
+        *namespace_analysis_rules(),
+        QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]),
+        QueryRule(ClojureNamespaceAnalysisProcess, [ClojureNamespaceAnalysisRequest]),
+        QueryRule(FallibleProcessResult, [Process]),
         bootstrap_args=bootstrap_args,
-        rules=[
-            *config_files.rules(),
-            *external_tool.rules(),
-            *source_files.rules(),
-            *namespace_analysis_rules(),
-            QueryRule(ClojureNamespaceAnalysis, [ClojureNamespaceAnalysisRequest]),
-            QueryRule(ClojureNamespaceAnalysisProcess, [ClojureNamespaceAnalysisRequest]),
-            QueryRule(FallibleProcessResult, [Process]),
-        ],
-        target_types=[ClojureSourceTarget],
     )
 
 
@@ -53,10 +46,6 @@ def _analysis_request(
     sources: Iterable[str] | None,
 ) -> ClojureNamespaceAnalysisRequest:
     """Write every file to the build root and build a request for `sources` (default: all)."""
-    rule_runner.set_options(
-        ["--backend-packages=pants_backend_clojure"],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
-    )
     rule_runner.write_files(files)
     snapshot = rule_runner.make_snapshot({path: files[path] for path in sources} if sources is not None else files)
     return ClojureNamespaceAnalysisRequest(snapshot)
@@ -294,11 +283,6 @@ def test_malformed_clojure_syntax(rule_runner: RuleRunner) -> None:
 
 def test_empty_snapshot(rule_runner: RuleRunner) -> None:
     """Test handling of empty snapshot (no files)."""
-    rule_runner.set_options(
-        ["--backend-packages=pants_backend_clojure"],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
-    )
-
     # Create empty snapshot
     empty_snapshot = rule_runner.make_snapshot({})
 

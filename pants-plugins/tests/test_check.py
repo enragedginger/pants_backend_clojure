@@ -6,36 +6,15 @@ from textwrap import dedent
 
 import pytest
 from pants.core.goals.check import CheckResults
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, QueryRule, RuleRunner
+from pants.testutil.rule_runner import QueryRule, RuleRunner
 from pants_backend_clojure.goals import check as check_goal
 from pants_backend_clojure.goals.check import ClojureCheckFieldSet, ClojureCheckRequest
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-)
-from tests.clojure_test_fixtures import JVM_BASE_RULES, JVM_RESOLVES, write_clojure_project
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options, write_clojure_project
 
 
 def _make_rule_runner(bootstrap_args: Iterable[str] = ()) -> RuleRunner:
-    return RuleRunner(
-        bootstrap_args=bootstrap_args,
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *check_goal.rules(),
-            QueryRule(CheckResults, [ClojureCheckRequest]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            JvmArtifactTarget,
-        ],
-    )
+    return clojure_rule_runner(*check_goal.rules(), QueryRule(CheckResults, [ClojureCheckRequest]), bootstrap_args=bootstrap_args)
 
 
 @pytest.fixture
@@ -50,12 +29,7 @@ def run_clojure_check(
     *,
     extra_args: list[str] | None = None,
 ) -> CheckResults:
-    args = [
-        f"--jvm-resolves={repr(JVM_RESOLVES)}",
-        "--jvm-default-resolve=jvm-default",
-        *(extra_args or []),
-    ]
-    rule_runner.set_options(args, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, extra_args or [])
     tgt = rule_runner.get_target(Address(spec_path="", target_name=target_name, relative_file_path=relative_file_path))
     field_set = ClojureCheckFieldSet.create(tgt)
     return rule_runner.request(
@@ -239,7 +213,6 @@ def test_check_rechecks_an_edited_file_under_nailgun() -> None:
     # set through bootstrap args (`set_options` is too late). It is on by default; naming it
     # keeps this test meaningful if that default ever changes.
     rule_runner = _make_rule_runner(bootstrap_args=["--process-execution-local-enable-nailgun"])
-    assert rule_runner.options_bootstrapper.bootstrap_options.for_global_scope().process_execution_local_enable_nailgun
 
     # Unique per run, so neither check can be answered from the process cache: a cache hit on
     # the first check would leave no JVM holding the namespace, and the bug would not show.

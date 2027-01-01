@@ -45,7 +45,7 @@ from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
-from pants_backend_clojure import first_party_namespaces
+from pants_backend_clojure import first_party_namespaces, provided_dependencies, tools_build_uberjar
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
 from pants_backend_clojure.provided_dependencies import (
     ProvidedDependencies,
@@ -524,5 +524,7 @@ def rules():
     return [
         *collect_rules(),
         *first_party_namespaces.rules(),
+        *provided_dependencies.rules(),
+        *tools_build_uberjar.rules(),
         UnionRule(PackageFieldSet, ClojureDeployJarFieldSet),
     ]

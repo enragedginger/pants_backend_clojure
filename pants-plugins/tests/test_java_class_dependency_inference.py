@@ -17,49 +17,26 @@ from pants.backend.java.compile.javac import rules as javac_rules
 from pants.backend.java.dependency_inference.rules import rules as java_dependency_inference_rules
 from pants.backend.java.target_types import JavaSourcesGeneratorTarget, JavaSourceTarget
 from pants.backend.java.target_types import rules as java_target_rules
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.rules import QueryRule
 from pants.engine.target import InferredDependencies
-from pants.jvm import jdk_rules
-from pants.jvm.dependency_inference import artifact_mapper
-from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.resolve import jvm_tool
-from pants.jvm.strip_jar import strip_jar
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
-from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.dependency_inference import ClojureSourceDependenciesInferenceFieldSet, InferClojureSourceDependencies
 from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.target_types import ClojureSourceTarget
-from tests.clojure_test_fixtures import EMPTY_LOCKFILE, JVM_BASE_RULES, local_jar_artifacts
+from tests.clojure_test_fixtures import EMPTY_LOCKFILE, clojure_rule_runner, local_jar_artifacts
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *dependency_inference_rules(),
-            *clojure_symbol_mapping_rules(),
-            *namespace_analysis_rules(),
-            *jdk_rules.rules(),
-            *artifact_mapper.rules(),
-            *jvm_symbol_mapper.rules(),
-            # First-party Java: its targets, and the rules that find the types they declare.
-            *java_target_rules(),
-            *java_dependency_inference_rules(),
-            *javac_rules(),
-            *strip_jar.rules(),
-            QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
-        ],
-        target_types=[ClojureSourceTarget, JvmArtifactTarget, JavaSourceTarget, JavaSourcesGeneratorTarget],
+    return clojure_rule_runner(
+        *dependency_inference_rules(),
+        # First-party Java: its targets, and the rules that find the types they declare.
+        *java_target_rules(),
+        *java_dependency_inference_rules(),
+        *javac_rules(),
+        QueryRule(InferredDependencies, [InferClojureSourceDependencies]),
+        extra_target_types=[JavaSourceTarget, JavaSourcesGeneratorTarget],
     )
-    rule_runner.set_options(args=[], env_inherit=PYTHON_BOOTSTRAP_ENV)
-    return rule_runner
 
 
 def _artifact(name: str, group: str) -> str:

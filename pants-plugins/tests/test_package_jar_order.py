@@ -19,10 +19,8 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.target_types import ResourcesGeneratorTarget, ResourceTarget
 from pants.engine.addresses import Addresses
 from pants.engine.rules import QueryRule
-from pants.jvm import resources
 from pants.jvm.classpath import Classpath
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
@@ -47,8 +45,7 @@ _FEW, _MANY = 0, 6
 @pytest.fixture
 def rule_runner() -> RuleRunner:
     return deploy_jar_rule_runner(
-        extra_rules=[*resources.rules(), QueryRule(Classpath, [Addresses])],
-        extra_target_types=[ResourceTarget, ResourcesGeneratorTarget],
+        QueryRule(Classpath, [Addresses]),
     )
 
 

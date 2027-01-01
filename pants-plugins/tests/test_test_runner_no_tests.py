@@ -9,10 +9,10 @@ from __future__ import annotations
 import pytest
 from pants.core.goals.test import TestResult
 from pants.engine.addresses import Address
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from tests.clojure_test_fixtures import write_clojure_project
-from tests.test_test_runner_reports import _CLOJURE, _OPTIONS, _REQUIRES, _cases, _report
+from tests.test_test_runner_reports import _CLOJURE, _REQUIRES, _cases, _report
 from tests.test_test_runner_reports import rule_runner as rule_runner  # noqa: F401
 
 _RAN_NOTHING = "\nRan 0 tests containing 0 assertions.\n0 failures, 0 errors.\n"
@@ -21,7 +21,6 @@ _RAN_NOTHING = "\nRan 0 tests containing 0 assertions.\n0 failures, 0 errors.\n"
 def _run(rule_runner: RuleRunner, source: str, target: str = f"clojure_tests(name='tests', dependencies=['{_CLOJURE}'])") -> TestResult:  # noqa: F811
     """Run the tests of `source`, as `app/some_test.clj` of the `tests` target declared by `target`."""
     write_clojure_project(rule_runner, {"app/BUILD": target + "\n", "app/some_test.clj": source})
-    rule_runner.set_options(_OPTIONS, env_inherit=PYTHON_BOOTSTRAP_ENV)
     tgt = rule_runner.get_target(Address("app", target_name="tests", relative_file_path="some_test.clj"))
     return rule_runner.request(TestResult, [ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(tgt),), None)])
 
@@ -123,7 +122,6 @@ def test_message_names_the_file_as_overrides_would_have_it(rule_runner: RuleRunn
             "app/deeper/down_test.clj": "(ns app.deeper.down-test)\n",
         },
     )
-    rule_runner.set_options(_OPTIONS, env_inherit=PYTHON_BOOTSTRAP_ENV)
     tgt = rule_runner.get_target(Address("app", target_name="tests", relative_file_path="deeper/down_test.clj"))
 
     result = rule_runner.request(TestResult, [ClojureTestRequest.Batch("", (ClojureTestFieldSet.create(tgt),), None)])

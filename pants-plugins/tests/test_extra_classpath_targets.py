@@ -18,7 +18,6 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import external_tool
 from pants.core.util_rules.system_binaries import BashBinary, TouchBinary, ZipBinary
 from pants.engine.fs import CreateDigest, FileContent, MergeDigests
 from pants.engine.intrinsics import create_digest, merge_digests
@@ -44,26 +43,12 @@ from pants.jvm.compile import (
     FallibleClasspathEntry,
     compile_classpath_entries,
 )
-from pants.jvm.resolve import jvm_tool
 from pants.jvm.subsystems import JvmSubsystem
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants.testutil.rule_runner import RuleRunner
 from pants.util.logging import LogLevel
 from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
 from pants_backend_clojure.goals.package import rules as package_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-from pants_backend_clojure.provided_dependencies import (
-    rules as provided_dependencies_rules,
-)
-from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
-from pants_backend_clojure.target_types import (
-    ClojureDeployJarTarget,
-    ClojureSourceTarget,
-)
-from pants_backend_clojure.tools_build_uberjar import (
-    rules as tools_build_uberjar_rules,
-)
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, JVM_BASE_RULES, open_built_jar
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, clojure_rule_runner, open_built_jar
 
 # ---------------------------------------------------------------------------
 # Mock custom ClasspathEntryRequest target (simulates tailwind_css, etc.)
@@ -187,40 +172,18 @@ def mock_asset_rules():
 # Fixtures
 # ---------------------------------------------------------------------------
 
-_JVM_RESOLVES = {"java17": "locks/jvm/java17.lock.jsonc"}
+
+_JAVA17 = ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17"]
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return RuleRunner(
-        target_types=[
-            ClojureSourceTarget,
-            ClojureDeployJarTarget,
-            JvmArtifactTarget,
-            MockAssetTarget,
-        ],
-        rules=[
-            *JVM_BASE_RULES,
-            *package_rules(),
-            *tools_build_rules(),
-            *tools_build_uberjar_rules(),
-            *namespace_analysis_rules(),
-            *provided_dependencies_rules(),
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *mock_asset_rules(),
-            QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
-        ],
-    )
-
-
-def setup_rule_runner(rule_runner: RuleRunner) -> None:
-    rule_runner.set_options(
-        [
-            f"--jvm-resolves={repr(_JVM_RESOLVES)}",
-            "--jvm-default-resolve=java17",
-        ],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
+    return clojure_rule_runner(
+        *package_rules(),
+        *mock_asset_rules(),
+        QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
+        extra_target_types=[MockAssetTarget],
+        options=_JAVA17,
     )
 
 
@@ -239,7 +202,6 @@ def test_deploy_jar_includes_custom_classpath_entry_target(
     with a registered ClasspathEntryRequest were silently excluded from the classpath
     because package.py only passed Clojure source addresses to classpath_get().
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -301,7 +263,6 @@ def test_deploy_jar_without_custom_target_still_works(
 ) -> None:
     """A deploy jar with no custom ClasspathEntryRequest targets should still
     package correctly (regression guard)."""
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
@@ -347,7 +308,6 @@ def test_source_only_deploy_jar_includes_custom_classpath_entry_target(
     """The source-only JAR path (main="clojure.main") should also include
     custom ClasspathEntryRequest target outputs in the final JAR.
     """
-    setup_rule_runner(rule_runner)
     rule_runner.write_files(
         {
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,

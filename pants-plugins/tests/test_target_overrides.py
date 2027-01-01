@@ -13,34 +13,24 @@ import pytest
 from pants.build_graph.address import Address
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.target import Tags
-from pants.jvm import jvm_common
 from pants.jvm.target_types import JvmDependenciesField, JvmJdkField
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.check import ClojureCheckFieldSet
 from pants_backend_clojure.target_types import (
     CljfmtFieldSet,
     CljKondoFieldSet,
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
     ClojureTestExtraEnvVarsField,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
     ClojureTestTimeoutField,
     SkipCljfmtField,
     SkipCljKondoField,
     SkipClojureCheckField,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
+from tests.clojure_test_fixtures import clojure_rule_runner
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        target_types=[ClojureSourceTarget, ClojureSourcesGeneratorTarget, ClojureTestTarget, ClojureTestsGeneratorTarget],
-        rules=[*target_types_rules(), *jvm_common.rules()],
-    )
-    rule_runner.set_options(["--jvm-resolves={'jvm-default': '3rdparty/jvm/default.lock'}", "--jvm-default-resolve=jvm-default"])
-    return rule_runner
+    return clojure_rule_runner()
 
 
 def _generated(rule_runner: RuleRunner, file_name: str):

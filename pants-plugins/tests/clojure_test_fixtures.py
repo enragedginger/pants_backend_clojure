@@ -12,61 +12,121 @@ from collections.abc import Iterable, Mapping
 from typing import Any
 
 from pants.build_graph.address import Address
+from pants.core import target_types as core_target_types
+from pants.core.goals import package as core_package
+from pants.core.goals import test as core_test
 from pants.core.goals.package import BuiltPackage
-from pants.core.util_rules import config_files, external_tool, source_files, stripped_source_files, system_binaries
+from pants.core.target_types import (
+    FilesGeneratorTarget,
+    FileTarget,
+    GenericTarget,
+    RelocatedFiles,
+    ResourcesGeneratorTarget,
+    ResourceTarget,
+)
+from pants.core.util_rules import config_files, distdir, external_tool, source_files, stripped_source_files, system_binaries
 from pants.engine.fs import Digest, DigestContents, FileDigest, MergeDigests
+from pants.engine.internals.parametrize import Parametrize
 from pants.engine.process import FallibleProcessResult, Process
 from pants.engine.rules import QueryRule, Rule
+from pants.engine.target import Target
 from pants.engine.unions import UnionRule
 from pants.jvm import classpath, jdk_rules, jvm_common, non_jvm_dependencies
 from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.dependency_inference import symbol_mapper as jvm_symbol_mapper
-from pants.jvm.goals import lockfile
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess
-from pants.jvm.resolve import coursier_fetch, coursier_setup, jvm_tool
+from pants.jvm.resolve import coursier_fetch, jvm_tool
 from pants.jvm.resolve.coordinate import Coordinate, Coordinates
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, CoursierResolvedLockfile
 from pants.jvm.resolve.lockfile_metadata import JVMLockfileMetadataV1
-from pants.jvm.target_types import JvmArtifactTarget
 from pants.jvm.util_rules import rules as jdk_util_rules
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants.util.ordered_set import FrozenOrderedSet
 from pants_backend_clojure import compile_clj
+from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
+from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
+from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
+from pants_backend_clojure.goals.package import rules as package_rules
 from pants_backend_clojure.target_types import (
     ClojureDeployJarTarget,
     ClojureSourcesGeneratorTarget,
     ClojureSourceTarget,
+    ClojureTestsGeneratorTarget,
+    ClojureTestTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
 
 # Clojure version used for tests
 CLOJURE_VERSION = "1.12.3"
 
-# The `[jvm].resolves` value most tests use: one resolve, whose lockfile is at the path
-# `write_clojure_project` writes CLOJURE_LOCKFILE to.
-JVM_RESOLVES = {
-    "jvm-default": "3rdparty/jvm/default.lock",
-}
-
-# Rules a RuleRunner needs in order to resolve and build a classpath for Clojure targets. A test
-# file that needs all of them starts its rule list from these and adds the rules of the goal
-# under test and its own QueryRules; anything not listed here is deliberately left to the test
-# file. A test file that needs only some of them lists its own rules instead.
-JVM_BASE_RULES: tuple[Rule | UnionRule, ...] = (
+# The rules of Pants itself that the plugin's rules call. `rules()` of a module of the plugin brings
+# the plugin's own rules that it needs, and these are what a real Pants has beside them.
+_PANTS_RULES: tuple[Rule | UnionRule, ...] = (
+    *artifact_mapper.rules(),
     *classpath.rules(),
-    *compile_clj.rules(),
     *config_files.rules(),
+    *core_package.rules(),
+    *core_target_types.rules(),
+    *core_test.rules(),
     *coursier_fetch.rules(),
-    *coursier_setup.rules(),
+    *distdir.rules(),
+    *external_tool.rules(),
+    *jdk_rules.rules(),
     *jdk_util_rules(),
     *jvm_common.rules(),
-    *lockfile.rules(),
+    *jvm_symbol_mapper.rules(),
+    *jvm_tool.rules(),
     *non_jvm_dependencies.rules(),
     *source_files.rules(),
     *stripped_source_files.rules(),
     *system_binaries.rules(),
-    *target_types_rules(),
 )
+
+_TARGET_TYPES: tuple[type[Target], ...] = (
+    ClojureDeployJarTarget,
+    ClojureGitDepTarget,
+    ClojureSourcesGeneratorTarget,
+    ClojureSourceTarget,
+    ClojureTestsGeneratorTarget,
+    ClojureTestTarget,
+    FilesGeneratorTarget,
+    FileTarget,
+    GenericTarget,
+    RelocatedFiles,
+    ResourcesGeneratorTarget,
+    ResourceTarget,
+    *jvm_common.target_types(),
+)
+
+
+def clojure_rule_runner(
+    *rules: Any,
+    extra_target_types: Iterable[type[Target]] = (),
+    options: Iterable[str] = (),
+    bootstrap_args: Iterable[str] = (),
+    **kwargs: Any,
+) -> RuleRunner:
+    """A RuleRunner with the targets of this plugin and of Pants, and the rules that Clojure code is compiled with.
+
+    `rules` are those of what is tested, `check.rules()` say, and its `QueryRule`s. Dependencies
+    are only inferred if `dependency_inference.rules()` is among them. Without `options`, there is
+    the one resolve that Pants has by default: `jvm-default`, locked at `3rdparty/jvm/default.lock`.
+    `bootstrap_args` are options that Pants has to have before it starts, such as `pants_ignore`.
+    """
+    rule_runner = RuleRunner(
+        rules=[*_PANTS_RULES, *compile_clj.rules(), *rules],
+        target_types=[*_TARGET_TYPES, *extra_target_types],
+        objects={"parametrize": Parametrize, **jvm_common.build_file_aliases().objects},
+        bootstrap_args=bootstrap_args,
+        **kwargs,
+    )
+    set_options(rule_runner, options)
+    return rule_runner
+
+
+def set_options(rule_runner: RuleRunner, options: Iterable[str] = ()) -> None:
+    """Give a runner other options than it has. Those that are not in `options` are as they are by default."""
+    rule_runner.set_options(list(options), env_inherit=PYTHON_BOOTSTRAP_ENV)
+
 
 # Lockfile with Clojure 1.12.3 and correct fingerprints
 CLOJURE_LOCKFILE = """\
@@ -617,83 +677,36 @@ def local_jar_artifacts(
     return files
 
 
-def deploy_jar_rule_runner(
-    *,
-    extra_rules: Iterable = (),
-    extra_target_types: Iterable = (),
-    options: Iterable[str] = (),
-    bootstrap_args: Iterable[str] = (),
-    objects: Mapping[str, Any] | None = None,
-) -> RuleRunner:
+def deploy_jar_rule_runner(*rules: Any, options: Iterable[str] = (), **kwargs: Any) -> RuleRunner:
     """A RuleRunner that builds `clojure_deploy_jar` targets as a user's Pants would.
 
-    Dependency inference is registered, so Clojure targets depend on the Clojure runtime and on
-    what they require without saying so. The one resolve is `java17`, locked at
-    `locks/jvm/java17.lock.jsonc`. It can also run a built jar: see `run_built_jar`.
-
-    `extra_rules` and `extra_target_types` add to what is registered, for a test that needs
-    another backend's targets (resources, say). `options` are further Pants options.
-    `bootstrap_args` are options that Pants has to have before it starts, such as `pants_ignore`,
-    and `objects` are names for BUILD files besides the target types, such as `jvm_exclude`.
+    Dependencies are inferred, so Clojure targets depend on the Clojure runtime and on what they
+    require without saying so. The one resolve is `java17`, locked at
+    `locks/jvm/java17.lock.jsonc`. It can also run a built jar: see `run_built_jar`. What it takes
+    is what `clojure_rule_runner` takes.
     """
-    # Imported here so that the many test files that never build a jar do not load every goal.
-    from pants_backend_clojure.clojure_symbol_mapping import rules as clojure_symbol_mapping_rules
-    from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
-    from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
-    from pants_backend_clojure.goals.package import rules as package_rules
-    from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
-    from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
-    from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
-    from pants_backend_clojure.tools_build_uberjar import rules as tools_build_uberjar_rules
-
-    rule_runner = RuleRunner(
-        bootstrap_args=bootstrap_args,
-        objects=dict(objects or {}),
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureDeployJarTarget,
-            JvmArtifactTarget,
-            *extra_target_types,
-        ],
-        rules=[
-            *JVM_BASE_RULES,
-            *package_rules(),
-            *tools_build_rules(),
-            *tools_build_uberjar_rules(),
-            *namespace_analysis_rules(),
-            *provided_dependencies_rules(),
-            *dependency_inference_rules(),
-            *clojure_symbol_mapping_rules(),
-            *external_tool.rules(),
-            *jvm_tool.rules(),
-            *jdk_rules.rules(),
-            *artifact_mapper.rules(),
-            *jvm_symbol_mapper.rules(),
-            *extra_rules,
-            QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
-            QueryRule(JdkEnvironment, [JdkRequest]),
-            QueryRule(Process, [JvmProcess]),
-            QueryRule(FallibleProcessResult, [Process]),
-            QueryRule(Digest, [MergeDigests]),
-        ],
+    rule_runner = clojure_rule_runner(
+        *package_rules(),
+        *dependency_inference_rules(),
+        *rules,
+        QueryRule(BuiltPackage, [ClojureDeployJarFieldSet]),
+        QueryRule(JdkEnvironment, [JdkRequest]),
+        QueryRule(Process, [JvmProcess]),
+        QueryRule(FallibleProcessResult, [Process]),
+        QueryRule(Digest, [MergeDigests]),
+        **kwargs,
     )
     set_deploy_jar_options(rule_runner, options)
     return rule_runner
 
 
 def set_deploy_jar_options(rule_runner: RuleRunner, options: Iterable[str] = ()) -> None:
-    """Set the options of a runner from `deploy_jar_rule_runner` again, with other extra `options`."""
-    rule_runner.set_options(
-        ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17", *options],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    """`set_options` for a runner from `deploy_jar_rule_runner`, whose resolve has another name."""
+    set_options(rule_runner, ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17", *options])
 
 
 def package_deploy_jar(rule_runner: RuleRunner, address: Address) -> BuiltPackage:
     """Build the `clojure_deploy_jar` at `address`. For a runner from `deploy_jar_rule_runner`."""
-    from pants_backend_clojure.goals.package import ClojureDeployJarFieldSet
-
     return rule_runner.request(BuiltPackage, [ClojureDeployJarFieldSet.create(rule_runner.get_target(address))])
 
 

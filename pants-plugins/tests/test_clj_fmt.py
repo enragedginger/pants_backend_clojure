@@ -4,7 +4,6 @@ from textwrap import dedent
 
 import pytest
 from pants.core.goals.fmt import FmtResult
-from pants.core.util_rules import config_files, external_tool, source_files
 from pants.core.util_rules.partitions import Partitions
 from pants.core.util_rules.source_files import SourceFiles, SourceFilesRequest
 from pants.engine.addresses import Address
@@ -15,33 +14,18 @@ from pants.engine.rules import QueryRule
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.fmt import CljfmtRequest
 from pants_backend_clojure.goals.fmt import rules as fmt_rules
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-)
-from pants_backend_clojure.target_types import rules as target_types_rules
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        rules=[
-            *config_files.rules(),
-            *external_tool.rules(),
-            *fmt_rules(),
-            *source_files.rules(),
-            *target_types_rules(),
-            QueryRule(Partitions, [CljfmtRequest.PartitionRequest]),
-            QueryRule(FmtResult, [CljfmtRequest.Batch]),
-            QueryRule(SourceFiles, [SourceFilesRequest]),
-            QueryRule(DigestContents, [Digest]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-        ],
+    return clojure_rule_runner(
+        *fmt_rules(),
+        QueryRule(Partitions, [CljfmtRequest.PartitionRequest]),
+        QueryRule(FmtResult, [CljfmtRequest.Batch]),
+        QueryRule(SourceFiles, [SourceFilesRequest]),
+        QueryRule(DigestContents, [Digest]),
     )
-    return rule_runner
 
 
 def run_cljfmt(
@@ -50,12 +34,11 @@ def run_cljfmt(
     *,
     extra_args: list[str] | None = None,
 ) -> FmtResult:
-    rule_runner.set_options(
+    set_options(
+        rule_runner,
         [
-            "--backend-packages=pants_backend_clojure",
             *(extra_args or []),
         ],
-        env_inherit={"PATH", "PYENV_ROOT", "HOME"},
     )
     field_sets = [CljfmtRequest.field_set_type.create(rule_runner.get_target(address)) for address in targets]
     input_sources = rule_runner.request(
@@ -267,7 +250,7 @@ def test_cljfmt_skip_option_leaves_nothing_to_format(rule_runner: RuleRunner, op
     Pants' to make, and names the subsystem whose `skip` option is the one consulted.
     """
     rule_runner.write_files({"BUILD": "clojure_source(name='example', source='example.clj')", "example.clj": "(ns example)\n"})
-    rule_runner.set_options(["--backend-packages=pants_backend_clojure", option], env_inherit={"PATH", "PYENV_ROOT", "HOME"})
+    set_options(rule_runner, [option])
     field_set = CljfmtRequest.field_set_type.create(rule_runner.get_target(Address("", target_name="example")))
 
     made = rule_runner.request(Partitions, [CljfmtRequest.PartitionRequest((field_set,))])

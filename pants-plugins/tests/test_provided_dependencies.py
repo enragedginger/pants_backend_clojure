@@ -7,9 +7,6 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.engine.rules import QueryRule
-from pants.jvm import classpath, jvm_common
-from pants.jvm.resolve import coursier_fetch, jvm_tool
-from pants.jvm.target_types import JvmArtifactTarget
 from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.provided_dependencies import (
     ProvidedDependencies,
@@ -18,34 +15,18 @@ from pants_backend_clojure.provided_dependencies import (
 )
 from pants_backend_clojure.provided_dependencies import rules as provided_dependencies_rules
 from pants_backend_clojure.target_types import (
-    ClojureDeployJarTarget,
     ClojureProvidedDependenciesField,
-    ClojureSourceTarget,
 )
-from pants_backend_clojure.target_types import rules as target_types_rules
+from tests.clojure_test_fixtures import clojure_rule_runner
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    rule_runner = RuleRunner(
-        target_types=[ClojureSourceTarget, ClojureDeployJarTarget, JvmArtifactTarget],
-        rules=[
-            *provided_dependencies_rules(),
-            *target_types_rules(),
-            *classpath.rules(),
-            *jvm_common.rules(),
-            *coursier_fetch.rules(),
-            *jvm_tool.rules(),
-            QueryRule(ProvidedDependencies, [ResolveProvidedDependenciesRequest]),
-        ],
+    return clojure_rule_runner(
+        *provided_dependencies_rules(),
+        QueryRule(ProvidedDependencies, [ResolveProvidedDependenciesRequest]),
+        options=["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}", "--jvm-default-resolve=java17"],
     )
-    rule_runner.set_options(
-        [
-            "--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc'}",
-            "--jvm-default-resolve=java17",
-        ]
-    )
-    return rule_runner
 
 
 def test_empty_provided_dependencies(rule_runner: RuleRunner) -> None:

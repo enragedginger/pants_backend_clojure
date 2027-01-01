@@ -28,6 +28,7 @@ from pants.jvm.target_types import JvmJdkField
 from pants.util.logging import LogLevel
 
 from pants_backend_clojure.scripts import read_script, script_namespaces, settings_edn
+from pants_backend_clojure.subsystems import tools_build
 from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequest, ToolsBuildSubsystem, get_tools_build_classpath
 from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
@@ -364,4 +365,4 @@ async def build_uberjar_with_tools_build(
 
 
 def rules():
-    return collect_rules()
+    return [*collect_rules(), *tools_build.rules()]

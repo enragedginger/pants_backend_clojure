@@ -7,55 +7,26 @@ import logging
 import zipfile
 from collections.abc import Mapping
 
-from pants.core.goals.package import rules as package_rules
 from pants.core.goals.test import TestResult
-from pants.core.goals.test import rules as core_test_rules
-from pants.core.target_types import ResourceTarget
-from pants.core.util_rules import external_tool
 from pants.engine.addresses import Address
 from pants.engine.fs import DigestContents
 from pants.engine.rules import QueryRule
-from pants.jvm.dependency_inference import artifact_mapper
 from pants.jvm.jdk_rules import JdkRequest
 from pants.jvm.resolve.key import CoursierResolveKey
-from pants.jvm.target_types import JvmArtifactTarget
-from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
+from pants.testutil.rule_runner import RuleRunner
 from pants_backend_clojure.goals.test import ClojureTestFieldSet, ClojureTestRequest
 from pants_backend_clojure.goals.test import rules as clojure_test_rules
-from pants_backend_clojure.namespace_analysis import rules as namespace_analysis_rules
 from pants_backend_clojure.precompiled_libraries import PrecompiledLibraries, PrecompiledLibrariesRequest
-from pants_backend_clojure.target_types import (
-    ClojureSourcesGeneratorTarget,
-    ClojureSourceTarget,
-    ClojureTestsGeneratorTarget,
-    ClojureTestTarget,
-)
-from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, JVM_BASE_RULES, JVM_RESOLVES, local_jar_artifacts, write_clojure_project
+from tests.clojure_test_fixtures import CLOJURE_LOCKFILE, clojure_rule_runner, local_jar_artifacts, set_options, write_clojure_project
 
-LOCKFILE = JVM_RESOLVES["jvm-default"]
+LOCKFILE = "3rdparty/jvm/default.lock"
 
 
 def libraries_rule_runner() -> RuleRunner:
-    return RuleRunner(
-        rules=[
-            *JVM_BASE_RULES,
-            *artifact_mapper.rules(),
-            *clojure_test_rules(),
-            *external_tool.rules(),
-            *namespace_analysis_rules(),
-            *core_test_rules(),
-            *package_rules(),
-            QueryRule(TestResult, [ClojureTestRequest.Batch]),
-            QueryRule(PrecompiledLibraries, [PrecompiledLibrariesRequest]),
-        ],
-        target_types=[
-            ClojureSourceTarget,
-            ClojureSourcesGeneratorTarget,
-            ClojureTestTarget,
-            ClojureTestsGeneratorTarget,
-            JvmArtifactTarget,
-            ResourceTarget,
-        ],
+    return clojure_rule_runner(
+        *clojure_test_rules(),
+        QueryRule(TestResult, [ClojureTestRequest.Batch]),
+        QueryRule(PrecompiledLibraries, [PrecompiledLibrariesRequest]),
     )
 
 
@@ -111,10 +82,7 @@ def write_libraries(
 
 
 def set_jvm_options(rule_runner: RuleRunner, *options: str) -> None:
-    rule_runner.set_options(
-        [f"--jvm-resolves={JVM_RESOLVES!r}", "--jvm-default-resolve=jvm-default", *options],
-        env_inherit=PYTHON_BOOTSTRAP_ENV,
-    )
+    set_options(rule_runner, options)
 
 
 def run_test_file(rule_runner: RuleRunner, name: str, *options: str) -> None:

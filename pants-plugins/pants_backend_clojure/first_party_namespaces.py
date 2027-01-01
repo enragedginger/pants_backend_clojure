@@ -29,6 +29,7 @@ from pants.util.collections import partition_sequentially
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
+from pants_backend_clojure import namespace_analysis
 from pants_backend_clojure.namespace_analysis import (
     ClojureNamespaceAnalysis,
     ClojureNamespaceAnalysisRequest,
@@ -265,4 +266,4 @@ async def map_first_party_clojure_namespaces(
 
 
 def rules():
-    return collect_rules()
+    return [*collect_rules(), *namespace_analysis.rules()]

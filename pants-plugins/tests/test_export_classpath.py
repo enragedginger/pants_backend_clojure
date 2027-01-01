@@ -11,21 +11,18 @@ from pants.backend.java.target_types import JavaSourcesGeneratorTarget
 from pants.backend.java.target_types import rules as java_target_rules
 from pants.core.goals import export as export_goal
 from pants.core.goals.export import Export, ExportRequest
-from pants.core.target_types import ResourcesGeneratorTarget
-from pants.core.target_types import rules as core_target_rules
-from pants.core.util_rules import distdir
 from pants.engine.fs import EMPTY_DIGEST
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.process import FallibleProcessResult, Process
+from pants.engine.rules import QueryRule
 from pants.engine.unions import UnionRule
 from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, GoalRuleResult, RuleRunner
 from pants_backend_clojure import register
-from pants_backend_clojure.git_dependencies import ClojureGitDepTarget
+from pants_backend_clojure.dependency_inference import rules as dependency_inference_rules
 from pants_backend_clojure.goals.export import ExportJvmClasspathsRequest
 from pants_backend_clojure.goals.export import rules as export_rules
-from pants_backend_clojure.target_types import ClojureTestsGeneratorTarget
-from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, deploy_jar_rule_runner, local_jar_artifacts
+from tests.clojure_test_fixtures import CLOJURE_3RDPARTY_BUILD, CLOJURE_LOCKFILE, clojure_rule_runner, local_jar_artifacts
 
 _CLOJURE_JARS = [
     "org.clojure_clojure_1.12.3.jar",
@@ -53,9 +50,15 @@ _ROOTS = "--source-root-patterns=['src', 'test', 'java', 'resources', 'unused']"
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return deploy_jar_rule_runner(
-        extra_rules=[*export_goal.rules(), *export_rules(), *distdir.rules(), *core_target_rules(), *java_target_rules()],
-        extra_target_types=[ClojureGitDepTarget, ClojureTestsGeneratorTarget, JavaSourcesGeneratorTarget, ResourcesGeneratorTarget],
+    return clojure_rule_runner(
+        *dependency_inference_rules(),
+        *export_goal.rules(),
+        *export_rules(),
+        *java_target_rules(),
+        QueryRule(JdkEnvironment, [JdkRequest]),
+        QueryRule(Process, [JvmProcess]),
+        QueryRule(FallibleProcessResult, [Process]),
+        extra_target_types=[JavaSourcesGeneratorTarget],
     )
 
 
@@ -67,11 +70,7 @@ def _export(
 ) -> GoalRuleResult:
     return rule_runner.run_goal_rule(
         Export,
-        global_args=[
-            f"--jvm-resolves={jvm_resolves or {'jvm-default': '3rdparty/jvm/default.lock'}}",
-            "--jvm-default-resolve=jvm-default",
-            *options,
-        ],
+        global_args=[f"--jvm-resolves={jvm_resolves or {'jvm-default': '3rdparty/jvm/default.lock'}}", *options],
         args=[f"--resolve={resolve}" for resolve in resolves],
         env_inherit=PYTHON_BOOTSTRAP_ENV,
     )

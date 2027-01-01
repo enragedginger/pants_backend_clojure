@@ -13,23 +13,16 @@ from pants.core.goals import generate_lockfiles
 from pants.core.goals.generate_lockfiles import GenerateLockfilesGoal
 from pants.engine.internals.scheduler import ExecutionError
 from pants.engine.rules import QueryRule
-from pants.jvm.resolve import coursier_fetch
 from pants.jvm.resolve.coursier_fetch import ToolClasspath
 from pants.testutil.rule_runner import PYTHON_BOOTSTRAP_ENV, RuleRunner
 from pants_backend_clojure.subsystems.tools_build import ToolsBuildClasspathRequest
 from pants_backend_clojure.subsystems.tools_build import rules as tools_build_rules
+from tests.clojure_test_fixtures import clojure_rule_runner, set_options
 
 
 @pytest.fixture
 def rule_runner() -> RuleRunner:
-    return RuleRunner(
-        rules=[
-            *tools_build_rules(),
-            *coursier_fetch.rules(),
-            *generate_lockfiles.rules(),
-            QueryRule(ToolClasspath, [ToolsBuildClasspathRequest]),
-        ],
-    )
+    return clojure_rule_runner(*tools_build_rules(), *generate_lockfiles.rules(), QueryRule(ToolClasspath, [ToolsBuildClasspathRequest]))
 
 
 _ANOTHER_VERSION = ["--clojure-tools-build-version=0.10.5", "--clojure-tools-build-lockfile=locks/tools-build.lock"]
@@ -51,7 +44,7 @@ def test_another_version_is_used_once_it_has_a_lockfile(rule_runner: RuleRunner)
     # The goal wrote the file to the workspace behind the back of the test's scheduler, which
     # watches no files: writing it again, with what it has, is how a test tells it of a change.
     rule_runner.write_files({"locks/tools-build.lock": lockfile})
-    rule_runner.set_options(_ANOTHER_VERSION, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _ANOTHER_VERSION)
     jars = list(rule_runner.request(ToolClasspath, [ToolsBuildClasspathRequest()]).classpath_entries())
 
     assert "io.github.clojure_tools.build_0.10.5.jar" in jars
@@ -59,7 +52,7 @@ def test_another_version_is_used_once_it_has_a_lockfile(rule_runner: RuleRunner)
 
 
 def test_lockfile_that_is_not_there_yet_says_how_to_make_it(rule_runner: RuleRunner) -> None:
-    rule_runner.set_options(_ANOTHER_VERSION, env_inherit=PYTHON_BOOTSTRAP_ENV)
+    set_options(rule_runner, _ANOTHER_VERSION)
 
     with pytest.raises(ExecutionError) as raised:
         rule_runner.request(ToolClasspath, [ToolsBuildClasspathRequest()])
