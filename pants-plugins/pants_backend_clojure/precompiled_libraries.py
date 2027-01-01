@@ -18,6 +18,8 @@ What stays as source:
 - one that needs a namespace or a class that no library of the resolve has;
 - one that several JARs have, with files that differ;
 - one that defines something a second time, or that another library changes, for a JAR can have only one class of a name;
+- one that has classes in its JAR and makes more as it is loaded, for a test would not have those (its own classes are
+  used, and nothing is compiled against them);
 - one that turns assertions off (a test that has such a library on its classpath is given no classes at all, because
   assertions then stay off for whatever it loads next);
 - one that asks whether a namespace is loaded that it does not itself require, for the answer depends on what a test

@@ -1,9 +1,8 @@
 ;; Three changes to Clojure's compiler, made in copies of its classes that go before them on the
 ;; classpath of `precompile.compile`, and of no other step. The argument is the directory to write them to.
-;; With the first two the same code always gives
-;; the same classes. Both are for the objects that the JVM gives a random hash code. (An option of
-;; the JVM, `-XX:hashCode`, does so for every object, and so breaks code that tells objects apart by
-;; `System/identityHashCode`, as a macro can do.)
+;; With the first two the same code always gives the same classes. Both are for the objects that the JVM
+;; gives a random hash code. (An option of the JVM, `-XX:hashCode`, does so for every object, and so breaks
+;; code that tells objects apart by `System/identityHashCode`, as a macro can do.)
 ;;
 ;; 1. What a function closes over is put in the order of the hash codes of `LocalBinding` objects.
 ;;    Each now has the number of its local.

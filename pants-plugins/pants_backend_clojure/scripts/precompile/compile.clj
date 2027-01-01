@@ -164,7 +164,7 @@
   (set-known! n :jar (jar-of (class-of n)))
   (.mkdirs dir)
   (with-own-names n #(binding [*compile-files* true, *compile-path* (str dir)] (load-file-of path)))
-  (when (@written (str dir))
+  (when (or (@written (str dir)) (seq (files-in dir)))
     (leave-as-source! n "it makes classes as it is loaded that its JAR does not have")))
 
 (defn- compile-or-load! [path n dir]
@@ -312,7 +312,7 @@
         required? (fn [other] (reaches? #(:needs (@known %)) n other))]
     (some (fn [by] (when-not (some required? by) (first by))) (map makers-of used))))
 
-(defn- leave-more-as-source! []
+(defn- leave-unsafe-as-source! []
   (let [makers (makers-of-classes)
         compiled? (fn [n] (let [{:keys [dir source]} (@known n)] (and dir (not source))))
         defined-twice (doall (clashing makers))]
@@ -387,7 +387,7 @@
        (watch/watch-case!)
        (load-all! (map symbol (lines "wanted")) comes-with)
        (note-what-is-referred-to!)
-       (leave-more-as-source!)
+       (leave-unsafe-as-source!)
        (let [{:keys [classes report]} (result)]
          (write-jar (io/file out-dir "classes.jar") (apply merge {} (vals classes)))
          (spit (io/file out-dir "compiled.edn") (pr-str report)))))))

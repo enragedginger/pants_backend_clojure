@@ -430,15 +430,27 @@ def test_library_that_writes_classes_of_its_own(rule_runner: RuleRunner, caplog)
     assert not warnings_in(caplog)
 
 
-def test_library_that_makes_classes_that_its_jar_lacks(rule_runner: RuleRunner, caplog) -> None:
+_WRITES_A_CLASS = """\
+(let [writer (doto (clojure.asm.ClassWriter. 0) (.visit 52 1 "ships/core/Made" nil "java/lang/Object" nil) (.visitEnd))
+      content (.toByteArray writer)]
+  (def made (.defineClass (clojure.lang.DynamicClassLoader. (clojure.lang.RT/baseLoader)) "ships.core.Made" content nil))
+  (when *compile-files*
+    (let [file (clojure.java.io/file *compile-path* "ships/core/Made.class")]
+      (clojure.java.io/make-parents file)
+      (clojure.java.io/copy content file))))
+"""
+
+
+@pytest.mark.parametrize("makes", ["(eval '(defrecord Made [x]))\n", _WRITES_A_CLASS], ids=["eval", "writes"])
+def test_library_that_makes_classes_that_its_jar_lacks(rule_runner: RuleRunner, caplog, makes: str) -> None:
     """It ships classes, and makes more as it is loaded. What is compiled against those would not find them."""
-    ships = {"ships/core.clj": "(ns ships.core)\n(eval '(defrecord Made [x]))\n(defn f [] 1)\n"}
-    uses = "(ns uses.core (:require [ships.core]))\n(defn made [] (:x (ships.core.Made. 1)))\n"
+    ships = {"ships/core.clj": f"(ns ships.core (:require [clojure.java.io]))\n{makes}(defn f [] 1)\n"}
+    uses = "(ns uses.core (:require [ships.core]))\n(defn made [] (.getSimpleName ships.core.Made))\n"
     test = """\
         (ns uses-test (:require [clojure.test :refer [deftest is]] [ships.core :as ships] [uses.core :as uses]))
         LOADED_FROM
         (deftest works
-          (is (= 1 (uses/made)))
+          (is (= "Made" (uses/made)))
           (is (= [:classes :source] (map loaded-from [ships/f uses/made]))))
         """
     libraries: dict[str, dict[str, str] | bytes] = {"ships": ships, "uses": {"uses/core.clj": uses}}
