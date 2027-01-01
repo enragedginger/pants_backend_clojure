@@ -137,26 +137,16 @@ When the run has finished, see that PyPI serves both files:
 curl -s https://pypi.org/pypi/pants-backend-clojure/0.2.0/json | jq '.urls[].filename'
 ```
 
-## Lockfiles of the JVM tools
+## The lockfile of Rebel Readline
 
-tools.build and Rebel Readline are each run from a lockfile that is shipped inside the plugin:
-`tools_build.lock` and `rebel_readline.lock`, in `pants-plugins/pants_backend_clojure/subsystems/`.
-Each is for the default version of its tool (`default_version` in `subsystems/tools_build.py`
-and of `RebelSubsystem` in `goals/repl.py`), and has to be regenerated whenever that version
-changes. For tools.build:
-
-```bash
-pants generate-lockfiles --resolve=clojure-tools-build \
-  --clojure-tools-build-lockfile=pants-plugins/pants_backend_clojure/subsystems/tools_build.lock \
-  --generate-lockfiles-custom-command="the command in docs/releasing.md, under Lockfiles of the JVM tools"
-```
-
-And for Rebel Readline:
+Rebel Readline is run from a lockfile that is shipped inside the plugin: `rebel_readline.lock`, in
+`pants-plugins/pants_backend_clojure/subsystems/`. It is for the default version (`default_version` of
+`RebelSubsystem` in `goals/repl.py`), and has to be regenerated whenever that changes:
 
 ```bash
 pants generate-lockfiles --resolve=rebel-repl \
   --rebel-repl-lockfile=pants-plugins/pants_backend_clojure/subsystems/rebel_readline.lock \
-  --generate-lockfiles-custom-command="the command in docs/releasing.md, under Lockfiles of the JVM tools"
+  --generate-lockfiles-custom-command="the command in docs/releasing.md, under The lockfile of Rebel Readline"
 ```
 
 The second argument is needed: with the lockfile option at its default, Pants refuses to
@@ -165,7 +155,7 @@ lockfile's own first lines say to run to regenerate it; without it they would na
 that does not work for this file. Run with nothing changed, the command writes the file that
 is there, byte for byte.
 
-The lockfiles are a `resources` target that the plugin's `python_sources` depend on
+The lockfile is a `resources` target that the plugin's `python_sources` depend on
 (`pants-plugins/BUILD`), which is what puts them into the wheel. So are the Clojure scripts that
 the plugin runs, in `pants_backend_clojure/scripts/`. CI checks that the wheel has all of them. To
 see for yourself:
@@ -176,9 +166,8 @@ unzip -l dist/pants_backend_clojure-*.whl | grep -E '\.(lock|clj)$'
 tar tzf dist/pants_backend_clojure-*.tar.gz | grep -E '\.(lock|clj)$'
 ```
 
-Tests (`tests/test_tools_build_tool.py`, `tests/test_repl_rebel.py`) check that the classpath
-of each tool is the one of its shipped lockfile, and fail if the default version and the
-lockfile disagree.
+A test (`tests/test_repl_rebel.py`) checks that the classpath is the one of the shipped lockfile, and fails if
+the default version and the lockfile disagree.
 
 ## Multi-Pants-version support
 

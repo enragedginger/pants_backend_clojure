@@ -608,26 +608,9 @@ checksum it knows. A version other than the plugin's default therefore also need
 `known_versions` under the same heading, with one line for each platform you build on
 (`pants help-advanced clj-kondo` shows the form of a line and the ones the plugin knows).
 
-tools.build, which builds deploy jars, is made of some sixty JARs, and the plugin comes with a
-lockfile that names each of them with its checksum. Another version of it needs a lockfile of
-its own, which you generate once and commit:
-
-```toml
-[clojure-tools-build]
-version = "0.10.9"
-lockfile = "locks/clojure-tools-build.lock"
-```
-
-```bash
-pants generate-lockfiles --resolve=clojure-tools-build
-```
-
-With `version` set to anything but the default and no `lockfile`, building a deploy jar stops
-and says this.
-
-Rebel Readline, the REPL of `pants repl --shell=rebel`, is the same: seventeen JARs, a lockfile
-that comes with the plugin, and for another version a lockfile of your own
-(`[rebel-repl].version`, `[rebel-repl].lockfile`, and
+Rebel Readline, the REPL of `pants repl --shell=rebel`, is made of seventeen JARs, and the plugin comes
+with a lockfile that names each of them with its checksum. For another version you generate a
+lockfile of your own once, and commit it (`[rebel-repl].version`, `[rebel-repl].lockfile`, and
 `pants generate-lockfiles --resolve=rebel-repl`).
 
 ### Linting with clj-kondo
@@ -767,25 +750,21 @@ timeout = 120  # seconds; there is no limit by default
 Building a `clojure_deploy_jar` has a limit of its own, ten minutes unless changed:
 
 ```toml
-[clojure-tools-build]
+[clojure-package]
 timeout = 1800  # seconds; the default is 600
 ```
 
-Two JVMs build a deploy jar, and each has its own options:
+The JVM that compiles your application and builds the jar has options of its own:
 
 ```toml
-[clojure-tools-build]
-# The JVM that compiles your application ahead of time. tools.build starts it, and Pants sets
-# no heap for it: -Xmx here is what does. Without it the JVM takes a quarter of the machine's
-# memory. (Clojure's compiler options are not set here: a -Dclojure.compiler... property is not
-# looked at. For direct linking, see the direct_linking field.)
-compile_jvm_options = ["-Xmx4g"]
-# The JVM that runs tools.build itself and puts the jar together. Pants starts it and sets its
-# heap ([GLOBAL].process_per_child_memory_usage), so -Xmx is not accepted here.
-jvm_options = ["-Dsome.property=value"]
+[clojure-package]
+# -Xmx sets its heap. Without it the JVM takes a quarter of the machine's memory, whatever
+# [GLOBAL].process_per_child_memory_usage says. (Clojure's compiler options are not set here: a
+# -Dclojure.compiler... property has no effect. For direct linking, see the direct_linking field.)
+jvm_options = ["-Xmx4g"]
 ```
 
-Both get `[jvm].global_options` as well. `pants help-advanced clojure-tools-build` lists them.
+It gets `[jvm].global_options` as well.
 
 ## System Requirements
 

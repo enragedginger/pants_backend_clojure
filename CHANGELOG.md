@@ -9,7 +9,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Upgrading
 
-No option, field or target was renamed or removed. What can change without a change of yours:
+**The options for building a deploy jar have a new name.** `[clojure-tools-build]` is now `[clojure-package]`:
+
+- With the old name in `pants.toml`, every Pants command stops with "Invalid table name". An environment variable of the
+  old name, such as `PANTS_CLOJURE_TOOLS_BUILD_COMPILE_JVM_OPTIONS`, is ignored without a word: look for one in your CI.
+- `timeout` is the same as before.
+- `compile_jvm_options` is now `jvm_options`. What was `jvm_options` has no counterpart: there is only one JVM now.
+- `version`, `artifacts` and `lockfile` are gone, and so is the resolve `clojure-tools-build`. See "Changed".
+
+No field or target was renamed or removed. What can change without a change of yours:
 
 - **Tests load third-party libraries compiled ahead**, and no longer from source. The first run
   takes a little longer, and fetches every JAR of the resolve's lockfile. A test can behave
@@ -116,6 +124,15 @@ No option, field or target was renamed or removed. What can change without a cha
 
 ### Changed
 
+- The plugin builds deploy jars itself, and no longer with tools.build. The application is compiled and the jar is
+  written in one JVM, which takes less time. This needs Clojure 1.8 or newer. What changes in the jar:
+  - `Created-By` in the manifest is `Pants Build System`, for compiled jars too.
+  - All files have the time of the build, those of libraries as well.
+  - Files whose names differ only in case, such as `META-INF/LICENSE` and a directory `META-INF/license/`, keep
+    their names.
+  - The classes of `provided` namespaces are left out in two cases where they used to stay: where a `gen-class` or
+    `gen-interface` is inside another form or a macro, and where a provided JAR has the source of such a class.
+  - The build stops if `-main` is only mentioned or declared, and not defined. Such a jar did not start.
 - `pants test`, `check` and `package` no longer start clj-kondo again for each test file, checked file or
   jar to find out its namespaces. They use what dependency inference has found out.
 - The plugin is tested against the release of Pants 2.34, where it was tested against a release
