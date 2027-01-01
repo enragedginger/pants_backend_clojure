@@ -42,8 +42,8 @@ from pants_backend_clojure.clj_kondo_config import (
     CljKondoConfig,
     FilePatterns,
     combined_config,
-    config_for_analysis,
     parse_config,
+    without_replace,
 )
 from pants_backend_clojure.subsystems.clj_kondo import CljKondo
 
@@ -134,6 +134,7 @@ class UserConfig:
     directories: tuple[str, ...] = ()
     # Its own, together with those of the directories that it names.
     patterns: FilePatterns = FilePatterns()
+    auto_load: bool = True  # See `CljKondoConfig`.
 
     def libraries(self, config_dir: str) -> set[tuple[str, str]]:
         return libraries_configured_in(self.files, config_dir)
@@ -230,7 +231,8 @@ async def find_user_config(request: UserConfigRequest, clj_kondo: CljKondo) -> U
             "So clj-kondo is given all of its `:exclude-files` and `:output` patterns, and matches them with paths from the root "
             f"of the repository, not from {module_of(config_dir)}."
         )
-    return UserConfig(digest, files, tuple(found_directories), patterns)
+    auto_load = config_dir not in parsed or parsed[config_dir].auto_load
+    return UserConfig(digest, files, tuple(found_directories), patterns, auto_load)
 
 
 async def nearest_config_dirs(files: Iterable[str], clj_kondo: CljKondo) -> dict[str, str]:
@@ -304,31 +306,27 @@ async def combined_user_config(user_configs: Mapping[str, UserConfig]) -> Digest
     What a macro defines can depend on the configuration of the file that uses it. One configuration
     works for all files because it goes by the full names of macros, which are the same in every module.
     If two modules configure one macro differently, the analysis uses the configuration of the
-    module that comes last in order of its directory.
+    module that comes last in order of its directory. If one module does, in `imports/` and in a directory of
+    `:config-paths`, it uses the latter, while clj-kondo by itself uses the former.
     """
     trees = await merge_digests(MergeDigests(config.digest for config in user_configs.values()))
-    files = await get_digest_contents(trees)
-    changed = []
-    for file in files:
-        directory, name = posixpath.split(file.path)
-        if name != "config.edn":
-            continue
-        config = user_configs.get(directory)
-        found = _directories_that_clj_kondo_finds(config.files, directory) if config else []
-        content = config_for_analysis(file.content.decode(errors="replace"), found)
-        changed.append(FileContent(file.path, content.encode()))
-    # The root's configuration directory need not have a `config.edn`.
-    without_config = [
-        posixpath.join(config_dir, directory)
-        for config_dir, config in user_configs.items()
-        if f"{config_dir}/config.edn" not in config.files
-        for directory in _directories_that_clj_kondo_finds(config.files, config_dir)
+    changed = [
+        FileContent(file.path, content)
+        for file in await get_digest_contents(trees)
+        if file.path.endswith(".edn") and (content := without_replace(file.content)) != file.content
     ]
+    directories: list[str] = []
+    for config_dir, config in sorted(user_configs.items()):
+        if config.auto_load:
+            # clj-kondo only finds these by itself in the directory that it is started with.
+            found = _directories_that_clj_kondo_finds(config.files, config_dir)
+            directories.extend(posixpath.join(config_dir, directory) for directory in found)
+        directories.append(config_dir)
     # Pants leaves out what the root excludes, as it does for the modules, but it may not be able to read
     # the pattern. clj-kondo then uses it for all files, which it does as well if there are no modules.
     of_root = user_configs[CONFIG_DIR].patterns
     combined = combined_config(
-        (posixpath.relpath(directory, COMBINED_CONFIG_DIR) for directory in (*without_config, *sorted(user_configs))),
+        (posixpath.relpath(directory, COMBINED_CONFIG_DIR) for directory in directories),
         exclude=of_root.exclude if of_root.error else None,
     )
     replaced = await subset(trees, ["**", *(f"!{glob.escape(file.path)}" for file in changed)])

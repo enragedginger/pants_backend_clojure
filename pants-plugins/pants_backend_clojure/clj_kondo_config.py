@@ -17,7 +17,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from functools import cache, cached_property
 
-from pants_backend_clojure.utils.edn import EdnMap, EdnSymbol, NotEdn, edn_string, is_string, read_form, start_of_form, strings_in, value_of
+from pants_backend_clojure.utils.edn import NotEdn, edn_string, is_string, read_form, strings_in, value_of
 
 
 @dataclass(frozen=True)
@@ -77,6 +77,7 @@ def _compiled(pattern: str) -> re.Pattern[str]:
 @dataclass(frozen=True)
 class CljKondoConfig:
     config_paths: tuple[str, ...] = ()  # As written in the file.
+    auto_load: bool = True  # Whether clj-kondo also uses directories that `config_paths` does not name.
     patterns: FilePatterns = FilePatterns()
 
 
@@ -93,6 +94,7 @@ def parse_config(config_edn: str) -> CljKondoConfig:
     exclude, output = value_of(config, ":exclude-files"), value_of(config, ":output")
     return CljKondoConfig(
         config_paths=strings_in(value_of(config, ":config-paths")),
+        auto_load=value_of(config, ":auto-load-configs") != "false",
         patterns=FilePatterns(
             exclude=exclude if is_string(exclude) else None,
             output_exclude=strings_in(value_of(output, ":exclude-files")),
@@ -104,51 +106,12 @@ def parse_config(config_edn: str) -> CljKondoConfig:
 # Has clj-kondo use the patterns of a configuration no longer: Pants has applied them.
 WITHOUT_FILE_PATTERNS = '{:exclude-files "(?!)" :output {:exclude-files ^:replace [] :include-files ^:replace []}}'
 
-_TEXT_OR_METADATA = re.compile(r'"(?:[^"\\]|\\.)*"|\\.|;[^\n]*|(\^)', re.DOTALL)
+_REPLACE = re.compile(rb"\^[\s,]*:replace(?![\w-])|:replace[\s,]+true(?![\w-])")
 
 
-def _without_metadata(config_edn: str) -> str:
-    """The same configuration without `^:replace`, which is the only metadata that means something to clj-kondo."""
-    parts, position = [], 0
-    for match in _TEXT_OR_METADATA.finditer(config_edn):
-        if match[1] and match.start() >= position:
-            parts.append(config_edn[position : match.start()])
-            _, position = read_form(config_edn, match.end())
-    return " ".join((*parts, config_edn[position:]))
-
-
-def config_for_analysis(config_edn: str, found_directories: Iterable[str] = ()) -> str:
-    """A module's configuration, changed so that it can be combined with those of other modules.
-
-    - `^:replace` would drop what the other modules have.
-    - clj-kondo uses some directories in a `.clj-kondo` without being told. It only does so for the
-      directory that it is started with. For the others, these `found_directories` have to be named.
-      clj-kondo gives them precedence over `:config-paths`, so they come after those.
-    """
-    try:
-        text = _without_metadata(config_edn)
-        if start_of_form(text) == len(text):
-            text = "{}"  # clj-kondo takes a file with nothing in it, or only comments, for this.
-        config, _ = read_form(text, 0)
-        if not isinstance(config, EdnMap):
-            return text
-        if (auto_load := value_of(config, ":auto-load-configs")) is not None and auto_load == "false":
-            return text
-        paths = value_of(config, ":config-paths")
-        added = " ".join(edn_string(directory) for directory in found_directories if directory not in strings_in(paths))
-        if not added or not (paths is None or isinstance(paths, list) or paths == "nil"):
-            return text
-        # A map can only have a key once, so the `:config-paths` that are there have to be found.
-        at = start_of_form(text) + 1
-        while paths is not None:
-            key, end_of_key = read_form(text, at)
-            _, at = read_form(text, end_of_key)
-            if key == ":config-paths" and isinstance(key, EdnSymbol):
-                all_paths = " ".join((*(edn_string(path) for path in strings_in(paths)), added))
-                return f"{text[:end_of_key]} [{all_paths}]{text[at:]}"
-        return f"{text[:at]}:config-paths [{added}] {text[at:]}"
-    except (NotEdn, RecursionError):
-        return config_edn  # clj-kondo cannot read it either, and says so when it lints with it.
+def without_replace(edn: bytes) -> bytes:
+    """A module's configuration without `^:replace`, which would drop what the other modules have when they are combined."""
+    return _REPLACE.sub(b"", edn)
 
 
 # Without `:type-mismatch`, or with `:ignore`, clj-kondo does not find out what functions return. Without
