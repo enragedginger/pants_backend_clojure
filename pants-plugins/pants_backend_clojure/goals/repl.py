@@ -195,7 +195,7 @@ class RebelSubsystem(JvmToolBase):
         return shipped_lockfile_url(cls.default_lockfile_resource[1])
 
 
-async def _get_all_clojure_targets_in_resolve(all_targets: AllTargets, jvm: JvmSubsystem, resolve_name: str) -> tuple[Address, ...]:
+def _clojure_targets_in_resolve(all_targets: AllTargets, jvm: JvmSubsystem, resolve_name: str) -> tuple[Address, ...]:
     """Get all Clojure source and test targets in a specific resolve.
 
     This is used to load all sources in a resolve, enabling you to require any
@@ -260,72 +260,29 @@ async def _prepare_repl_setup(
     load_resolve_sources: bool,
     jvm: JvmSubsystem,
 ) -> _ReplSetup:
-    """Prepare common REPL setup for all REPL implementations.
+    """What every REPL needs: the classpath, the source roots, and the JDK.
 
-    This function handles:
-    1. Address resolution (with load_resolve_sources logic)
-    2. Gathering classpath, transitive targets, and source roots
-    3. Choosing the JDK, from the requested targets
-
-    Args:
-        addresses: Initial addresses to create REPL for
-        load_resolve_sources: Whether to load all sources in the resolve
-        jvm: JVM subsystem for resolve information
-
-    Returns:
-        _ReplSetup containing all common setup data
+    With `load_resolve_sources` those are for every Clojure target in the resolve of the requested ones.
     """
-    # Determine addresses to load
+    requested = (await transitive_targets(TransitiveTargetsRequest(addresses), **implicitly())).roots
+
     addresses_to_load = addresses
-    # The targets the user asked for, as opposed to everything that is loaded along with them.
-    requested_targets: tuple[Target, ...] | None = None
+    # The resolve of the first requested target. Requested targets from two resolves do not get
+    # this far in one piece: building their classpath below fails, with a Pants error that names
+    # both resolves.
+    resolve = next((tgt[JvmResolveField].normalized_value(jvm) for tgt in requested if tgt.has_field(JvmResolveField)), None)
+    if load_resolve_sources and resolve:
+        in_the_resolve = _clojure_targets_in_resolve(await find_all_targets(**implicitly()), jvm, resolve)
+        addresses_to_load = Addresses(sorted({*addresses, *in_the_resolve}))
 
-    # If load_resolve_sources is enabled, expand to all targets in the resolve
-    if load_resolve_sources and addresses:
-        # Get transitive targets to determine the resolve
-        initial_transitive = await transitive_targets(TransitiveTargetsRequest(addresses), **implicitly())
-        requested_targets = initial_transitive.roots
-
-        # Find the resolve from the first root target. Requested targets from two resolves do
-        # not get this far in one piece: building their classpath below fails, with a Pants
-        # error that names both resolves.
-        resolve_name = None
-        for tgt in initial_transitive.roots:
-            if tgt.has_field(JvmResolveField):
-                resolve_name = tgt[JvmResolveField].normalized_value(jvm)
-                break
-
-        # If we found a resolve, get all Clojure targets in that resolve
-        if resolve_name:
-            all_tgts = await find_all_targets(**implicitly())
-            resolve_addresses = await _get_all_clojure_targets_in_resolve(all_tgts, jvm, resolve_name)
-            # Merge with original addresses to ensure they're included
-            addresses_to_load = Addresses(sorted(set(addresses) | set(resolve_addresses)))
-
-    # Get classpath, transitive targets, and source roots using the (possibly expanded) addresses
-    classpath, trans_targets, source_roots = await concurrently(
+    # The JDK comes from the requested targets only: those that are loaded along with them have no
+    # say in it. If they name different JDKs, it is the newest, as in Pants' Scala REPL.
+    classpath, source_roots, jdks = await concurrently(
         classpath_get(**implicitly({addresses_to_load: Addresses})),
-        transitive_targets(TransitiveTargetsRequest(addresses_to_load), **implicitly()),
         _gather_source_roots(addresses_to_load),
+        concurrently(prepare_jdk_environment(**implicitly({request: JdkRequest})) for request in _jdk_requests_for(requested)),
     )
-
-    # The JDK comes from the requested targets only. With load_resolve_sources, the roots of
-    # `trans_targets` are the requested targets plus every Clojure target in the resolve, in
-    # address order, and the alphabetically first of those has no say in which JDK the user
-    # wants.
-    if requested_targets is None:
-        requested_targets = trans_targets.roots
-    # If the requested targets name different JDKs, use the newest, as Pants' Scala REPL does.
-    jdks = await concurrently(
-        prepare_jdk_environment(**implicitly({jdk_request: JdkRequest})) for jdk_request in _jdk_requests_for(requested_targets)
-    )
-    jdk = _newest_jdk(jdks)
-
-    return _ReplSetup(
-        classpath=classpath,
-        source_roots=source_roots,
-        jdk=jdk,
-    )
+    return _ReplSetup(classpath, source_roots, _newest_jdk(jdks))
 
 
 async def _repl_request(

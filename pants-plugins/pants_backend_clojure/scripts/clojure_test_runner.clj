@@ -19,7 +19,7 @@
 #_{:clj-kondo/ignore [:duplicate-require]}
 (require 'clojure.test 'clojure.stacktrace 'clojure.string 'clojure.java.io)
 
-(let [[ns-name report-path no-tests-message] *command-line-args*
+(let [[kind ns-name report-path no-tests-message] *command-line-args*
       test-ns (symbol ns-name)
       report clojure.test/report
       ;; :cases are the tests that have ended. :running are those that have not, the innermost
@@ -159,10 +159,13 @@
                             {:name "(not recorded in this report)" :nanos 0 :problems [{:tag "error" :message text :text text}]})))))
 
       outcome (try
-                (require test-ns)
-                (vreset! phase "running the tests")
-                (watch-the-run)
-                (clojure.test/run-tests test-ns)
+                (if (= kind "no-namespace")
+                  {}
+                  (do
+                    (require test-ns)
+                    (vreset! phase "running the tests")
+                    (watch-the-run)
+                    (clojure.test/run-tests test-ns)))
                 (catch Throwable thrown
                   (try (crashed thrown) (catch Throwable _))
                   thrown))

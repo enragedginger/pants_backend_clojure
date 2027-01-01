@@ -527,9 +527,9 @@ def test_file_with_no_namespace_has_a_report_that_says_so(rule_runner: RuleRunne
 
     assert result.exit_code == 1
     address = Address("app", target_name="tests", relative_file_path="nothing_test.clj")
-    assert list(_reports(rule_runner, result)) == [f"{address.path_safe_spec}/TEST-app.nothing_test.clj.xml"]
+    assert list(_reports(rule_runner, result)) == [f"{address.path_safe_spec}/TEST-app.nothing_test.xml"]
     suite = _report(rule_runner, result)
-    assert (suite.get("name"), suite.get("tests"), suite.get("failures"), suite.get("errors")) == ("app/nothing_test.clj", "1", "0", "1")
+    assert (suite.get("name"), suite.get("tests"), suite.get("failures"), suite.get("errors")) == ("app.nothing_test", "1", "0", "1")
     [case] = suite.findall("testcase")
     assert case.get("classname") == "app.nothing_test"
     [error] = case.findall("error")
