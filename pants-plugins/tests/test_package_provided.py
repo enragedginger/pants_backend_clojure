@@ -12,14 +12,12 @@ from textwrap import dedent
 import pytest
 from pants.build_graph.address import Address
 from pants.testutil.rule_runner import RuleRunner
+from tests.clojure_test_fixtures import built_jar_entries as entries_of
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
+    deploy_jar_libraries,
     deploy_jar_rule_runner,
-    local_jar_artifacts,
     open_built_jar,
 )
-from tests.clojure_test_fixtures import built_jar_entries as entries_of
 from tests.clojure_test_fixtures import package_deploy_jar as package
 from tests.clojure_test_fixtures import run_built_jar as run_jar
 
@@ -48,8 +46,7 @@ def test_provided_first_party_target_leaves_clojure_in_the_jar_and_the_jar_start
     """
     rule_runner.write_files(
         {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            **deploy_jar_libraries(),
             "src/platform/BUILD": dedent(
                 """\
                 clojure_source(name="api", source="api.clj")
@@ -118,7 +115,8 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
     A class file is left out when it belongs to a provided namespace, which is not the same as
     its path starting like that namespace's:
 
-    - `a/b_c...` and `a/b/c...` belong to `a.b-c` and `a.b.c`.
+    - `a/b_c...` and `a/b/c...` belong to `a.b-c` and `a.b.c`. So do the classes of their records,
+      types and protocols, which are in directories of those names.
     - `a/b/Rec.class` is a record of `a.b` and goes, with the rest of `a.b`.
     - `a/b/Generated.class` is the `:gen-class :name` of `gen.under`, a kept namespace, and stays.
       So does `a/b/IGenerated.class`, from a `gen-interface` further down that file, past a
@@ -127,11 +125,12 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
       `elsewhere/INested.class`, which a form inside another makes.
     - `a/b/extra__init.class` is a file `a.b` brings in with `load`. Nothing else uses it, so it
       is left out with `a.b`, and its loader class goes although no namespace is named `a.b.extra`.
+
+    The kept namespaces are a chain: the main one requires `a.b-c`, that one `a.b.c`, and that one `gen.under`.
     """
     rule_runner.write_files(
         {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            **deploy_jar_libraries(),
             "src/BUILD": dedent(
                 """\
                 clojure_source(name="core", source="myapp/core.clj")
@@ -156,8 +155,8 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
                 """
             ),
             "src/a/b/extra.clj": "(in-ns 'a.b)\n\n(defn from-extra [] 4)\n",
-            "src/a/b_c.clj": "(ns a.b-c)\n\n(defrecord DashRec [x])\n(defn f [] 2)\n",
-            "src/a/b/c.clj": "(ns a.b.c)\n\n(defn f [] 3)\n",
+            "src/a/b_c.clj": "(ns a.b-c (:require [a.b.c :as c]))\n\n(defrecord DashRec [x])\n(defn f [] (+ 2 (c/f)))\n",
+            "src/a/b/c.clj": "(ns a.b.c (:require [gen.under]))\n\n(defprotocol Doer (act [this]))\n(deftype Made [x])\n(defn f [] 3)\n",
             "src/gen/under.clj": dedent(
                 """\
                 (ns gen.under
@@ -172,11 +171,11 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
             "src/myapp/core.clj": dedent(
                 """\
                 (ns myapp.core
-                  (:require [a.b] [a.b-c] [a.b.c] [gen.under])
+                  (:require [a.b] [a.b-c])
                   (:gen-class))
 
                 (defn -main [& args]
-                  (println (+ (a.b-c/f) (a.b.c/f))))
+                  (println (a.b-c/f)))
                 """
             ),
         }
@@ -190,6 +189,8 @@ def test_classes_are_left_out_by_the_namespace_they_belong_to(rule_runner: RuleR
         "a/b_c/DashRec.class",
         "a/b/c__init.class",
         "a/b/c$f.class",
+        "a/b/c/Doer.class",
+        "a/b/c/Made.class",
         "a/b/Generated.class",
         "a/b/IGenerated.class",
         "gen/under__init.class",
@@ -220,8 +221,7 @@ def test_provided_namespace_above_the_main_namespace(rule_runner: RuleRunner) ->
     app = '(ns my.app)\n\n(defn banner [] "my app")\n'
     rule_runner.write_files(
         {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            **deploy_jar_libraries(),
             "src/BUILD": dedent(
                 """\
                 clojure_source(name="app", source="my/app.clj")
@@ -257,20 +257,6 @@ def test_provided_namespace_above_the_main_namespace(rule_runner: RuleRunner) ->
 # -----------------------------------------------------------------------------------------------
 
 
-def _with_local_libraries(jars: dict[str, dict[str, str]]) -> dict[str, str | bytes]:
-    """The Clojure runtime from Maven plus `jars`, source libraries built here, in the `java17` resolve."""
-    return {
-        "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-        **local_jar_artifacts(
-            jars,
-            resolve="java17",
-            directory="3rdparty/local",
-            lockfile="locks/jvm/java17.lock.jsonc",
-            extra_lockfile=CLOJURE_LOCKFILE,
-        ),
-    }
-
-
 _SRCLIB = '(ns acme.srclib)\n\n(defrecord Greeting [text])\n(defn hello [] (:text (->Greeting "hello from srclib")))\n'
 
 
@@ -282,7 +268,7 @@ def test_provided_source_library_leaves_no_compiled_classes_behind(rule_runner: 
     """
     rule_runner.write_files(
         {
-            **_with_local_libraries({"srclib": {"acme/srclib.clj": _SRCLIB}}),
+            **deploy_jar_libraries({"srclib": {"acme/srclib.clj": _SRCLIB}}),
             "src/myapp/BUILD": dedent(
                 """\
                 clojure_source(name="core", source="core.clj")
@@ -328,7 +314,7 @@ def test_namespace_in_a_provided_jar_and_a_kept_jar_keeps_its_classes(rule_runne
     own = "(ns myapp.own)\n\n(defn zero [] 0)\n"
     rule_runner.write_files(
         {
-            **_with_local_libraries(
+            **deploy_jar_libraries(
                 {
                     "shared": {"shared/util.clj": shared},
                     "bundler": {"bundler/core.clj": bundler, "shared/util.clj": shared, "myapp/own.clj": own},
@@ -373,21 +359,34 @@ def test_namespace_in_a_provided_jar_and_a_kept_jar_keeps_its_classes(rule_runne
 def test_provided_precompiled_jar_is_simply_left_out(rule_runner: RuleRunner) -> None:
     """Clojure's own JAR ships compiled classes, so nothing of it is compiled again.
 
-    Providing it leaves the jar with the application alone, and the jar runs where Clojure is.
+    Providing it leaves the jar with the application alone, and the jar runs where Clojure is. The
+    application can import a class of the provided JAR, and the deploy jar can have the artifact in
+    its `dependencies` as well.
     """
     rule_runner.write_files(
         {
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            **deploy_jar_libraries(),
             "src/myapp/BUILD": dedent(
                 """\
                 clojure_source(name="core", source="core.clj")
                 clojure_deploy_jar(
-                    name="jar", main="myapp.core", dependencies=[":core"], provided=["3rdparty/jvm:org.clojure_clojure"]
+                    name="jar",
+                    main="myapp.core",
+                    dependencies=[":core", "3rdparty/jvm:org.clojure_clojure"],
+                    provided=["3rdparty/jvm:org.clojure_clojure"],
                 )
                 """
             ),
-            "src/myapp/core.clj": '(ns myapp.core\n  (:gen-class))\n\n(defn -main [& args]\n  (println "no clojure inside"))\n',
+            "src/myapp/core.clj": dedent(
+                """\
+                (ns myapp.core
+                  (:import (clojure.lang PersistentQueue))
+                  (:gen-class))
+
+                (defn -main [& args]
+                  (println (count PersistentQueue/EMPTY)))
+                """
+            ),
         }
     )
 

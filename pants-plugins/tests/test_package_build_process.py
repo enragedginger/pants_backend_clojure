@@ -9,10 +9,8 @@ from pants.build_graph.address import Address
 from pants.engine.internals.scheduler import ExecutionError
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
+    deploy_jar_libraries,
     deploy_jar_rule_runner,
-    local_jar_artifacts,
     open_built_jar,
     package_deploy_jar,
     run_built_jar,
@@ -44,14 +42,7 @@ def _write(
 ) -> None:
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            **local_jar_artifacts(
-                libraries or {},
-                resolve="java17",
-                directory="3rdparty/local",
-                lockfile="locks/jvm/java17.lock.jsonc",
-                extra_lockfile=CLOJURE_LOCKFILE,
-            ),
+            **deploy_jar_libraries(libraries),
             "src/myapp/BUILD": dedent(
                 f"""\
                 clojure_sources(name="lib", dependencies={[f"3rdparty/local:{name}" for name in libraries or {}]!r})

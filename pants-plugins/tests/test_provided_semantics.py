@@ -32,7 +32,6 @@ from pants_backend_clojure.target_types import (
 from tests.clojure_test_fixtures import (
     CLOJURE_LOCKFILE,
     LOCKFILE_WITH_DATA_JSON,
-    LOCKFILE_WITH_JSR305,
     clojure_rule_runner,
     local_jar_artifacts,
 )
@@ -88,6 +87,11 @@ def left_out(rule_runner: RuleRunner, files: dict[str, str | bytes]) -> Provided
     )
 
 
+def coordinates(result: ProvidedDependencies) -> set[tuple[str, str]]:
+    """The artifacts whose JARs are left out."""
+    return {(entry.coord.group, entry.coord.artifact) for entry in result.lockfile_entries}
+
+
 def src(name: str) -> Address:
     return Address("src", target_name=name)
 
@@ -111,7 +115,8 @@ def test_provided_first_party_target_does_not_take_clojure_with_it(rule_runner: 
     """Case (a). The application depends on Clojure too, so Clojure stays.
 
     Everything a provided target depended on used to be left out, and every Clojure target
-    depends on the Clojure runtime.
+    depends on the Clojure runtime. The provided target is left out although the deploy jar has it
+    in its own `dependencies` too.
     """
     result = left_out(
         rule_runner,
@@ -122,7 +127,7 @@ def test_provided_first_party_target_does_not_take_clojure_with_it(rule_runner: 
                 clojure_source(name="core", source="myapp/core.clj")
                 clojure_source(name="api", source="platform/api.clj")
                 clojure_source(name="api_client", source="platform/api_client.clj")
-                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"], provided=[":api"])
+                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core", ":api"], provided=[":api"])
                 """
             ),
             "src/myapp/core.clj": "(ns myapp.core (:require [platform.api :as api] [platform.api-client :as client]) (:gen-class))\n",
@@ -131,9 +136,7 @@ def test_provided_first_party_target_does_not_take_clojure_with_it(rule_runner: 
         },
     )
 
-    assert tuple(result.roots) == (src("api"),)
     assert tuple(result.addresses) == (src("api"),)
-    assert tuple(result.coordinates) == ()
     assert result.lockfile_entries == ()
     assert _warnings(caplog) == []
 
@@ -141,8 +144,9 @@ def test_provided_first_party_target_does_not_take_clojure_with_it(rule_runner: 
 def test_what_only_a_provided_target_uses_goes_with_it(rule_runner: RuleRunner) -> None:
     """Cases (c) and (e): a library and a first-party target used by a provided target.
 
-    `shared` and `my.shared` are used by the application as well and stay. `only` (with its own
-    dependency `under-only`) and `platform.internal` are used by nothing else and go.
+    `shared` and `myapp.shared` are used by the application as well and stay. `only` (with its own
+    dependency `under-only`) and `platform.internal` are used by nothing else and go, and so does
+    `platform.deeper`, which `platform.internal` uses.
     """
     result = left_out(
         rule_runner,
@@ -158,19 +162,20 @@ def test_what_only_a_provided_target_uses_goes_with_it(rule_runner: RuleRunner) 
                 clojure_source(name="my_shared", source="myapp/shared.clj")
                 clojure_source(name="api", source="platform/api.clj")
                 clojure_source(name="internal", source="platform/internal.clj")
+                clojure_source(name="deeper", source="platform/deeper.clj")
                 clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":core"], provided=[":api"])
                 """
             ),
             "src/myapp/core.clj": "(ns myapp.core (:require [platform.api] [shared.core] [myapp.shared]) (:gen-class))\n",
             "src/myapp/shared.clj": "(ns myapp.shared)\n",
             "src/platform/api.clj": "(ns platform.api (:require [platform.internal] [shared.core] [only.core] [myapp.shared]))\n",
-            "src/platform/internal.clj": "(ns platform.internal)\n",
+            "src/platform/internal.clj": "(ns platform.internal (:require [platform.deeper]))\n",
+            "src/platform/deeper.clj": "(ns platform.deeper)\n",
         },
     )
 
-    assert tuple(result.roots) == (src("api"),)
-    assert set(result.addresses) == {src("api"), src("internal"), artifact("only")}
-    assert set(result.coordinates) == {lib("only"), lib("under-only")}
+    assert set(result.addresses) == {src("api"), src("internal"), src("deeper"), artifact("only")}
+    assert coordinates(result) == {lib("only"), lib("under-only")}
     assert {entry.file_name for entry in result.lockfile_entries} == {"com.example_only_1.0.jar", "com.example_under-only_1.0.jar"}
 
 
@@ -194,9 +199,8 @@ def test_provided_generator_stands_for_the_targets_it_generates(rule_runner: Rul
     )
 
     generated = {Address("src", target_name="platform", relative_file_path=f"platform/{name}.clj") for name in ("api", "impl")}
-    assert set(result.roots) == generated
     assert set(result.addresses) == generated
-    assert tuple(result.coordinates) == ()
+    assert result.lockfile_entries == ()
 
 
 # ===== Provided artifacts =====
@@ -227,8 +231,8 @@ def test_provided_artifact_is_left_out_though_a_kept_library_depends_on_it(rule_
         },
     )
 
-    assert tuple(result.roots) == (artifact("servlet-api"),)
-    assert set(result.coordinates) == {lib("servlet-api"), lib("under-servlet")}
+    assert tuple(result.addresses) == (artifact("servlet-api"),)
+    assert coordinates(result) == {lib("servlet-api"), lib("under-servlet")}
     # It is in no target's dependencies, but `http` would have brought it in: it has an effect.
     assert _warnings(caplog) == []
 
@@ -251,7 +255,7 @@ def test_provided_clojure_leaves_the_runtime_out(rule_runner: RuleRunner, caplog
     )
 
     assert set(result.addresses) == {artifact("clojure")}
-    assert set(result.coordinates) == {_CLOJURE, _SPEC, _CORE_SPECS}
+    assert coordinates(result) == {_CLOJURE, _SPEC, _CORE_SPECS}
     assert _warnings(caplog) == []
 
 
@@ -274,7 +278,7 @@ def test_provided_clojure_keeps_what_a_kept_library_needs_of_it(rule_runner: Rul
         },
     )
 
-    assert set(result.coordinates) == {_CLOJURE, _CORE_SPECS}
+    assert coordinates(result) == {_CLOJURE, _CORE_SPECS}
 
 
 # ===== A provided target the jar would not hold anyway =====
@@ -299,7 +303,7 @@ def test_provided_target_that_nothing_leads_to_is_warned_about(rule_runner: Rule
         },
     )
 
-    assert set(result.roots) == {src("stray"), artifact("unused")}
+    assert set(result.addresses) == {src("stray"), artifact("unused")}
     warnings = _warnings(caplog)
     assert len(warnings) == 2
     assert any("names src:stray, which the jar would not contain anyway" in warning for warning in warnings)
@@ -326,7 +330,7 @@ def test_provided_generator_is_not_warned_about_file_by_file(rule_runner: RuleRu
         },
     )
 
-    assert len(result.roots) == 2
+    assert len(result.addresses) == 2
     assert _warnings(caplog) == []
 
 
@@ -354,7 +358,7 @@ def test_provided_artifact_under_another_provided_artifact_is_not_warned_about(r
         },
     )
 
-    assert set(result.coordinates) == {lib("engine-sql"), lib("engine")}
+    assert coordinates(result) == {lib("engine-sql"), lib("engine")}
     assert _warnings(caplog) == []
 
 
@@ -381,8 +385,8 @@ def test_provided_generic_target_stands_for_what_it_groups(rule_runner: RuleRunn
         },
     )
 
-    assert set(result.roots) == {src("platform"), src("api"), artifact("engine")}
-    assert set(result.coordinates) == {lib("engine")}
+    assert set(result.addresses) == {src("platform"), src("api"), artifact("engine")}
+    assert coordinates(result) == {lib("engine")}
     assert _warnings(caplog) == []
 
 
@@ -418,6 +422,10 @@ def test_lockfile_walk_stops_at_roots() -> None:
     ]
 
     assert _names(lockfile_coordinates_left_out(entries, kept=[lib("kept")], roots=[lib("root")])) == {"root", "under"}
+
+
+def test_lockfile_walk_with_nothing_provided_leaves_nothing_out() -> None:
+    assert lockfile_coordinates_left_out([_entry("kept", ["under"]), _entry("under", [])], kept=[lib("kept")], roots=[]) == set()
 
 
 def test_lockfile_closure_with_a_hole_does_not_cost_a_needed_jar() -> None:
@@ -504,9 +512,8 @@ def test_lockfile_written_by_a_fixed_coursier_has_no_missing_links() -> None:
     assert lockfile_entries_with_missing_links(_entries_of(LOCKFILE_WITH_DATA_JSON)) == []
 
 
-@pytest.mark.parametrize("lockfile", [CLOJURE_LOCKFILE, LOCKFILE_WITH_JSR305], ids=["clojure", "jsr305"])
-def test_lockfile_whose_only_short_lists_are_in_a_cycle_is_not_warned_about(lockfile: str) -> None:
-    """These fixtures are older, and were written by a Coursier with the fault.
+def test_lockfile_whose_only_short_lists_are_in_a_cycle_is_not_warned_about() -> None:
+    """This fixture is older, and was written by a Coursier with the fault.
 
     `spec.alpha` depends on `clojure`, which depends on `core.specs.alpha`; yet the entry for
     `spec.alpha` lists `clojure` alone, and `core.specs.alpha` is short of `spec.alpha` likewise.
@@ -514,7 +521,7 @@ def test_lockfile_whose_only_short_lists_are_in_a_cycle_is_not_warned_about(lock
     lacks is another member, which the direct links reach all the same. Otherwise nearly every
     Clojure lockfile from such a Coursier would be warned about.
     """
-    entries = _entries_of(lockfile)
+    entries = _entries_of(CLOJURE_LOCKFILE)
     listed = {entry.coord.artifact: {dependency.artifact for dependency in entry.dependencies} for entry in entries}
     assert listed["spec.alpha"] == {"clojure"}
 
@@ -548,7 +555,7 @@ def test_lockfile_with_missing_dependency_links_is_warned_about(rule_runner: Rul
         },
     )
 
-    assert set(result.coordinates) == {lib("engine")}
+    assert coordinates(result) == {lib("engine")}
     (warning,) = _warnings(caplog)
     assert "3rdparty/jvm/default.lock" in warning
     assert "com.example:kept" in warning
@@ -560,5 +567,5 @@ def test_consistent_lockfile_is_not_warned_about(rule_runner: RuleRunner, caplog
     """The same project with a lockfile whose links add up, the Clojure cycle included."""
     result = left_out(rule_runner, {**third_party(_JARS_WITH_A_CHAIN, depends_on=_CHAIN), **_APP_USING_KEPT_LIBRARY})
 
-    assert set(result.coordinates) == {lib("engine")}
+    assert coordinates(result) == {lib("engine")}
     assert _warnings(caplog) == []

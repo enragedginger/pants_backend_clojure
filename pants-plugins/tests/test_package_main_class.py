@@ -38,16 +38,18 @@ def _warnings(caplog) -> list[str]:
     return [record.getMessage() for record in caplog.records if record.levelno >= logging.WARNING]
 
 
-def _package(rule_runner: RuleRunner, core: str, *, file: str = "core.clj", more: dict[str, str] | None = None) -> BuiltPackage:
-    """Package `src/myapp:jar`, whose main namespace `myapp.core` has the source `core`."""
+def _package(
+    rule_runner: RuleRunner, core: str, *, file: str = "core.clj", main: str = "myapp.core", more: dict[str, str] | None = None
+) -> BuiltPackage:
+    """Package `src/myapp:jar`, whose main namespace `main` has the source `core`."""
     rule_runner.write_files(
         {
             "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
             "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
             "src/myapp/BUILD": dedent(
-                """\
+                f"""\
                 clojure_sources(name="lib")
-                clojure_deploy_jar(name="jar", main="myapp.core", dependencies=[":lib"])
+                clojure_deploy_jar(name="jar", main={main!r}, dependencies=[":lib"])
                 """
             ),
             f"src/myapp/{file}": core,
@@ -375,6 +377,28 @@ def test_gen_class_with_a_constructor_state_and_a_declared_method(rule_runner: R
     assert _warnings(caplog) == []
 
 
+def test_class_of_a_namespace_with_a_dash_has_an_underscore(rule_runner: RuleRunner) -> None:
+    """The namespace `myapp.my-core` makes the class `myapp.my_core`. The JVM finds no other."""
+    built = _package(
+        rule_runner,
+        dedent(
+            """\
+            (ns myapp.my-core
+              (:gen-class))
+
+            (defn -main [& args]
+              (println "started under an underscore"))
+            """
+        ),
+        file="my_core.clj",
+        main="myapp.my-core",
+    )
+
+    assert "myapp/my_core.class" in built_jar_entries(rule_runner, built)
+    assert _main_class(rule_runner, built) == "myapp.my_core"
+    assert _java_jar(rule_runner, built) == "started under an underscore"
+
+
 def test_class_name_with_a_dash_is_the_main_class_as_written(rule_runner: RuleRunner) -> None:
     """`:name my-app.Main` makes `my-app/Main.class`, and the JVM starts a class of that name.
 
@@ -470,7 +494,7 @@ def test_top_level_gen_class_that_asks_for_no_main_method_is_warned_about(rule_r
 
 
 def test_gen_class_inside_another_form_is_not_mistaken_for_none(rule_runner: RuleRunner) -> None:
-    """What such a form says cannot be read, but the class it made is there to see."""
+    """The form is seen as it is compiled, wherever it is, and so is the name that it gives the class."""
     built = _package(
         rule_runner,
         dedent(
@@ -478,7 +502,7 @@ def test_gen_class_inside_another_form_is_not_mistaken_for_none(rule_runner: Rul
             (ns myapp.core)
 
             (when true
-              (gen-class :name myapp.core :impl-ns myapp.core :main true))
+              (gen-class :name myapp.Nested :impl-ns myapp.core :main true))
 
             (defn -main [& args]
               (println "started by a nested gen-class"))
@@ -486,12 +510,21 @@ def test_gen_class_inside_another_form_is_not_mistaken_for_none(rule_runner: Rul
         ),
     )
 
-    assert _main_class(rule_runner, built) == "myapp.core"
+    assert _main_class(rule_runner, built) == "myapp.Nested"
     assert _java_jar(rule_runner, built) == "started by a nested gen-class"
 
 
 def test_main_function_that_is_only_declared_does_not_count(rule_runner: RuleRunner) -> None:
     assert "does not define `-main`" in _error(rule_runner, "(ns myapp.core (:gen-class))\n\n(declare -main)\n(def handlers [#'-main])\n")
+
+
+def test_deploy_jar_that_leads_to_no_clojure_code_fails(rule_runner: RuleRunner) -> None:
+    """The namespace in `main` is not a dependency: that has to be said."""
+    message = _error(
+        rule_runner, "(ns myapp.core (:gen-class))\n", more={"src/myapp/BUILD": 'clojure_deploy_jar(name="jar", main="myapp.core")\n'}
+    )
+
+    assert "No Clojure source files found for deploy jar at src/myapp:jar" in message
 
 
 def test_script_messages_are_read_back_as_the_script_wrote_them() -> None:

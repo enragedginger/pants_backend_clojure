@@ -13,10 +13,8 @@ import pytest
 from pants.build_graph.address import Address
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
+    deploy_jar_libraries,
     deploy_jar_rule_runner,
-    local_jar_artifacts,
     open_built_jar,
     package_deploy_jar,
 )
@@ -34,14 +32,7 @@ def _package(rule_runner: RuleRunner, jars: dict[str, dict[str, str]], main: str
     """Package an application with the libraries `jars`. The jar's licence-like entries, by path."""
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            **local_jar_artifacts(
-                jars,
-                resolve="java17",
-                directory="3rdparty/local",
-                lockfile="locks/jvm/java17.lock.jsonc",
-                extra_lockfile=CLOJURE_LOCKFILE,
-            ),
+            **deploy_jar_libraries(jars),
             "src/myapp/BUILD": dedent(
                 f"""\
                 clojure_source(name="core", source="core.clj", dependencies={[f"3rdparty/local:{name}" for name in jars]!r})

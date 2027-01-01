@@ -24,10 +24,8 @@ from pants.engine.rules import QueryRule
 from pants.jvm.classpath import Classpath
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
-    CLOJURE_3RDPARTY_BUILD,
-    CLOJURE_LOCKFILE,
+    deploy_jar_libraries,
     deploy_jar_rule_runner,
-    local_jar_artifacts,
     open_built_jar,
     package_deploy_jar,
     run_built_jar,
@@ -52,18 +50,7 @@ def rule_runner() -> RuleRunner:
 def _libraries(jars: dict[str, dict[str, str]], fillers: int = 0, **kwargs) -> tuple[dict, list[str]]:
     """The files for the libraries `jars` and `fillers` more that collide with nothing, and all their addresses."""
     jars = {**jars, **{f"filler{i}": {f"filler{i}/core.clj": f"(ns filler{i}.core)\n"} for i in range(fillers)}}
-    files = {
-        "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-        **local_jar_artifacts(
-            jars,
-            resolve="java17",
-            directory="3rdparty/local",
-            lockfile="locks/jvm/java17.lock.jsonc",
-            extra_lockfile=CLOJURE_LOCKFILE,
-            **kwargs,
-        ),
-    }
-    return files, [f"3rdparty/local:{name}" for name in jars]
+    return deploy_jar_libraries(jars, **kwargs), [f"3rdparty/local:{name}" for name in jars]
 
 
 def _read(rule_runner: RuleRunner, built, path: str) -> str:
@@ -302,8 +289,7 @@ def test_the_only_data_readers_are_kept_as_they_are(rule_runner: RuleRunner, mai
     readers = "#?(:clj {my/tag myapp.core/read-it} :cljs {my/tag other/read-it}) ; for both\n"
     rule_runner.write_files(
         {
-            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
-            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE,
+            **deploy_jar_libraries(),
             "src/BUILD": 'resources(name="readers", sources=["data_readers.cljc"])\n',
             "src/data_readers.cljc": readers,
             "src/myapp/BUILD": dedent(
