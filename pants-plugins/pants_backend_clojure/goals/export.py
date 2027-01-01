@@ -13,23 +13,23 @@ from dataclasses import dataclass
 from pants.base.build_root import BuildRoot
 from pants.core.goals.export import ExportError, ExportRequest, ExportResult, ExportResults, ExportSubsystem
 from pants.core.util_rules.distdir import DistDir
-from pants.engine.fs import EMPTY_DIGEST, CreateDigest, FileContent, MergeDigests, PathGlobs
-from pants.engine.intrinsics import create_digest, merge_digests, path_globs_to_digest
+from pants.engine.fs import CreateDigest, FileContent, MergeDigests
+from pants.engine.intrinsics import create_digest, merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.unions import UnionRule
 from pants.jvm.dependency_inference.artifact_mapper import AllJvmArtifactTargets
 from pants.jvm.resolve.common import ArtifactRequirement
-from pants.jvm.resolve.coursier_fetch import ResolvedClasspathEntries, coursier_fetch_lockfile, get_coursier_lockfile_for_resolve
-from pants.jvm.resolve.key import CoursierResolveKey
+from pants.jvm.resolve.coursier_fetch import ResolvedClasspathEntries, coursier_fetch_lockfile
 from pants.jvm.resolve.lockfile_metadata import LockfileContext
 from pants.jvm.subsystems import JvmSubsystem
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
-from pants_backend_clojure import resolve_source_roots
+from pants_backend_clojure import resolve_source_roots, resolves
 from pants_backend_clojure.git_dependencies import GitLibraryError
 from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
-from pants_backend_clojure.resolve_source_roots import ResolveSourceRootsRequest, find_resolve_source_roots, in_resolve
+from pants_backend_clojure.resolve_source_roots import ResolveSourceRootsRequest, find_resolve_source_roots
+from pants_backend_clojure.resolves import ResolveLockfileRequest, in_resolve, load_lockfile_of_resolve
 
 CLASSPATH_FILE = "classpath"
 
@@ -59,17 +59,8 @@ class _ResolveJars:
 async def fetch_resolve_jars(request: _ResolveJarsRequest, jvm: JvmSubsystem, all_artifacts: AllJvmArtifactTargets) -> _ResolveJars:
     """Every artifact of a resolve's lockfile. What goes wrong is said to be about that resolve."""
     resolve = request.resolve
-    lockfile_path = jvm.resolves[resolve]
-    lockfile_of_resolve = f"The lockfile `{lockfile_path}` of the resolve `{resolve}`"
-    generate = f"Run `pants generate-lockfiles --resolve={resolve}`"
-
-    lockfile_digest = await path_globs_to_digest(PathGlobs([lockfile_path]))
-    if lockfile_digest == EMPTY_DIGEST:
-        raise ExportError(f"{lockfile_of_resolve} does not exist. {generate} to generate it.")
-    try:
-        lockfile = await get_coursier_lockfile_for_resolve(CoursierResolveKey(resolve, lockfile_path, lockfile_digest))
-    except Exception as e:
-        raise ExportError(f"{lockfile_of_resolve} cannot be read ({type(e).__name__}: {e}). {generate} to generate it again.") from e
+    loaded = await load_lockfile_of_resolve(ResolveLockfileRequest(resolve), **implicitly())
+    lockfile = loaded.lockfile
 
     # Other goals compare the lockfile with each artifact as they come to use it, and stop. Here
     # nothing is built, and an editor is better off with the JARs of an old lockfile than with
@@ -87,8 +78,8 @@ async def fetch_resolve_jars(request: _ResolveJarsRequest, jvm: JvmSubsystem, al
         # of one that is gone or has another JAR now only which address or checksum was wrong.
         raise ExportError(
             f"The JARs of the resolve `{resolve}` could not be fetched ({type(e).__name__}: {e}).\n\n"
-            f"If a `jvm_artifact` with `jar=` was moved or removed, or its JAR replaced, `{lockfile_path}` is out of date. {generate}, "
-            "and export again."
+            f"If a `jvm_artifact` with `jar=` was moved or removed, or its JAR replaced, `{loaded.path}` is out of date. "
+            f"Run `pants generate-lockfiles --resolve={resolve}`, and export again."
         ) from e
     return _ResolveJars(entries, lockfile_is_outdated)
 
@@ -139,9 +130,9 @@ async def export_jvm_classpaths(_: ExportJvmClasspathsRequest, export: ExportSub
     the repository is left to the rule for each resolve. A name that no backend exports is
     reported by the goal.
     """
-    resolves = dict.fromkeys(resolve for resolve in export.resolve if resolve in jvm.resolves)
+    of_jvm = dict.fromkeys(resolve for resolve in export.resolve if resolve in jvm.resolves)
     return ExportResults(
-        await concurrently(export_jvm_classpath(_ExportJvmClasspathRequest(resolve), **implicitly()) for resolve in resolves)
+        await concurrently(export_jvm_classpath(_ExportJvmClasspathRequest(resolve), **implicitly()) for resolve in of_jvm)
     )
 
 
@@ -149,5 +140,6 @@ def rules():
     return [
         *collect_rules(),
         *resolve_source_roots.rules(),
+        *resolves.rules(),
         UnionRule(ExportRequest, ExportJvmClasspathsRequest),
     ]

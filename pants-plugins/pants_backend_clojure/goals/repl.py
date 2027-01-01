@@ -30,6 +30,7 @@ from pants.util.logging import LogLevel
 from pants.util.meta import classproperty
 from pants.util.strutil import softwrap
 
+from pants_backend_clojure.resolves import in_resolve
 from pants_backend_clojure.subsystems.shipped_lockfile import SHIPPED_LOCKFILES, classpath_request_of, shipped_lockfile_url
 from pants_backend_clojure.target_types import (
     ClojureSourceField,
@@ -235,22 +236,11 @@ async def _get_all_clojure_targets_in_resolve(all_targets: AllTargets, jvm: JvmS
     This is used to load all sources in a resolve, enabling you to require any
     namespace without having to add explicit dependencies.
     """
-    targets_in_resolve = []
-
-    for target in all_targets:
-        # Check if target has a resolve field and is a Clojure target
-        if not target.has_field(JvmResolveField):
-            continue
-
-        target_resolve = target[JvmResolveField].normalized_value(jvm)
-        if target_resolve != resolve_name:
-            continue
-
-        # Include both source and test targets
-        if isinstance(target, (ClojureSourceTarget, ClojureTestTarget)):
-            targets_in_resolve.append(target.address)
-
-    return tuple(targets_in_resolve)
+    return tuple(
+        target.address
+        for target in all_targets
+        if isinstance(target, (ClojureSourceTarget, ClojureTestTarget)) and in_resolve(target, jvm, resolve_name)
+    )
 
 
 async def _gather_source_roots(addresses: Addresses) -> set[str]:

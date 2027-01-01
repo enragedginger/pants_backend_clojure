@@ -21,9 +21,9 @@ from urllib.parse import urlsplit
 
 from pants.base.build_root import BuildRoot
 from pants.engine.addresses import Address
-from pants.engine.fs import EMPTY_DIGEST, PathGlobs
+from pants.engine.fs import PathGlobs
 from pants.engine.internals.graph import resolve_targets
-from pants.engine.intrinsics import path_globs_to_digest, path_globs_to_paths
+from pants.engine.intrinsics import path_globs_to_paths
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import (
     COMMON_TARGET_FIELDS,
@@ -43,8 +43,7 @@ from pants.engine.target import (
 from pants.engine.unions import UnionRule
 from pants.jvm.dependency_inference.artifact_mapper import AllJvmArtifactTargets
 from pants.jvm.goals.lockfile import ValidateJvmArtifactsForResolveRequest, ValidateJvmArtifactsForResolveResult
-from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, get_coursier_lockfile_for_resolve
-from pants.jvm.resolve.key import CoursierResolveKey
+from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import (
     JvmArtifactArtifactField,
@@ -54,11 +53,13 @@ from pants.jvm.target_types import (
     JvmArtifactResolveField,
     JvmArtifactTarget,
     JvmArtifactVersionField,
-    JvmResolveField,
 )
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 from pants.util.strutil import help_text
+
+from pants_backend_clojure import resolves
+from pants_backend_clojure.resolves import ResolveLockfileRequest, in_resolve, load_lockfile_of_resolve
 
 # ---------------------------------------------------------------------------------------------
 # Targets
@@ -316,9 +317,9 @@ class ValidateGitLibrariesRequest(ValidateJvmArtifactsForResolveRequest):
 async def validate_git_libraries(
     request: ValidateGitLibrariesRequest, jvm: JvmSubsystem, all_artifacts: AllJvmArtifactTargets
 ) -> ValidateJvmArtifactsForResolveResult:
-    in_resolve = [target for target in all_artifacts if target[JvmResolveField].normalized_value(jvm) == request.resolve_name]
-    git_libraries = [target for target in in_resolve if target.has_field(GitJarField)]
-    _raise_if_declared_twice(git_libraries, in_resolve)
+    artifacts = [target for target in all_artifacts if in_resolve(target, jvm, request.resolve_name)]
+    git_libraries = [target for target in artifacts if target.has_field(GitJarField)]
+    _raise_if_declared_twice(git_libraries, artifacts)
     await raise_if_git_jars_are_missing(target[GitJarField] for target in git_libraries)
     return ValidateJvmArtifactsForResolveResult()
 
@@ -349,10 +350,7 @@ def needs_of_git_libraries(
     dependencies: Mapping[Address, Iterable[Address]],
 ) -> dict[Address, tuple[Address, ...]]:
     """`dependencies` has those that are written on each git library. The result has none without needs."""
-    brings = {
-        address: {address}
-        for address in artifacts.values()  #
-    }
+    brings = {address: {address} for address in artifacts.values()}
     for entry in entries:
         address = artifacts.get((entry.coord.group, entry.coord.artifact))
         if address:
@@ -381,17 +379,14 @@ def needs_of_git_libraries(
 async def find_needs_of_git_libraries(
     request: GitLibraryNeedsRequest, jvm: JvmSubsystem, all_artifacts: AllJvmArtifactTargets
 ) -> GitLibraryNeeds:
-    in_resolve = [target for target in all_artifacts if target[JvmResolveField].normalized_value(jvm) == request.resolve]
-    git_libraries = [target for target in in_resolve if target.has_field(GitShaField)]
-    lockfile_path = jvm.resolves.get(request.resolve)
-    if not git_libraries or not lockfile_path:
+    artifacts = [target for target in all_artifacts if in_resolve(target, jvm, request.resolve)]
+    git_libraries = [target for target in artifacts if target.has_field(GitShaField)]
+    if not git_libraries:
         return GitLibraryNeeds()
-    _raise_if_declared_twice(git_libraries, in_resolve)
+    _raise_if_declared_twice(git_libraries, artifacts)
 
-    digest = await path_globs_to_digest(PathGlobs([lockfile_path]))
-    if digest == EMPTY_DIGEST:
-        return GitLibraryNeeds()  # The search for the artifacts' namespaces reports this.
-    lockfile = await get_coursier_lockfile_for_resolve(CoursierResolveKey(request.resolve, lockfile_path, digest))
+    loaded = await load_lockfile_of_resolve(ResolveLockfileRequest(request.resolve), **implicitly())
+    lockfile = loaded.lockfile
     locked = {(entry.coord.group, entry.coord.artifact): entry.coord.version for entry in lockfile.entries}
     for target in git_libraries:
         wanted, version = target[JvmArtifactVersionField].value, locked.get(_coordinate(target))
@@ -399,7 +394,7 @@ async def find_needs_of_git_libraries(
             has = f"has version {version} of it" if version else "does not have it"
             raise GitLibraryError(
                 f"{target.address} is {':'.join(_coordinate(target))} at commit {target[GitShaField].value}, but the lockfile "
-                f"{lockfile_path} {has}. Run `pants generate-lockfiles --resolve={request.resolve}`. If that does not help, "
+                f"{loaded.path} {has}. Run `pants generate-lockfiles --resolve={request.resolve}`. If that does not help, "
                 "another artifact forces that version."
             )
 
@@ -408,7 +403,7 @@ async def find_needs_of_git_libraries(
         resolve_targets(**implicitly(DependenciesRequest(target[GitLibraryDependenciesField]))) for target in git_libraries
     )
     needs = needs_of_git_libraries(
-        {_coordinate(target): target.address for target in in_resolve},
+        {_coordinate(target): target.address for target in artifacts},
         lockfile.entries,
         {target.address: [dependency.address for dependency in found] for target, found in zip(git_libraries, dependencies, strict=True)},
     )
@@ -429,6 +424,7 @@ def _ways_to_write(address: Address) -> set[Address]:
 def rules():
     return [
         *collect_rules(),
+        *resolves.rules(),
         UnionRule(GenerateTargetsRequest, GenerateGitArtifactRequest),
         UnionRule(ValidateJvmArtifactsForResolveRequest, ValidateGitLibrariesRequest),
     ]

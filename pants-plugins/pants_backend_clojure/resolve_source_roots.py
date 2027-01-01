@@ -12,10 +12,10 @@ from pants.engine.internals.graph import transitive_targets
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import AllTargets, Target, TransitiveTargetsRequest
 from pants.jvm.subsystems import JvmSubsystem
-from pants.jvm.target_types import JvmResolveField
 from pants.source.source_root import SourceRootsRequest, get_source_roots
 from pants.util.logging import LogLevel
 
+from pants_backend_clojure.resolves import in_resolve
 from pants_backend_clojure.target_types import ClojureSourceField, ClojureTestSourceField
 
 
@@ -39,10 +39,6 @@ class ResolveSourceRoots:
     tests: tuple[str, ...]
     # Of its first-party Java sources, where they were asked for. They may be among the others too.
     java: tuple[str, ...]
-
-
-def in_resolve(target: Target, jvm: JvmSubsystem, resolve: str) -> bool:
-    return target.has_field(JvmResolveField) and target[JvmResolveField].normalized_value(jvm) == resolve
 
 
 def _resource_files(targets: Iterable[Target]) -> set[str]:

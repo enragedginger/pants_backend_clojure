@@ -78,17 +78,13 @@ from pants.engine.process import FallibleProcessResult, Process
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import Target
 from pants.jvm.dependency_inference.artifact_mapper import find_all_jvm_artifact_targets
-from pants.jvm.resolve.coursier_fetch import (
-    coursier_fetch_lockfile,
-    get_coursier_lockfile_for_resolve,
-)
-from pants.jvm.resolve.key import CoursierResolveKey
+from pants.jvm.resolve.coursier_fetch import coursier_fetch_lockfile
 from pants.jvm.subsystems import JvmSubsystem
 from pants.jvm.target_types import JvmResolveField
 from pants.util.logging import LogLevel
 from pants.util.strutil import pluralize
 
-from pants_backend_clojure import git_dependencies
+from pants_backend_clojure import git_dependencies, resolves
 from pants_backend_clojure.clj_kondo_config import (
     WITHOUT_FILE_PATTERNS,
     CljKondoConfig,
@@ -100,7 +96,7 @@ from pants_backend_clojure.clj_kondo_config import (
 from pants_backend_clojure.clj_kondo_macros import HOOK_EXTENSIONS, may_configure_macros, needs_two_passes
 from pants_backend_clojure.git_dependencies import GitLibraryNeedsRequest, find_needs_of_git_libraries
 from pants_backend_clojure.jvm_artifact_validation import validate_local_jar_paths
-from pants_backend_clojure.resolve_source_roots import in_resolve
+from pants_backend_clojure.resolves import ResolveLockfileRequest, in_resolve, load_lockfile_of_resolve
 from pants_backend_clojure.subsystems.clj_kondo import CLJ_KONDO_ENV, CljKondo
 from pants_backend_clojure.target_types import CljKondoFieldSet, ClojureSourceField
 
@@ -608,17 +604,7 @@ async def _analysis_for_resolve(
     analysis = EMPTY_DIGEST  # The cache, and the configuration found in macros.
     all_library_configs = EMPTY_DIGEST  # The configuration that libraries ship.
     if clj_kondo.use_classpath:
-        # The resolve key is made from the resolve's name. Asking for it by way of targets
-        # would have Pants compile first-party code.
-        lockfile_path = jvm.resolves[resolve]
-        lockfile_digest = await path_globs_to_digest(
-            PathGlobs(
-                [lockfile_path],
-                glob_match_error_behavior=GlobMatchErrorBehavior.error,
-                description_of_origin=f"The resolve `{resolve}` from `[jvm].resolves`",
-            )
-        )
-        lockfile = await get_coursier_lockfile_for_resolve(CoursierResolveKey(resolve, lockfile_path, lockfile_digest))
+        lockfile = (await load_lockfile_of_resolve(ResolveLockfileRequest(resolve), **implicitly())).lockfile
         # Where a JAR of the repository is missing, or a git library is not the one in the lockfile,
         # Coursier's own errors do not say what to do.
         artifacts = await find_all_jvm_artifact_targets(**implicitly())
@@ -913,5 +899,6 @@ def rules():
     return [
         *collect_rules(),
         *git_dependencies.rules(),
+        *resolves.rules(),
         *CljKondoRequest.rules(),
     ]
