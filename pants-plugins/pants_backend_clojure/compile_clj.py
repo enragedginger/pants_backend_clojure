@@ -24,17 +24,14 @@ from pants_backend_clojure.target_types import (
     ClojureFieldSet,
     ClojureGeneratorFieldSet,
     ClojureSourceField,
-    ClojureTestFieldSet,
-    ClojureTestGeneratorFieldSet,
 )
 
 
 class CompileClojureSourceRequest(ClasspathEntryRequest):
+    # The first two are for tests as well, whose source fields are kinds of theirs.
     field_sets = (
         ClojureFieldSet,
         ClojureGeneratorFieldSet,
-        ClojureTestFieldSet,
-        ClojureTestGeneratorFieldSet,
         ClojureGitDepFieldSet,
     )
 
