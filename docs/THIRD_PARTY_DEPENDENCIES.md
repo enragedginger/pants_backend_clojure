@@ -1,89 +1,42 @@
 # Third-Party Clojure Dependency Inference
 
-## Overview
+When your code requires a namespace of a library, such as `clojure.data.json`, Pants finds the
+`jvm_artifact` (or [`clojure_git_dep`](../README.md#clojure_git_dep)) that has it and adds the
+dependency. You do not write it in a BUILD file:
 
-The Clojure Pants backend supports **automatic dependency inference for third-party Clojure libraries**. When you require a namespace from a third-party JAR (like `[clojure.data.json :as json]`), Pants automatically infers the dependency on the corresponding `jvm_artifact` target.
-
-This eliminates the need to manually specify `dependencies` in your BUILD files for third-party Clojure libraries!
-
-## Quick Start
-
-### Step 1: Generate Lock Files
-
-Ensure you have JVM lockfiles generated for your project:
-
-```bash
-pants generate-lockfiles ::
+```python
+# BUILD
+jvm_artifact(
+    name="data-json",
+    group="org.clojure",
+    artifact="data.json",
+    version="2.5.1",
+)
 ```
-
-This creates lockfiles like:
-```
-3rdparty/jvm/default.lock
-3rdparty/jvm/java17.lock
-```
-
-Third-party dependency inference works automatically after this step — no additional commands needed. Pants analyzes the JARs of your `jvm_artifact` targets at build time to discover which Clojure namespaces they provide.
-
-### Step 2: Write Clojure Code
-
-Now you can require third-party namespaces without manual dependencies:
 
 ```clojure
 (ns myproject.api
-  (:require [clojure.data.json :as json]       ; Auto-inferred!
-            [clojure.tools.logging :as log]))   ; Auto-inferred!
-
-(defn process-request [data]
-  (log/info "Processing request")
-  (json/write-str data))
+  (:require [clojure.data.json :as json]))
 ```
 
-### Step 3: No BUILD File Changes Needed!
-
-**Before** (manual dependencies required):
 ```python
-clojure_source(
-    name="api",
-    source="api.clj",
-    dependencies=[
-        "3rdparty/jvm:data-json",      # Had to specify manually
-        "3rdparty/jvm:tools-logging",  # Had to specify manually
-    ],
-)
+# src/myproject/BUILD
+clojure_sources()
 ```
 
-**After** (automatic inference):
-```python
-clojure_source(
-    name="api",
-    source="api.clj",
-    # No dependencies field needed!
-)
-```
-
-Or even simpler with the generator target:
-```python
-# BUILD file
-clojure_sources()  # That's it!
-```
-
-### Step 4: Build/Test as Normal
+This needs the lockfile of the resolve. Generate it when you start, and again after you add, change
+or remove a `jvm_artifact` or change `[jvm].resolves`:
 
 ```bash
-pants check ::
-pants test ::
-pants package ::
+pants generate-lockfiles
 ```
 
-Dependencies are automatically inferred!
+To see what Pants has found, run `pants dependencies src/myproject/api.clj`.
 
 ## How It Works
 
-### Architecture
-
-1. **JAR Analysis** - Pants lists the contents of the JAR of each `jvm_artifact` target in the resolve of the file
-   being inferred, and works out which Clojure namespaces it holds. The result is cached per JAR, across runs
-2. **Dependency Inference** - When you build/test, Pants uses this analysis to automatically infer third-party dependencies
+Pants lists the contents of the JAR of each `jvm_artifact` in the resolve, and works out which
+namespaces it has. It keeps the result for each JAR, across runs.
 
 ### Resolution Strategy
 
@@ -91,28 +44,32 @@ When you require a namespace, Pants follows this resolution order:
 
 1. **First-party sources** - Checks whether a `.clj` or `.cljc` file in the same resolve declares that
    namespace and sits at the path `require` loads it from (`my-app.core` in `my_app/core.clj`)
-2. **`packages` field** - Checks the patterns declared on `jvm_artifact` targets. If any pattern
-   matches the namespace, the artifacts that declare it are the answer and the JARs are not consulted
+2. **`packages` field** - Checks the [patterns](#manual-namespace-declarations) declared on
+   `jvm_artifact` targets. If any pattern matches the namespace, the artifacts that declare it are the
+   answer and the JARs are not consulted
 3. **Automatic JAR analysis** - Otherwise, looks for the namespace in the JARs of the resolve's
    `jvm_artifact` targets
-4. **Not found** - If none match, no dependency is inferred (will error at runtime)
-
-This ensures that **local code always takes precedence** over third-party libraries, and that
-what you declare in a BUILD file takes precedence over what Pants finds in a JAR.
+4. **Not found** - If none match, no dependency is inferred, and the code fails when it is loaded
 
 ## Advanced Features
 
 ### Multiple Resolves
 
-If you use multiple JVM resolves (e.g., for different Java versions), the system handles them automatically:
+Each resolve has its own namespaces, so it can have its own version of a library:
 
-```python
+```toml
 # pants.toml
 [jvm]
-resolves = { default = "3rdparty/jvm/default.lock", java17 = "3rdparty/jvm/java17.lock" }
+default_resolve = "java17"
+
+[jvm.resolves]
+java17 = "locks/jvm/java17.lock"
+java21 = "locks/jvm/java21.lock"
 ```
 
-Each resolve gets its own namespace mappings, so you can have different versions of the same library in different resolves.
+A target with no `resolve` field is in `[jvm].default_resolve`. That is `jvm-default` unless you set
+it, so set it if you give your resolves other names. For a target that is in both resolves, write
+`resolve=parametrize("java17", "java21")`, on `jvm_artifact` targets too.
 
 ### Manual Namespace Declarations
 
@@ -165,8 +122,6 @@ For `my-lib.core` that is `my_lib/core.clj`, `my_lib/core.cljc` or, in an AOT-co
 `my_lib/core__init.class`. The text of the files is not read, so it does not matter how a
 library writes its `ns` form.
 
-This means it works with any Clojure library, whether it ships with source or only compiled bytecode.
-
 Entries that `require` never loads are ignored: anything under `META-INF/`, a root-level
 `project.clj` or `data_readers.clj(c)`, and any file whose path has a dot or a dash in it other
 than the extension (such as everything under `clj-kondo.exports/`).
@@ -215,17 +170,15 @@ clojure_source(
 
 ### Namespace not being inferred
 
-**Checklist:**
-1. Is the artifact in your lockfile? Check `3rdparty/jvm/*.lock`
-2. Have you run `pants generate-lockfiles` after adding the dependency?
-3. Is there a first-party file in the same resolve that declares the same namespace? (First-party takes precedence)
-4. Is the artifact declared as a `jvm_artifact` target? Namespaces in JARs that are only transitive dependencies are not mapped
+- Is the artifact a `jvm_artifact` target, in the same resolve as the code? The namespaces of a JAR
+  that is only a dependency of another are not looked at.
+- Have you run `pants generate-lockfiles` since you added it?
+- Does a file of your own declare the same namespace, in the same resolve? That one is taken.
 
 ### The wrong artifact is inferred
 
-Check whether a `packages` pattern on another artifact matches the namespace. A pattern takes
-precedence over what any JAR contains, so a broad one (`clojure.**`) claims namespaces that
-belong to other libraries. Narrow it to what that artifact owns.
+Check whether a `packages` pattern on another artifact matches the namespace, such as `clojure.**`.
+Narrow it to what that artifact owns: see [above](#manual-namespace-declarations).
 
 ### "The lockfile ... does not exist" or "cannot be read"
 
@@ -251,70 +204,3 @@ syntax error does not cause this: it is still analysed.
 Pants could not list the contents of one artifact's JAR, so it does not know which namespaces
 the artifact provides, and requiring one of them infers nothing. Everything else carries on.
 If the artifact does provide Clojure namespaces, name them in its `packages` field.
-
-### When to regenerate lockfiles
-
-You should regenerate lockfiles when:
-
-1. **Adding new dependencies** - Run `pants generate-lockfiles`
-2. **Updating dependency versions** - Same as above
-3. **Changing resolves** - If you modify your `jvm.resolves` configuration
-
-## Examples
-
-### Example 1: Simple API with JSON
-
-```clojure
-(ns myproject.api
-  (:require [clojure.data.json :as json]))
-
-(defn handler [request]
-  {:status 200
-   :body (json/write-str {:result "success"})})
-```
-
-**No BUILD file needed** (with `clojure_sources()` generator target)
-
-### Example 2: Mixed First-Party and Third-Party
-
-```clojure
-(ns myproject.service
-  (:require [myproject.util :as util]           ; First-party - inferred
-            [clojure.data.json :as json]         ; Third-party - inferred
-            [clojure.tools.logging :as log]))    ; Third-party - inferred
-
-(defn process [data]
-  (log/info "Processing" data)
-  (util/validate data)
-  (json/write-str data))
-```
-
-**BUILD file:**
-```python
-clojure_sources()  # All dependencies inferred automatically!
-```
-
-### Example 3: Multiple Namespaces from One Artifact
-
-```clojure
-(ns myproject.async
-  (:require [clojure.core.async :as async]
-            [clojure.core.async.impl.protocols :as protocols]))
-
-(defn setup []
-  (async/chan 10))
-```
-
-Both `clojure.core.async` and `clojure.core.async.impl.protocols` map to the same `core-async` artifact, so only one dependency is inferred.
-
-## Comparison with deps.edn
-
-If you're coming from a `deps.edn` workflow:
-
-| Feature | deps.edn | Pants |
-|---------|----------|-------|
-| Third-party deps | Automatic | Automatic |
-| First-party deps | Manual (aliases) | Automatic |
-| Dependency management | git deps, Maven | Coursier lockfiles |
-| Multi-project | Requires configuration | Built-in monorepo support |
-| Incremental builds | Limited | Full dependency graph |

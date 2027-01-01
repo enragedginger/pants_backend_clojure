@@ -22,7 +22,7 @@ The user must specify one of: `major`, `minor`, or `patch`.
    - `patch`: increment PATCH
 4. **Update the version** in these files:
    - `pants-plugins/BUILD` — the `PLUGIN_VERSION = "..."` line
-   - `README.md` — the `pants-backend-clojure==X.Y.Z` version in the install instructions
+   - `README.md` — the `pants-backend-clojure==X.Y.Z` version in the install instructions (the only place in the documents that names it)
 5. **Show the user** what changed (old version → new version) and which files were updated.
 
 ## Important

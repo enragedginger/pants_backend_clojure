@@ -21,8 +21,8 @@ Update `PLUGIN_VERSION` in `pants-plugins/BUILD`:
 PLUGIN_VERSION = "0.2.0"
 ```
 
-(The `/update-release-version` skill does this and updates the README
-references for you; it does not touch the changelog.) In `CHANGELOG.md`, put a
+Put the same version in the install instructions of `README.md`. (The
+`/update-release-version` skill does both; it does not touch the changelog.) In `CHANGELOG.md`, put a
 `## [X.Y.Z] - YYYY-MM-DD` heading under `## [Unreleased]`, so that what was
 unreleased becomes this version's section. Commit and push to `main`, and
 ensure CI passes on that commit before tagging it.
@@ -172,9 +172,8 @@ the default version and the lockfile disagree.
 ## Multi-Pants-version support
 
 The plugin is tested against multiple Pants versions using per-version Python resolves.
-The `pants_version` in `pants.toml` is set to the latest supported version (used to run
-the build system itself), while the plugin code is tested against all supported versions
-via parametrized resolves.
+The `pants_version` in `pants.toml` is the Pants that runs the build of this repository. The plugin
+code is tested against all supported versions, via parametrized resolves.
 
 ### Adding support for a new Pants version
 
@@ -186,7 +185,9 @@ via parametrized resolves.
 4. Add `**parametrize("pants-X.YZ", resolve="pants-X.YZ")` to all parametrized targets in
    `pants-plugins/BUILD`
 5. Generate the lock file: `pants generate-lockfiles --resolve=pants-X.YZ`
-6. Bump `pants_version` and `default_resolve` in `pants.toml` to the new version
+6. If this repository is to be built with the new version, bump `pants_version` and
+   `default_resolve` in `pants.toml`. This can wait: see
+   [below](#relationship-between-pants_version-and-supported-versions)
 7. Run tests, fix any API incompatibilities
 8. If the new version needs a different Python, also update `[python] interpreter_constraints`
    in `pants.toml`, `python_requires` and the Python classifier in `pants-plugins/BUILD`,
@@ -197,7 +198,7 @@ via parametrized resolves.
 
 A resolve can track a release candidate (as `pants-2.34` did until 2.34.0 was released) so
 that upcoming API changes show up in CI early. For a preview resolve, skip step 6 above:
-`pants_version` and `default_resolve` stay on the latest stable version, and the
+`pants_version` and `default_resolve` stay on a stable version, and the
 `python_distribution` stays where it is (on the lowest supported resolve). Re-pin the resolve to the final release when it ships.
 
 The Pants version that runs this repo launches tests with its own bundled pytest, so a
@@ -247,7 +248,9 @@ own interpreter constraints.
 ### Relationship between `pants_version` and supported versions
 
 - `pants_version` (in `pants.toml`): The version of Pants used to run the build system
-  (lint, test, package). Set to the latest supported version.
+  (lint, test, package), and the example projects with the plugin. It has to be one of the supported
+  versions, and need not be the newest. It is 2.33.2, with `pants-2.33` as the `default_resolve`:
+  both were left there when 2.34.0 came out.
 - Supported versions (resolves): The versions the plugin is tested against. The wheel is
   built using the lowest supported version's resolve, with `pantsbuild.pants` excluded
   from `install_requires`.

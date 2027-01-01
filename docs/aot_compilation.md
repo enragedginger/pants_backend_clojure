@@ -1,10 +1,12 @@
 # AOT Compilation in clojure_deploy_jar
 
-This document explains how AOT (Ahead-of-Time) compilation works in the `clojure_deploy_jar` target.
+`clojure_deploy_jar` makes an executable JAR with your code and all its dependencies. The main namespace
+is compiled ahead of time (AOT), with all that it requires and with those you name in
+[`aot_namespaces`](#compiling-more-than-main-requires). So none of that has to be
+compiled when the application starts. The classes that macros generate (`defrecord`, core.async's `go`) are in the JAR too.
 
-## Overview
-
-The main namespace is AOT compiled along with all namespaces it transitively requires, and with those you name in [`aot_namespaces`](#compiling-more-than-main-requires), producing an executable JAR that starts quickly without runtime compilation.
+To leave out what is there already where the JAR runs, see
+[Provided Dependencies](./provided_dependencies.md).
 
 ## Basic Usage
 
@@ -28,8 +30,10 @@ The main namespace must include `(:gen-class)` and define a `-main` function:
 
 ### Running the JAR
 
+`pants package path/to:my-app` writes the JAR to `dist`, in a directory named after that of the target:
+
 ```bash
-java -jar my-app.jar
+java -jar dist/path.to/my-app.jar
 ```
 
 `pants run` packages the JAR if anything has changed, and then runs it that way with the JDK that
@@ -70,33 +74,24 @@ You can specify a custom class name using `:gen-class :name`:
   (println "Hello from custom class!"))
 ```
 
-The manifest will use `com.example.MyApp` as the Main-Class, and this class will be correctly included in the uberjar.
+The manifest then has `com.example.MyApp` as its `Main-Class`.
 
-**Use cases for custom class names:**
-- Matching Java naming conventions (e.g., `com.company.ProductMain`)
-- Integration with Java tools that expect specific class names
-- Multi-main-class JARs where each entry point needs a distinct class name
-
-The `:gen-class` is read from the source as Clojure reads it, so it can be laid out in any way,
-with the options in any order and with metadata on the names.
+The build sees the class as Clojure makes it, and does not read the source for it. So a `gen-class`
+form counts wherever it is in the main namespace, also inside a `when` or made by a macro. If there
+are several, the JAR starts with the first that has a `main` method.
 
 ## What Is Checked About the Main Namespace
 
-After the main namespace has compiled, its `:gen-class` is read to find the class for the
-manifest's `Main-Class`, and that class is checked. Each of these stops the build, with a
-message that names the namespace and says what to change:
+After the main namespace has compiled, the build looks at the class that its `:gen-class` made. Each
+of these stops the build, with a message that names the namespace and says what to change:
 
 - **The namespace has no `:gen-class`.** Compiling it makes no class to start. A `:gen-class`
-  in a comment or in a `(comment ...)` form does not count. A top-level `(gen-class :name ...)`
-  form does, in place of the `ns` clause.
+  in a comment or in a `(comment ...)` form does not count. A `(gen-class :name ...)` form does,
+  in place of the `ns` clause.
 - **The namespace does not define the main function**, and its class could do nothing but be
   started. The function is `-main`, or `<prefix>main` where the `:gen-class` sets a `:prefix`,
   and it is looked for in the main namespace, or in the `:impl-ns` where one is given.
   Started, such a JAR would only stop with `my.app.core/-main not defined`.
-- **The class cannot be found out.** A `gen-class` inside another form (a `when`, a macro
-  call) cannot be read from the source; the build stops unless the class it made is the one a
-  plain `(:gen-class)` would make. And the class that the `:gen-class` names has to be among
-  the compiled classes.
 
 A class that is used some other way than by being started has no `-main` and needs none: a
 handler that a platform calls through an interface, for instance. So where the `:gen-class`
@@ -111,7 +106,7 @@ is built. Say so in the source and the warning goes too:
     :main false))
 ```
 
-A top-level `(gen-class ...)` form makes no `main` method unless it says `:main true`; the
+A `(gen-class ...)` form makes no `main` method unless it says `:main true`; the
 build warns when the class it would start the JAR with has none.
 
 If the source does not compile, the build stops there with the compiler's own message, and
@@ -179,21 +174,12 @@ java -jar my-app-source-only.jar -m my.actual.namespace
 pants run path/to:my-app-source-only -- -m my.actual.namespace
 ```
 
-**When to use source-only mode:**
-- Libraries with known AOT compatibility issues
-- Development/testing where startup time is acceptable
-- Maximum compatibility with dynamically-loaded code
+Use it for a library that does not work when it is compiled ahead of time, or where the time to start
+does not matter: all code is compiled each time the application starts.
 
-**Trade-offs:**
-- Slower startup (10-30+ seconds for compilation at runtime)
-- Must remember the `-m namespace` invocation
-
-A source-only JAR is put together in the same way as a compiled one, without the compile. So what several dependencies have a file for is merged in the same way: service
-registrations under `META-INF/services`, `data_readers.clj`, notices and licence files. Classes
-for newer JVMs under `META-INF/versions` are kept and the manifest is marked `Multi-Release`.
-`provided` leaves things out by the same rule in both modes, and the order of precedence
-described next is the same in both. The manifest has `Main-Class: clojure.main` and
-`X-Source-Only: true`.
+A source-only JAR is put together in the same way as a compiled one, without the compile. What
+`provided` leaves out and [what happens to files that several things ship](#when-several-things-ship-the-same-file)
+are the same. The manifest has `Main-Class: clojure.main` and `X-Source-Only: true`.
 
 ## Compiling More Than `main` Requires
 
@@ -279,6 +265,8 @@ Some files are not chosen between but merged, in the same order:
 - `NOTICE`, `COPYRIGHT` and `LICENSE` files, at the root or under `META-INF`, named with no
   extension or with `.txt` or `.md`, are appended to one another unless the text is the same. With any other extension the first copy is kept, like any other file.
 
+Classes for newer JVMs, under `META-INF/versions`, are kept, and the manifest is marked `Multi-Release`.
+
 The licence and notice files of your dependencies are therefore all in the JAR, under the names that they
 have. Some libraries have a file `META-INF/LICENSE` and others a directory `META-INF/license/`. Java has no
 trouble with that, but where a file system takes the two for one name (macOS, Windows), the JAR cannot be
@@ -328,57 +316,32 @@ options sets `-Duser.timezone`. Macros and other code that runs during the compi
 
 For a source-only JAR, step 3 is left out, and none of your code is loaded.
 
-## Macro-Generated Classes
-
-The classes that macros generate go into the JAR too. When macros like `defrecord`, `deftype`, or library-specific macros (Specter's `declarepath`, core.async's `go`) generate classes, each is in the JAR, wherever its name puts it.
-
-### Libraries with this pattern
-
-- **Specter** - `declarepath`, `providepath` macros
-- **core.async** - `go` macro generates state machine classes
-- **core.match** - pattern compilation generates internal classes
-
 ## Troubleshooting
 
 ### "No implementation of method" Errors
 
-If you see errors like:
 ```
 java.lang.IllegalArgumentException: No implementation of method: :foo of protocol:
 #'some.lib/Protocol found for class: some.lib.SomeRecord
 ```
 
-This typically indicates a protocol/class identity mismatch. If you see it:
-
-1. Ensure you're using the latest version of pants-backend-clojure
-2. Check if the library has any special packaging requirements
-3. Try using source-only mode: `main="clojure.main"`
-4. Try marking the problematic library as `provided` if it should be supplied at runtime
+There are two copies of the protocol or of the record. A deploy JAR has one of each: see
+[One copy of each class](./uberjar_comparison.md#one-copy-of-each-class). If you see this in one
+all the same, try `main="clojure.main"`, which compiles nothing ahead, and report it.
 
 ### Verifying JAR Contents
 
-To inspect what classes are in your JAR:
-
 ```bash
-# List all classes
-jar tf dist/my-app.jar | grep '\.class$'
-
-# Check for first-party classes
-jar tf dist/my-app.jar | grep '^myapp/'
-
-# Check for third-party classes
-jar tf dist/my-app.jar | grep '^clojure/core'
+jar tf dist/path.to/my-app.jar | grep '^my/app/'   # your namespace my.app and what is under it
 ```
 
 ### Debug Logging
 
-To see packaging details, run Pants with debug logging:
+What your code printed as it was loaded for the compile is in the debug log:
 
 ```bash
-pants --level=debug package //path/to:my_deploy_jar
+pants --level=debug package path/to:my-app
 ```
-
-What the compiled code printed as it was loaded is then logged.
 
 ### A Build That Fails to Compile, or Never Finishes
 
@@ -386,7 +349,7 @@ When the compile fails, the message ends with the compiler's error. To look at t
 build, keep its sandbox:
 
 ```bash
-pants --keep-sandboxes=on_failure package //path/to:my_deploy_jar
+pants --keep-sandboxes=on_failure package path/to:my-app
 ```
 
 Compiling a namespace runs its top-level forms, and those of every namespace it requires. One
@@ -398,30 +361,6 @@ For an application that is simply large, raise the limit:
 [clojure-package]
 timeout = 1800  # seconds; the default is 600
 ```
-
-## Provided Dependencies
-
-When using `provided` dependencies (dependencies available at runtime but not bundled in the JAR):
-
-1. AOT-compiled classes for provided namespaces are excluded from the JAR. That covers your own
-   provided namespaces and the namespaces of provided libraries that ship source, which are
-   compiled along with your code
-2. Provided library JARs are not extracted into the uberjar
-
-See [Provided Dependencies](./provided_dependencies.md) for more information.
-
-## Migration Guide
-
-### From Old API (with `aot` field)
-
-If you were using the old `aot` field, here's how to migrate:
-
-| Old Mode | New Equivalent | Notes |
-|----------|----------------|-------|
-| `aot=()` (default) | Just specify `main` | Unchanged behavior |
-| `aot=[":none"]` | `main="clojure.main"` | Run with `java -jar app.jar -m namespace` |
-| `aot=[":all"]` | Just specify `main` | Compiles what `main` requires. For more, `aot_namespaces=["my-app.**"]` |
-| `aot=["ns1", "ns2"]` | `aot_namespaces=["ns1", "ns2"]` | Only needed for namespaces that `main` does not require |
 
 ## References
 
