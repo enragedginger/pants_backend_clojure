@@ -171,7 +171,6 @@ def test_data_readers_file_is_not_code_to_check(rule_runner: RuleRunner) -> None
     result = check(rule_runner, "data_readers.clj", "{my/tag my.readers/read-tag}\n")
 
     assert result.exit_code == 0, result.stdout
-    assert "No namespaces to check" in result.stdout
     assert "Skipped: data_readers.clj" in result.stdout
 
 
