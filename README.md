@@ -336,7 +336,8 @@ These are the cases where it is needed:
   then whether to use colors, so `ENABLE_ANSI_COLORS` in `extra_env_vars` has no effect on it.
 - **A macro of the library asks whether some other library is there.** When libraries are compiled,
   all those of the resolve are. Pants notices most such questions and allows for them. It does not
-  if the macro reads the answer from a `def`, asks on another thread, or gets it from a helper that
+  if the macro looks for a file of that library with `io/resource`, reads the answer from a `def`,
+  asks on another thread, or gets it from a helper that
   remembers what it found for another library.
 - **A test loads the library again**, with `:reload` or after `remove-ns`. That does nothing to a
   precompiled library.
