@@ -338,6 +338,8 @@ These are the cases where it is needed:
   all those of the resolve are. Pants notices most such questions and allows for them. It does not
   if the macro reads the answer from a `def`, asks on another thread, or gets it from a helper that
   remembers what it found for another library.
+- **The library reads `*file*` as it is loaded**, outside of a macro: `(def here *file*)`. A
+  precompiled library gets the path of another file.
 - **A test loads the library again**, with `:reload` or after `remove-ns`. That does nothing to a
   precompiled library.
 - **A test defines a macro of another library anew before it loads this one.** A precompiled library

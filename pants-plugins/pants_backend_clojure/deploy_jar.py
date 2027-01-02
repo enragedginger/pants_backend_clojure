@@ -98,7 +98,7 @@ class ClojureJarRequest:
     """
 
     main_namespace: str  # Namespace to compile (e.g., my.app.core). Its `:gen-class` says which class starts the jar.
-    compile_classpath: Classpath  # All deps including provided (for AOT)
+    build_classpath: Classpath  # What the build needs: to compile, all deps including provided. At least Clojure.
     runtime_classpath: Classpath  # The classpath of what the jar keeps (see `left_out_jars`)
     source_digest: Digest  # Runtime source files to compile (stripped roots)
     provided_source_digest: Digest  # Provided source files (available for compilation, not packaged)
@@ -118,13 +118,8 @@ class ClojureJarRequest:
     manifest: tuple[tuple[str, str], ...] = ()  # More attributes for the jar's manifest
 
     @property
-    def classpath(self) -> Classpath:
-        """What the build needs. A source-only jar compiles nothing."""
-        return self.compile_classpath if self.aot else self.runtime_classpath
-
-    @property
     def jars(self) -> tuple[str, ...]:
-        return jars_in_precedence_order(self.classpath.args(), self.third_party_jars)
+        return jars_in_precedence_order(self.build_classpath.args(), self.third_party_jars)
 
 
 def build_settings(request: ClojureJarRequest) -> str:
@@ -134,7 +129,7 @@ def build_settings(request: ClojureJarRequest) -> str:
     # whether or not it is provided, so the classpath alone does not decide it.
     packaged = set(request.runtime_classpath.args()) - request.left_out_jars
     uber_jars = [jar for jar in request.jars if jar in packaged]
-    # A JAR that is only on the compile classpath is not always provided: a lockfile can lack a link, and then the classes
+    # A JAR that is only on the build's classpath is not always provided: a lockfile can lack a link, and then the classes
     # compiled from the JAR are all that the jar has of it. A first-party one is: only provided targets lead to it.
     left_out_jars = [
         jar for jar in request.jars if jar in request.left_out_jars or not (jar in packaged or jar in request.third_party_jars)
@@ -203,7 +198,7 @@ async def build_clojure_jar(request: ClojureJarRequest, options: ClojurePackageS
         ),
         add_prefix(AddPrefix(request.source_digest, "src")),
         add_prefix(AddPrefix(request.provided_source_digest, "provided-src")),
-        merge_digests(MergeDigests(request.classpath.digests())),
+        merge_digests(MergeDigests(request.build_classpath.digests())),
     )
     process = await jvm_process(
         **implicitly(

@@ -198,7 +198,10 @@
   "The namespaces that another one changed in a way that is compiled into what uses them, and those that did so."
   (atom #{}))
 
-(defn- protocol-interface [x] (when (map? x) (:on-interface x)))
+(defn- protocol-interface [x]
+  ;; Only in the kinds of map that a protocol can be: a sorted map of strings throws if it is asked for a keyword.
+  (when (some #(instance? % x) [clojure.lang.PersistentArrayMap clojure.lang.PersistentHashMap])
+    (:on-interface x)))
 
 (defn- compiled-in?
   "Whether the value of a var is in the classes of what uses it, so that those are right for one of two values only.

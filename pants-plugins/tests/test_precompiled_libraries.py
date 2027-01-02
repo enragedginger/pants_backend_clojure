@@ -383,6 +383,18 @@ def test_classes_do_not_depend_on_what_else_is_compiled(rule_runner: RuleRunner)
     assert alone.libraries[name] == together.libraries[name]
 
 
+def test_library_with_a_sorted_map(rule_runner: RuleRunner, caplog) -> None:
+    """Such a map throws if it is asked for a key of another kind than its own."""
+    library = {"sizes/core.clj": '(ns sizes.core)\n(def sizes (sorted-map "a" 1 "b" 2))\n(defn f [] sizes)\n'}
+    test = (
+        f"(ns sizes-test (:require [clojure.test :refer [deftest is]] [sizes.core :as sizes]))\n{LOADED_FROM}\n"
+        "(deftest works (is (= :classes (loaded-from sizes/f))))\n"
+    )
+    write_libraries(rule_runner, {"sizes": library}, {"sizes_test.clj": test})
+    run_test_file(rule_runner, "sizes_test")
+    assert warnings_in(caplog) == []
+
+
 def test_objects_have_their_own_identity_as_libraries_are_compiled(rule_runner: RuleRunner) -> None:
     """A macro that knows by `System/identityHashCode` what it has seen, as a cache may, gives what it gives from source."""
     core = """\
