@@ -119,6 +119,12 @@ def test_file_that_ends_the_jvm_as_it_is_loaded_is_not_checked(rule_runner: Rule
     assert "skip_clojure_check=True" in result.stderr
 
 
+def test_file_that_replaces_what_writes_files(rule_runner: RuleRunner) -> None:
+    result = check(rule_runner, "my/app.clj", "(ns my.app)\n(alter-var-root #'spit (constantly (fn [& _])))\n")
+
+    assert result.exit_code == 0, result.stderr
+
+
 # ===== No `ns` form =====
 
 

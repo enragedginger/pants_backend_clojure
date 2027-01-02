@@ -1,7 +1,7 @@
 ;; Runs the tests of one namespace, writes a JUnit XML report of them, and exits 0 if they all pass.
 ;;
-;; Its arguments are `run`, the namespace, the path of the report, the path of a file to write when all tests are
-;; over and, unless the file is allowed to run no tests, what to say if it runs none. For a file that has no
+;; Its arguments are `run`, the namespace, the path of the report, the path of a file to write when all tests have
+;; passed and, unless the file is allowed to run no tests, what to say if it runs none. For a file that has no
 ;; namespace the first is `no-namespace`, and the second a name for the report. Nothing is loaded then, and the last is
 ;; what is wrong.
 ;;
@@ -192,8 +192,11 @@
       (try (.delete (clojure.java.io/file report-path)) (catch Throwable _))
       (binding [*out* *err*]
         (println "The test report could not be written to" report-path "-" (str thrown)))))
-  ;; Code under test can end the JVM before this, and with the exit code 0. Without this file, that is a failure.
-  (spit finished-path "")
-  (if (instance? Throwable outcome)
-    (throw outcome)
-    (System/exit (if (and (clojure.test/successful? outcome) (not nothing-ran)) 0 1))))
+  (when (instance? Throwable outcome) (throw outcome))
+  (if (and (clojure.test/successful? outcome) (not nothing-ran))
+    (do
+      ;; Code under test can end the JVM before this, and with the exit code 0. Without this file, that is a failure.
+      ;; It can also have replaced `spit`.
+      (.createNewFile (java.io.File. ^String finished-path))
+      (System/exit 0))
+    (System/exit 1)))

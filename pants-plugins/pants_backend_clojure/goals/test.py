@@ -60,7 +60,7 @@ _PRECOMPILED = "__precompiled"
 # Where the reports of a run are written, each test target in a directory of its own.
 _REPORTS = "__reports"
 
-# Written by the runner when all tests are over.
+# Written by the runner when all tests have passed.
 _FINISHED = "__finished"
 
 

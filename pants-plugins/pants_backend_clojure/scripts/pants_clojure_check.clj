@@ -42,6 +42,7 @@
           (println "  Caused by:" (.getMessage cause)))
         (flush)
         (System/exit 1))))
-  (spit finished-path "")
+  ;; Not with `spit`, which the file can have replaced.
+  (.createNewFile (java.io.File. ^String finished-path))
   (flush)
   (System/exit 0))
