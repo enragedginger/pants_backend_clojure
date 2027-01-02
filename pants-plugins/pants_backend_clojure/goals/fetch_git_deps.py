@@ -358,6 +358,10 @@ async def fetch_git_deps(console: Console, targets: Targets, subsystem: FetchGit
     ]
     # With a parametrized `resolve`, several targets have the same JAR.
     to_fetch = list({paths[target.address]: target for target in to_fetch}.values())
+    # Before any JAR is written: if this fails, the next run has to say again what the JAR needs.
+    dependencies = await concurrently(
+        resolve_targets(**implicitly(DependenciesRequest(target[GitLibraryDependenciesField]))) for target in to_fetch
+    )
     jars = await concurrently(
         make_git_jar(
             GitJarRequest(
@@ -380,9 +384,6 @@ async def fetch_git_deps(console: Console, targets: Targets, subsystem: FetchGit
     directories = {str(directory) for target in to_fetch for directory in PurePath(paths[target.address]).parents}
     workspace._scheduler.invalidate_files({"" if directory == "." else directory for directory in directories})
 
-    dependencies = await concurrently(
-        resolve_targets(**implicitly(DependenciesRequest(target[GitLibraryDependenciesField]))) for target in to_fetch
-    )
     for target, jar, found in zip(to_fetch, jars, dependencies, strict=True):
         console.print_stdout(f"Wrote {paths[target.address]} ({pluralize(jar.files, 'file')})")
         notes = list(jar.warnings)
@@ -403,7 +404,9 @@ async def fetch_git_deps(console: Console, targets: Targets, subsystem: FetchGit
         for note in notes:
             logger.warning(f"{target.address}: {note}")
     if already_there := len(set(paths.values())) - len(to_fetch):
-        console.print_stdout(f"{pluralize(already_there, 'JAR')} already there.")
+        console.print_stdout(
+            f"{pluralize(already_there, 'JAR')} already there. To make one again, and be told again what it needs, use `--force`."
+        )
 
     if to_fetch:
         console.print_stdout("If you added or changed a library, now run `pants generate-lockfiles`.")

@@ -239,3 +239,22 @@ def test_broken_clj_kondo_configuration_does_not_stop_inference() -> None:
     )
 
     assert Address("src", target_name="util") in _infer_sources(rule_runner, Address("src", target_name="app")).include
+
+
+def test_files_whose_names_have_characters_of_patterns(rule_runner: RuleRunner) -> None:
+    """In the targets that `clojure_sources` makes for them, Pants writes such a character as `[?]`."""
+    rule_runner.write_files(
+        {
+            "3rdparty/jvm/default.lock": EMPTY_LOCKFILE,
+            "src/BUILD": "clojure_sources(name='lib', sources=['**/*.clj'])\n",
+            "src/my/base.clj": "(ns my.base)\n",
+            "src/my/valid?.clj": "(ns my.valid? (:require [my.base]))\n",
+            "src/my/what?/user.clj": "(ns my.what?.user (:require [my.valid?]))\n",
+        }
+    )
+
+    def address(file: str) -> Address:
+        return Address("src", target_name="lib", relative_file_path=file)
+
+    assert _infer_sources(rule_runner, address("my/valid[?].clj")) == InferredDependencies([address("my/base.clj")])
+    assert _infer_sources(rule_runner, address("my/what[?]/user.clj")) == InferredDependencies([address("my/valid[?].clj")])

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os.path
 import re
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -36,6 +37,16 @@ from pants.jvm.target_types import (
     OutputPathField,
 )
 from pants.util.frozendict import FrozenDict
+
+
+def path_of(source: SingleSourceField) -> str:
+    """The path of the file as snapshots have it, and with them everything that reads the file.
+
+    `file_path` is not always that. `source` may be written `./core.clj`. And where a target such as
+    `clojure_sources` generates one for `valid?.clj`, Pants writes its `source` as a pattern for
+    just that file, `valid[?].clj`.
+    """
+    return os.path.normpath(re.sub(r"\[([*?[])\]", r"\1", source.file_path))
 
 
 class ClojureSourceField(SingleSourceField):

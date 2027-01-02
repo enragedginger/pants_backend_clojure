@@ -437,9 +437,9 @@ pants generate-lockfiles
 - **It replaces the released versions.** A library that asks for `metosin:malli` from Maven gets this
   one, and there is only one copy on the classpath.
 - **`dependencies` are what the library itself needs**, as `jvm_artifact` or `clojure_git_dep`
-  targets. `fetch-git-deps` reads the library's deps.edn and tells you which are missing. You need not
-  repeat them: Clojure code that uses the library gets them, even if it only uses a
-  library that needs this one. Java and Scala code does not.
+  targets. When `fetch-git-deps` makes a JAR, it reads the library's deps.edn and tells you which are
+  missing. You need not repeat them: Clojure code that uses the library gets them, even if it only
+  uses a library that needs this one. Java and Scala code does not.
 - **The JARs are written to the directory `git` beside the BUILD file.** Everybody who makes the JAR of a commit
   gets the same bytes, so you can commit them, or have everybody run `fetch-git-deps`, CI included. If your
   `.gitignore` has `*.jar`, Pants does not see them. The error tells you what to add to

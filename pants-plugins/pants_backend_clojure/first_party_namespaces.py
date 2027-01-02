@@ -11,7 +11,6 @@ clj-kondo over every Clojure file.
 from __future__ import annotations
 
 import logging
-import os
 from collections import ChainMap, defaultdict
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -36,7 +35,7 @@ from pants_backend_clojure.namespace_analysis import (
     analyze_clojure_namespaces,
 )
 from pants_backend_clojure.resolves import in_resolve
-from pants_backend_clojure.target_types import ClojureSourceField
+from pants_backend_clojure.target_types import ClojureSourceField, path_of
 from pants_backend_clojure.utils.namespace_parser import munge_namespace, root_needed
 
 logger = logging.getLogger(__name__)
@@ -95,14 +94,6 @@ class FirstPartyClojureNamespaces:
 
     def addresses_for_namespace(self, namespace: str) -> tuple[Address, ...]:
         return self.mapping.get(namespace, ())
-
-
-def path_of(source: ClojureSourceField) -> str:
-    """The path of a source file as snapshots, and so clj-kondo's analysis, have it.
-
-    `source` may be written `./core.clj`, and `file_path` keeps the dot.
-    """
-    return os.path.normpath(source.file_path)
 
 
 # How many files clj-kondo is given at a time, about. Starting it costs far more than analysing a
