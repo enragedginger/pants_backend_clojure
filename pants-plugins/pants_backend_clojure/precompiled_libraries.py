@@ -68,6 +68,7 @@ from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess, jvm_proc
 from pants.jvm.resolve.coordinate import Coordinate
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
 from pants.jvm.resolve.key import CoursierResolveKey
+from pants.jvm.subsystems import JvmSubsystem
 from pants.source.source_root import SourceRootsRequest, get_optional_source_roots
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
@@ -81,10 +82,10 @@ from pants_backend_clojure.first_party_namespaces import (
 from pants_backend_clojure.first_party_namespaces import rules as first_party_namespaces_rules
 from pants_backend_clojure.jar_entries import JarEntries, JarEntriesRequest, list_jar_entries
 from pants_backend_clojure.jar_entries import rules as jar_entries_rules
+from pants_backend_clojure.resolves import in_resolve
 from pants_backend_clojure.scripts import script_namespaces
-from pants_backend_clojure.target_types import path_of
+from pants_backend_clojure.target_types import ClojureSourceField, path_of
 from pants_backend_clojure.utils.jar_analyzer import namespaces_for_jar_entries
-from pants_backend_clojure.utils.namespace_parser import munge_namespace
 
 logger = logging.getLogger(__name__)
 
@@ -162,23 +163,31 @@ _NOTHING_PRECOMPILED = PrecompiledLibraries(FrozenDict())
 
 
 @dataclass(frozen=True)
-class NamespacesAmongResources:
-    """The namespaces, munged, for which there is a Clojure file in a `resources` target, of any resolve."""
+class FirstPartyFileNames:
+    """What `require` and `load` find a first-party file by: its path from its source root, written as a munged namespace."""
 
-    namespaces: tuple[str, ...]
+    names: tuple[str, ...]
 
 
-@rule(desc="Find Clojure files among resources", level=LogLevel.DEBUG)
-async def find_namespaces_among_resources(all_targets: AllTargets) -> NamespacesAmongResources:
-    """`require` finds such a file as it finds a source, by its path from the source root.
+@rule(desc="Find the names of first-party Clojure files", level=LogLevel.DEBUG)
+async def find_first_party_file_names(
+    request: FirstPartyClojureNamespacesRequest, all_targets: AllTargets, jvm: JvmSubsystem
+) -> FirstPartyFileNames:
+    """Those of the Clojure sources of a resolve, and of Clojure files among resources.
 
-    A `resources` target has no resolve, so these are for all of them.
+    What a file declares does not count: with `in-ns` it is a part of a namespace, and its `ns` form can be wrong. A
+    `resources` target has no resolve, so these are for all of them.
     """
-    paths = [path_of(target[ResourceSourceField]) for target in all_targets if target.has_field(ResourceSourceField)]
+    paths = [
+        path_of(target[field])
+        for target in all_targets
+        for field in (ClojureSourceField, ResourceSourceField)
+        if target.has_field(field) and (field is ResourceSourceField or in_resolve(target, jvm, request.resolve))
+    ]
     files = [PurePath(path) for path in paths if path.endswith(CLOJURE_SOURCE_EXTENSIONS)]
     # One without a source root is no error here: only what depends on it has to have one.
     roots = await get_optional_source_roots(SourceRootsRequest.for_files([str(file) for file in files]))
-    return NamespacesAmongResources(
+    return FirstPartyFileNames(
         tuple(
             sorted(
                 {
@@ -192,13 +201,13 @@ async def find_namespaces_among_resources(all_targets: AllTargets) -> Namespaces
 
 
 def names_to_leave_as_source(exclude: Iterable[str], first_party: Iterable[str], jars: Iterable[JarEntries]) -> tuple[str, ...]:
-    """The names in `exclude`, and the namespaces that both first-party code and one of the JARs have.
+    """The names in `exclude`, and those of the files that both first-party code and one of the JARs have.
 
     Only those, for libraries are compiled again when this changes, and that is not to happen with
     each first-party file that is added.
     """
     in_jars = {namespace for jar in jars for namespace in namespaces_for_jar_entries(jar.entries)}
-    return tuple(sorted({*exclude, *(namespace for namespace in first_party if munge_namespace(namespace) in in_jars)}))
+    return tuple(sorted({*exclude, *in_jars.intersection(first_party)}))
 
 
 def _has_older_clojure(entries: Iterable[CoursierLockfileEntry]) -> bool:
@@ -336,11 +345,11 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest, local: Chos
     resolve = request.resolve.name
     first_party_request = FirstPartyClojureNamespacesRequest(resolve)
     # The first-party code in the local environment, as for dependency inference, which has asked for the same.
-    lockfile, first_party_files, first_party, among_resources = await concurrently(
+    lockfile, first_party_files, first_party, first_party_names = await concurrently(
         get_coursier_lockfile_for_resolve(request.resolve),
         analyze_first_party_clojure_files(first_party_request, **implicitly({local.val: EnvironmentName})),
         map_first_party_clojure_namespaces(first_party_request, **implicitly({local.val: EnvironmentName})),
-        find_namespaces_among_resources(**implicitly()),
+        find_first_party_file_names(first_party_request, **implicitly()),
     )
     if all((entry.coord.group, entry.coord.artifact) in _CLOJURE_ITSELF for entry in lockfile.entries):
         return _NOTHING_PRECOMPILED
@@ -368,12 +377,11 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest, local: Chos
     jar_entries = await concurrently(
         list_jar_entries(JarEntriesRequest(entry.digest, entry.filenames[0]), **implicitly()) for entry in library_entries
     )
-    first_party_names = (*first_party.mapping, *among_resources.namespaces)
     requested = CreateDigest(
         [
             FileContent("wanted", _lines(wanted)),
             FileContent("dependencies", _dependencies_of_jars(entries, library_entries)),
-            FileContent("source", _lines(names_to_leave_as_source(request.exclude, first_party_names, jar_entries))),
+            FileContent("source", _lines(names_to_leave_as_source(request.exclude, first_party_names.names, jar_entries))),
         ]
     )
     try:

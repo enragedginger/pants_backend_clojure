@@ -179,6 +179,11 @@
             (finally
               (when (turned-off?) (set-known! n :assertions-off true)))))))))
 
+(defn- part-name
+  "The name of a file, as that of a namespace, that the current namespace loads by a path from its own directory."
+  [path]
+  (str (str/replace (munged (ns-name *ns*)) #"[^.]*$" "") (str/replace path "/" ".")))
+
 (defn- replace-load!
   "For a path of a file that has a namespace, `load` is `load-namespace!` from now on."
   [scratch left-as-source?]
@@ -195,7 +200,11 @@
                       (not (some #{path} @#'clojure.core/*pending-paths*))
                       (or (source-of n) (class-of n)))
                (load-namespace! path n (io/file scratch (str (swap! directories inc))) left-as-source?)
-               (load-file-of path)))))))))
+               (do
+                 (when-let [by (being-loaded)]
+                   (let [part (if (str/starts-with? path "/") n (part-name path))]
+                     (when (left-as-source? part) (leave-as-source! by (str "a part of it is excluded: " part)))))
+                 (load-file-of path))))))))))
 
 (defn- load-all!
   "What they print goes nowhere. Those that do not load are known by then."

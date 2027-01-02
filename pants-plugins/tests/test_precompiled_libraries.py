@@ -188,6 +188,40 @@ def test_library_namespace_with_classes_in_its_jar_that_first_party_code_replace
     run_test_file(rule_runner, "shapes_test")
 
 
+@pytest.mark.parametrize("loads", ['(load "some_parts/first")', '(load "/whole/some_parts/first")'])
+@pytest.mark.parametrize("ships_classes", [False, True])
+def test_part_of_a_library_namespace_that_first_party_code_replaces(rule_runner: RuleRunner, loads: str, ships_classes: bool) -> None:
+    """A file that begins with `in-ns` declares no namespace of its own. It is found by its path."""
+    library: dict[str, str] | bytes = {
+        "whole/core.clj": f"(ns whole.core)\n{loads}\n(defn f [] (part))\n",
+        "whole/some_parts/first.clj": "(in-ns 'whole.core)\n(defn part [] :library)\n",
+    }
+    user = {"user/core.clj": "(ns user.core (:require [whole.core :as whole]))\n(defn f [] (whole/f))\n"}
+
+    def test_that_finds(what: str) -> str:
+        return (
+            f"(ns whole-test (:require [clojure.test :refer [deftest is]] [user.core :as user]))\n{LOADED_FROM}\n"
+            f"(deftest works (is (= [{what}] [(loaded-from user/f) (user/f)])))\n"
+        )
+
+    write_libraries(rule_runner, {"whole": library, "user": user}, {"whole_test.clj": test_that_finds(":classes :library")})
+    run_test_file(rule_runner, "whole_test")
+    if ships_classes:
+        assert isinstance(library, dict)
+        library = with_classes(rule_runner, "whole", library)
+    replacement = {"whole/some_parts/first.clj": "(in-ns 'whole.core)\n(defn part [] :ours)\n"}
+    first_party = {**replacement, "whole_test.clj": test_that_finds(":source :ours")}
+    write_libraries(rule_runner, {"whole": library, "user": user}, first_party)
+    run_test_file(rule_runner, "whole_test")
+
+
+def test_first_party_file_with_a_wrong_name_in_its_ns_form(rule_runner: RuleRunner) -> None:
+    """Clojure takes the file for that of `shapes.core`, by its path, and stops. The library's is no way out."""
+    write_libraries(rule_runner, SHAPES, {"shapes/core.clj": "(ns shapes.croe)\n", "shapes_test.clj": _shapes_test("[:source :source]")})
+    with pytest.raises(AssertionError, match="namespace 'shapes.core' not found"):
+        run_test_file(rule_runner, "shapes_test")
+
+
 def test_library_namespace_that_a_file_among_resources_replaces(rule_runner: RuleRunner) -> None:
     """The file is found by its path from the source root, whichever target it is that has it."""
     libraries = {**SHAPES, "other": {"other/some_name.clj": "(ns other.some-name)\n(defn f [] 1)\n"}}
@@ -266,9 +300,9 @@ def test_java_8_loads_libraries_from_source(rule_runner: RuleRunner, caplog) -> 
 def test_first_party_namespaces_count_only_if_a_library_has_them() -> None:
     """Else every first-party file that is added would have all libraries compiled again."""
     jars = [JarEntries(("my_lib/core.clj", "my_lib/util.cljc")), JarEntries(("other/core__init.class", "other/core.clj"))]
-    first_party = ["app.core", "my-lib.core", "other.core"]
-    assert names_to_leave_as_source(["x.**"], first_party, jars) == ("my-lib.core", "other.core", "x.**")
-    assert names_to_leave_as_source(["x.**"], [*first_party, "app.new-test"], jars) == ("my-lib.core", "other.core", "x.**")
+    first_party = ["app.core", "my_lib.core", "other.core"]
+    assert names_to_leave_as_source(["x.**"], first_party, jars) == ("my_lib.core", "other.core", "x.**")
+    assert names_to_leave_as_source(["x.**"], [*first_party, "app.new_test"], jars) == ("my_lib.core", "other.core", "x.**")
 
 
 def test_jar_that_cannot_be_fetched_fails_only_what_needs_it(rule_runner: RuleRunner, caplog) -> None:
