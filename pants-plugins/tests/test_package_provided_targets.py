@@ -21,10 +21,14 @@ from pants.backend.java.target_types import rules as java_target_types_rules
 from pants.build_graph.address import Address
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
+    CLOJURE_3RDPARTY_BUILD,
+    CLOJURE_LOCKFILE,
     built_jar_entries,
     deploy_jar_libraries,
     deploy_jar_rule_runner,
+    open_built_jar,
     package_deploy_jar,
+    set_deploy_jar_options,
 )
 
 _JAR = Address("src/myapp", target_name="jar")
@@ -347,3 +351,90 @@ def test_provided_resources_holding_clojure_source_take_their_compiled_classes_w
 
     assert "myapp/core__init.class" in entries
     assert sorted(entry for entry in entries if entry.startswith("platform/")) == []
+
+
+# In the three below, nothing that a source-only jar keeps leads to Clojure, which has to write it all the same.
+
+
+def test_provided_java_is_not_compiled_to_find_clojure(rule_runner: RuleRunner) -> None:
+    rule_runner.write_files(
+        {
+            **deploy_jar_libraries(),
+            "src/plat/BUILD": "java_sources(name='plat')\n",
+            "src/plat/Api.java": "package plat;\n\npublic class Api extends OfThePlatform {}\n",
+            "src/myapp/BUILD": dedent(
+                """\
+                resource(name="config", source="config.edn")
+                clojure_deploy_jar(
+                    name="jar",
+                    main="clojure.main",
+                    dependencies=[":config", "src/plat", "3rdparty/jvm:org.clojure_clojure"],
+                    provided=["src/plat", "3rdparty/jvm:org.clojure_clojure"],
+                )
+                """
+            ),
+            "src/myapp/config.edn": "{}\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "myapp/config.edn" in entries
+    assert not [entry for entry in entries if entry.startswith(("plat/", "clojure/"))]
+
+
+def test_provided_library_does_not_change_whose_file_the_jar_gets(rule_runner: RuleRunner) -> None:
+    """`another` comes first by its name and leads to `b`, but the jar only has what `kept` leads to."""
+    rule_runner.write_files(
+        {
+            **deploy_jar_libraries(
+                {"a": {"whose.txt": "a"}, "b": {"whose.txt": "b"}, "kept": {"kept.txt": ""}, "another": {"another.txt": ""}},
+                depends_on={"kept": ["a", "b"], "another": ["b"]},
+            ),
+            "src/myapp/BUILD": dedent(
+                """\
+                clojure_deploy_jar(
+                    name="jar",
+                    main="clojure.main",
+                    dependencies=["3rdparty/local:kept", "3rdparty/local:another", "3rdparty/jvm:org.clojure_clojure"],
+                    provided=["3rdparty/local:another", "3rdparty/jvm:org.clojure_clojure"],
+                )
+                """
+            ),
+        }
+    )
+
+    with open_built_jar(rule_runner, package_deploy_jar(rule_runner, _JAR)) as jar:
+        assert jar.read("whose.txt") == b"a"
+        assert "kept.txt" in jar.namelist()
+        assert "another.txt" not in jar.namelist()
+
+
+def test_provided_clojure_of_another_resolve_than_the_default_one(rule_runner: RuleRunner) -> None:
+    """A resource does not say which resolve it is for. The default one has another Clojure, with the same specs."""
+    set_deploy_jar_options(rule_runner, ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc', 'other': 'locks/jvm/other.lock.jsonc'}"])
+    rule_runner.write_files(
+        {
+            "locks/jvm/java17.lock.jsonc": CLOJURE_LOCKFILE.replace("1.12.3", "1.12.0"),
+            "locks/jvm/other.lock.jsonc": CLOJURE_LOCKFILE,
+            "3rdparty/other/BUILD": CLOJURE_3RDPARTY_BUILD.replace("jvm_artifact(", 'jvm_artifact(\n    resolve="other",'),
+            "src/myapp/BUILD": dedent(
+                """\
+                resource(name="config", source="config.edn")
+                clojure_deploy_jar(
+                    name="jar",
+                    main="clojure.main",
+                    resolve="other",
+                    dependencies=[":config", "3rdparty/other:org.clojure_clojure"],
+                    provided=["3rdparty/other:org.clojure_clojure"],
+                )
+                """
+            ),
+            "src/myapp/config.edn": "{}\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "myapp/config.edn" in entries
+    assert not [entry for entry in entries if entry.startswith("clojure/")]

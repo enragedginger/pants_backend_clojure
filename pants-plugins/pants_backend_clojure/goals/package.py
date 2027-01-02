@@ -41,7 +41,7 @@ from pants.jvm.compile import (
 )
 from pants.jvm.resolve.coursier_fetch import get_coursier_lockfile_for_resolve
 from pants.jvm.subsystems import JvmSubsystem
-from pants.jvm.target_types import JvmJdkField, JvmResolveField
+from pants.jvm.target_types import JvmArtifactGroupField, JvmJdkField, JvmResolveField
 from pants.util.frozendict import FrozenDict
 from pants.util.logging import LogLevel
 
@@ -334,7 +334,7 @@ def _warn_about_fields_without_effect(field_set: ClojureDeployJarFieldSet) -> No
 
 @dataclass(frozen=True)
 class _DeployJarClasspaths:
-    build: Classpath  # What the JVM that builds the jar needs: every target, provided or not, or only the runtime ones.
+    build: Classpath  # What the JVM that builds the jar needs: to compile, every target, provided or not.
     runtime: Classpath  # The targets the jar keeps. What they depend on is on it too, provided or not.
     third_party_jars: frozenset[str]
     clojure_jars: frozenset[str]
@@ -348,13 +348,15 @@ async def _deploy_jar_classpaths(
     provided: ProvidedDependencies,
     factory: ClasspathEntryRequestFactory,
     *,
+    provided_artifacts: Collection[Address],
     aot: bool,
 ) -> _DeployJarClasspaths:
     """The classpaths of a deploy jar, and what is known about the JARs on them.
 
-    The classpath of every target is only asked for when something is compiled, or when nothing that the
-    jar keeps leads to Clojure, which also writes a source-only jar. Such a jar has no other use for targets
-    that only provided ones lead to.
+    The classpath of every target is only asked for when something is compiled: a source-only jar has no
+    use for targets that only provided ones lead to. But Clojure writes that jar too. If nothing that the jar
+    keeps leads to Clojure, the third-party artifacts among the provided targets are added, which may have it. They
+    come last, so that the jar gets what it would get without them, and no provided code is compiled.
     """
     kept = [address for address in all_addresses if address not in provided.addresses]
     runtime_classpath, runtime_roots = await _classpath_of(kept, targets_in_order)
@@ -362,8 +364,14 @@ async def _deploy_jar_classpaths(
         _third_party_jars(runtime_classpath),
         _classpath_entries(runtime_roots, runtime_classpath, factory),
     )
-    needs_every_target = aot or clojure_jars.isdisjoint(runtime_classpath.args())
-    build_classpath = (await _classpath_of(all_addresses, targets_in_order))[0] if needs_every_target else runtime_classpath
+    build_classpath = runtime_classpath
+    if aot:
+        build_classpath = (await _classpath_of(all_addresses, targets_in_order))[0]
+    elif provided_artifacts and clojure_jars.isdisjoint(runtime_classpath.args()):
+        artifacts = (await _classpath_of(provided_artifacts, targets_in_order))[0]
+        build_classpath = Classpath((*runtime_classpath.entries, *artifacts.entries), artifacts.resolve)
+        # Resources are in no resolve. With nothing else to keep, the lockfile above was that of the default one.
+        third_party_jars, clojure_jars = await _third_party_jars(build_classpath)
 
     left_out_jars, compiled_together = _left_out_jars(entries, provided, third_party_jars)
     for unit in compiled_together:
@@ -444,6 +452,9 @@ async def package_clojure_deploy_jar(
         [tgt.address for tgt in trans_targets.dependencies],
         provided,
         classpath_entry_request_factory,
+        provided_artifacts=[
+            tgt.address for tgt in others_with_classpath if tgt.has_field(JvmArtifactGroupField) and tgt.address in provided.addresses
+        ],
         aot=compiles,
     )
     # The resolve of the code, which need not be the deploy jar's own.

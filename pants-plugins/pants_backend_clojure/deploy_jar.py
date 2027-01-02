@@ -98,7 +98,7 @@ class ClojureJarRequest:
     """
 
     main_namespace: str  # Namespace to compile (e.g., my.app.core). Its `:gen-class` says which class starts the jar.
-    build_classpath: Classpath  # What the build needs: to compile, all deps including provided
+    build_classpath: Classpath  # What the build needs: to compile, all deps including provided. At least Clojure.
     runtime_classpath: Classpath  # The classpath of what the jar keeps (see `left_out_jars`)
     source_digest: Digest  # Runtime source files to compile (stripped roots)
     provided_source_digest: Digest  # Provided source files (available for compilation, not packaged)
