@@ -1,5 +1,6 @@
 ;; Loads one Clojure file for `pants check`. Its arguments are `namespace` and the namespace to require, or `file` and the
-;; path of one that declares none, from its source root.
+;; path of one that declares none, from its source root. The last is the path of a file to write when it is loaded: code can end
+;; the JVM as it is loaded, and with the exit code 0.
 ;;
 ;; The script has a namespace of its own, and a file is loaded in `user`: one with no `ns` form
 ;; defines its vars in whatever namespace is current, and must not be able to redefine the script's.
@@ -27,7 +28,7 @@
   (binding [*ns* (the-ns 'user)]
     (load (str "/" (str/replace file #"\.cljc?$" "")))))
 
-(let [[kind what] *command-line-args*]
+(let [[kind what finished-path] *command-line-args*]
   (if (and (= kind "file") (part-of-another? what))
     (println (str "Skipped: " what " (it starts with in-ns, so it is part of a namespace that loads it and cannot be loaded alone)"))
     (try
@@ -41,5 +42,7 @@
           (println "  Caused by:" (.getMessage cause)))
         (flush)
         (System/exit 1))))
+  ;; Not with `spit`, which the file can have replaced.
+  (.createNewFile (java.io.File. ^String finished-path))
   (flush)
   (System/exit 0))

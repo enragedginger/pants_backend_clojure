@@ -103,6 +103,28 @@ def test_files_that_the_code_depends_on_are_there_as_it_is_loaded(rule_runner: R
     assert "Loaded: my.app" in result.stdout
 
 
+@pytest.mark.parametrize(
+    "path, content",
+    [
+        pytest.param("my/app.clj", "(ns my.app)\n(System/exit 0)\n(undefined-function)\n", id="a namespace"),
+        pytest.param("my/script.clj", "(println 1)\n(System/exit 0)\n(undefined-function)\n", id="a script"),
+    ],
+)
+def test_file_that_ends_the_jvm_as_it_is_loaded_is_not_checked(rule_runner: RuleRunner, path: str, content: str) -> None:
+    """What comes after that was not read, whatever the exit code says."""
+    result = check(rule_runner, path, content)
+
+    assert result.exit_code == 1
+    assert "src:it was not loaded to its end" in result.stderr
+    assert "skip_clojure_check=True" in result.stderr
+
+
+def test_file_that_replaces_what_writes_files(rule_runner: RuleRunner) -> None:
+    result = check(rule_runner, "my/app.clj", "(ns my.app)\n(alter-var-root #'spit (constantly (fn [& _])))\n")
+
+    assert result.exit_code == 0, result.stderr
+
+
 # ===== No `ns` form =====
 
 
