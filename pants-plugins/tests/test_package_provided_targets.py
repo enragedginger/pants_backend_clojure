@@ -12,6 +12,7 @@ provided; only the jar's contents change.
 from __future__ import annotations
 
 import logging
+import re
 from textwrap import dedent
 
 import pytest
@@ -353,7 +354,7 @@ def test_provided_resources_holding_clojure_source_take_their_compiled_classes_w
     assert sorted(entry for entry in entries if entry.startswith("platform/")) == []
 
 
-# In the three below, nothing that a source-only jar keeps leads to Clojure, which has to write it all the same.
+# In those below, nothing that a source-only jar keeps leads to Clojure, which has to write it all the same.
 
 
 def test_provided_java_is_not_compiled_to_find_clojure(rule_runner: RuleRunner) -> None:
@@ -438,3 +439,60 @@ def test_provided_clojure_of_another_resolve_than_the_default_one(rule_runner: R
 
     assert "myapp/config.edn" in entries
     assert not [entry for entry in entries if entry.startswith("clojure/")]
+
+
+def test_your_file_beats_that_of_a_library_if_the_provided_clojure_is_of_another_resolve(rule_runner: RuleRunner) -> None:
+    set_deploy_jar_options(rule_runner, ["--jvm-resolves={'java17': 'locks/jvm/java17.lock.jsonc', 'other': 'locks/jvm/other.lock.jsonc'}"])
+    rule_runner.write_files(
+        {
+            **deploy_jar_libraries({"kept": {"myapp/whose.txt": "a library's"}}),
+            "locks/jvm/other.lock.jsonc": CLOJURE_LOCKFILE,
+            "3rdparty/other/BUILD": CLOJURE_3RDPARTY_BUILD.replace("jvm_artifact(", 'jvm_artifact(\n    resolve="other",'),
+            "src/myapp/BUILD": dedent(
+                """\
+                resource(name="text", source="whose.txt")
+                clojure_deploy_jar(
+                    name="jar",
+                    main="clojure.main",
+                    dependencies=["3rdparty/local:kept", ":text", "3rdparty/other:org.clojure_clojure"],
+                    provided=["3rdparty/other:org.clojure_clojure"],
+                )
+                """
+            ),
+            "src/myapp/whose.txt": "yours",
+        }
+    )
+
+    with open_built_jar(rule_runner, package_deploy_jar(rule_runner, _JAR)) as jar:
+        assert jar.read("myapp/whose.txt") == b"yours"
+
+
+def test_library_that_leads_to_the_specs_of_clojure_and_not_to_clojure(rule_runner: RuleRunner) -> None:
+    """Coursier 2.1.24 and older can leave a dependency out of a lockfile."""
+    required = '#     "org.clojure:clojure:1.12.3,url=not_provided,jar=not_provided"'
+    specs = r'(file_name = "org\.clojure_spec\.alpha_[^\n]*\n).*?(?=\[entries\.coord\])'
+    lockfile, changes = re.subn(specs, r"\1directDependencies = []\ndependencies = []\n", CLOJURE_LOCKFILE, flags=re.DOTALL)
+    assert changes == 1
+    assert required in lockfile
+    clojure = "3rdparty/jvm:org.clojure_clojure"
+    rule_runner.write_files(
+        {
+            "locks/jvm/java17.lock.jsonc": lockfile.replace(
+                required, f'{required},\n#     "org.clojure:spec.alpha:0.5.238,url=not_provided,jar=not_provided"'
+            ),
+            "3rdparty/jvm/BUILD": CLOJURE_3RDPARTY_BUILD,
+            "3rdparty/specs/BUILD": "jvm_artifact(name='specs', group='org.clojure', artifact='spec.alpha', version='0.5.238')\n",
+            "src/myapp/BUILD": dedent(
+                f"""\
+                clojure_deploy_jar(
+                    name="jar", main="clojure.main", dependencies=["3rdparty/specs", {clojure!r}], provided=[{clojure!r}]
+                )
+                """
+            ),
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    assert "clojure/spec/alpha.clj" in entries
+    assert "clojure/core.clj" not in entries

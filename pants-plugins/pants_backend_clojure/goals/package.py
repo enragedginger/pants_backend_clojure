@@ -367,11 +367,12 @@ async def _deploy_jar_classpaths(
     build_classpath = runtime_classpath
     if aot:
         build_classpath = (await _classpath_of(all_addresses, targets_in_order))[0]
-    elif provided_artifacts and clojure_jars.isdisjoint(runtime_classpath.args()):
+    elif provided_artifacts and not (clojure_jars and clojure_jars.issubset(runtime_classpath.args())):
         artifacts = (await _classpath_of(provided_artifacts, targets_in_order))[0]
         build_classpath = Classpath((*runtime_classpath.entries, *artifacts.entries), artifacts.resolve)
-        # Resources are in no resolve. With nothing else to keep, the lockfile above was that of the default one.
-        third_party_jars, clojure_jars = await _third_party_jars(build_classpath)
+        # These can be of another resolve than what the jar keeps. Resources are in none, and count for the default one.
+        third_party_artifacts, clojure_jars = await _third_party_jars(build_classpath)
+        third_party_jars |= third_party_artifacts
 
     left_out_jars, compiled_together = _left_out_jars(entries, provided, third_party_jars)
     for unit in compiled_together:
