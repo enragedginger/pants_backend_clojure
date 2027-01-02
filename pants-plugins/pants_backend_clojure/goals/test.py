@@ -16,7 +16,7 @@ from pants.core.util_rules.env_vars import environment_vars_subset
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.engine.addresses import Addresses
 from pants.engine.env_vars import EnvironmentVarsRequest
-from pants.engine.fs import CreateDigest, DigestSubset, FileContent, MergeDigests, PathGlobs, RemovePrefix
+from pants.engine.fs import EMPTY_DIGEST, CreateDigest, DigestSubset, FileContent, MergeDigests, PathGlobs, RemovePrefix
 from pants.engine.internals.graph import transitive_targets
 from pants.engine.intrinsics import (
     create_digest,
@@ -59,6 +59,9 @@ _PRECOMPILED = "__precompiled"
 
 # Where the reports of a run are written, each test target in a directory of its own.
 _REPORTS = "__reports"
+
+# Written by the runner when all tests are over.
+_FINISHED = "__finished"
 
 
 def _report_file_name(suite: str) -> str:
@@ -314,6 +317,7 @@ async def setup_clojure_test_for_target(
             "run" if namespace else "no-namespace",
             suite,
             f"{reports_dir}/{_report_file_name(suite)}",
+            _FINISHED,
             *((no_tests_message,) if no_tests_message else ()),
         ],
         input_digest=input_digest,
@@ -327,7 +331,7 @@ async def setup_clojure_test_for_target(
         extra_jvm_options=("-Dclojure.main.report=stderr", *clojure_test.jvm_options),
         extra_nailgun_keys=(),
         output_directories=(reports_dir,),
-        output_files=(),
+        output_files=(_FINISHED,),
         description=f"Run clojure.test for {request.field_set.address}",
         timeout_seconds=request.field_set.timeout.calculate_from_global_options(test_subsystem),
         level=LogLevel.DEBUG,
@@ -365,12 +369,24 @@ async def run_clojure_test(
     reports = await digest_to_snapshot(in_reports)
     xml_results = await digest_to_snapshot(**implicitly(RemovePrefix(in_reports, _REPORTS))) if reports.files else None
 
-    return TestResult.from_fallible_process_result(
+    result = TestResult.from_fallible_process_result(
         process_results=process_results.results,
         address=field_set.address,
         output_setting=test_subsystem.output,
         xml_results=xml_results,
     )
+    if (
+        result.exit_code == 0
+        and await digest_subset_to_digest(DigestSubset(process_results.last.output_digest, PathGlobs([_FINISHED]))) == EMPTY_DIGEST
+    ):
+        stderr = result.stderr_bytes.decode(errors="replace").rstrip()
+        message = (
+            f"The JVM was ended with the exit code 0 before the tests of {field_set.address} were over, as `(System/exit 0)` does. "
+            "Tests that had not run yet did not run, and failures of those that had do not count, so this is a failure. Code "
+            "under test should return an exit code, for its `-main` to exit with, or call a function that the test can replace.\n"
+        )
+        result = replace(result, exit_code=1, stderr_bytes=f"{stderr}\n\n{message}".lstrip().encode())
+    return result
 
 
 @rule(level=LogLevel.DEBUG)

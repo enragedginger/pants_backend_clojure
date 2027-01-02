@@ -10,7 +10,7 @@ from pants.core.target_types import FileSourceField
 from pants.core.util_rules.source_files import SourceFilesRequest, determine_source_files
 from pants.core.util_rules.stripped_source_files import strip_source_roots
 from pants.engine.addresses import Addresses
-from pants.engine.fs import CreateDigest, FileContent, MergeDigests
+from pants.engine.fs import EMPTY_DIGEST, CreateDigest, FileContent, MergeDigests
 from pants.engine.internals.graph import transitive_targets
 from pants.engine.intrinsics import create_digest, execute_process, merge_digests
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
@@ -51,6 +51,8 @@ class ClojureCheckRequest(CheckRequest):
 
 
 _LOADER = "__check_loader.clj"
+# Written by the loader when the file is loaded.
+_FINISHED = "__finished"
 
 # Files at a classpath root that Clojure reads itself and that hold no code to load.
 _NOT_CODE = frozenset({"data_readers.clj", "data_readers.cljc"})
@@ -138,8 +140,9 @@ async def check_clojure_field_set(
     jvm_proc = JvmProcess(
         jdk=jdk,
         classpath_entries=classpath_entries,
-        argv=["clojure.main", _LOADER, *(("namespace", namespace) if namespace else ("file", path))],
+        argv=["clojure.main", _LOADER, *(("namespace", namespace) if namespace else ("file", path)), _FINISHED],
         input_digest=input_digest,
+        output_files=(_FINISHED,),
         description=f"Check Clojure compilation: {field_set.address}",
         level=LogLevel.DEBUG,
         extra_jvm_options=clojure_check.jvm_options,
@@ -149,7 +152,16 @@ async def check_clojure_field_set(
 
     process = await jvm_process(**implicitly({jvm_proc: JvmProcess}))
     result = await execute_process(process, **implicitly())
+    exit_code = result.exit_code
     stderr = result.stderr.decode()
+    if exit_code == 0 and result.output_digest == EMPTY_DIGEST:
+        exit_code = 1
+        stderr = (
+            f"{stderr.rstrip()}\n\n"
+            f"{field_set.address} was not loaded to its end: it, or a namespace that it requires, ends the JVM with the exit code 0 as it "
+            "is loaded, as `(System/exit 0)` does. Such a form belongs inside a function that `-main` calls. If the target is a "
+            "script that is not meant to be loaded, set `skip_clojure_check=True` on it.\n"
+        ).lstrip()
 
     # A process that runs out of time is killed, and comes back as a failure with the exit code
     # of a SIGTERM and Pants' "Exceeded timeout" line, which names the process but not what to
@@ -165,7 +177,7 @@ async def check_clojure_field_set(
         )
 
     return CheckResult(
-        exit_code=result.exit_code,
+        exit_code=exit_code,
         stdout=result.stdout.decode(),
         stderr=stderr,
         partition_description=str(field_set.address),

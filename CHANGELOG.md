@@ -34,6 +34,10 @@ No field or target was renamed or removed. What can change without a change of y
 
   Name such a library in `[clojure-test-runner].precompile_exclude`. See "Precompiled libraries" in
   the README.
+- **A test file fails if it ends the JVM**, also with the exit code 0. A test that calls a `-main` with
+  `(System/exit 0)` at its end used to pass, whatever had failed before, and the tests after it did not
+  run. `pants check` fails in the same way for a file that ends the JVM as it is loaded; set
+  `skip_clojure_check=True` on a script that does.
 - **Lint uses the nearest clj-kondo configuration.** Findings change if a module has a
   `.clj-kondo/config.edn` of its own that Pants sees. Other changes to `pants lint` can change them
   as well, in rarer cases. See "Fixed" and "Changed".

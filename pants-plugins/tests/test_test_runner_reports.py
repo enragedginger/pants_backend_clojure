@@ -506,6 +506,23 @@ def test_run_that_ends_before_the_report_is_written_is_a_failed_test_without_one
     assert _reports(rule_runner, result) == {}
 
 
+@pytest.mark.parametrize(
+    "source",
+    [
+        pytest.param("(deftest exits\n  (is false)\n  (System/exit 0))\n", id="in a test"),
+        pytest.param("(use-fixtures :once (fn [run] (run) (System/exit 0)))\n\n(deftest fine\n  (is true))\n", id="in a fixture"),
+        pytest.param("(deftest fine\n  (is true))\n\n(System/exit 0)\n", id="as it is loaded"),
+        pytest.param("(deftest exits\n  (.halt (Runtime/getRuntime) 0))\n", id="without shutdown hooks"),
+    ],
+)
+def test_run_that_ends_early_with_exit_code_0_is_a_failure(rule_runner: RuleRunner, source: str) -> None:
+    result = _run(rule_runner, "app/exits_test.clj", f"(ns app.exits-test\n  {_REQUIRES})\n\n{source}")
+
+    assert result.exit_code == 1
+    assert "before the tests of app/exits_test.clj:tests were over" in result.stderr_bytes.decode()
+    assert _reports(rule_runner, result) == {}
+
+
 def test_file_with_no_namespace_has_a_report_that_says_so(rule_runner: RuleRunner) -> None:
     """The comment spells out an `ns` form, which is no declaration of one. Nothing of the file is run."""
     result = _run(rule_runner, "app/nothing_test.clj", "; This file has no (ns app.nothing-test) form.\n(println 1)\n")
