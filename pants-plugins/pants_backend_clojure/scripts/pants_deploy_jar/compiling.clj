@@ -7,7 +7,7 @@
   (:require [clojure.java.io :as io]
             [clojure.string :as str]
             [pants-deploy-jar.files :refer [files-in files-of-jar names-in namespace-path path-of source?]]
-            [pants-deploy-jar.messages :refer [fail! warn!]]
+            [pants-deploy-jar.messages :refer [fail! warn! what-was-thrown]]
             [pants-deploy-jar.settings :refer [settings]])
   (:import (clojure.lang Var)))
 
@@ -123,7 +123,11 @@
 (defn- main-function-defined?
   "Whether the function is there that the main method of a generated class calls."
   [impl-ns function]
-  (require impl-ns)
+  (try
+    (require impl-ns)
+    (catch Throwable e
+      (fail! "`:gen-class` names `" impl-ns "` as its `:impl-ns`, and that namespace cannot be loaded:\n\n"
+             (what-was-thrown e))))
   (when-let [^Var found (get (ns-interns impl-ns) function)]
     (.isBound found)))
 

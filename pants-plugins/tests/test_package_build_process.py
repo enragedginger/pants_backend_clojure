@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from textwrap import dedent
 
 import pytest
@@ -9,6 +10,7 @@ from pants.build_graph.address import Address
 from pants.engine.internals.scheduler import ExecutionError
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
+    CLOJURE_1_8,
     deploy_jar_libraries,
     deploy_jar_rule_runner,
     open_built_jar,
@@ -65,8 +67,54 @@ def test_failed_compile_says_what_the_compiler_says(rule_runner: RuleRunner) -> 
 
     message = _error(rule_runner)
 
-    assert "Unable to resolve symbol: undefined-function" in message
-    assert "(myapp/core.clj:3:" in message
+    _, reason = message.split("Stderr:\n")
+    assert reason.startswith("Syntax error compiling at (myapp/core.clj:3:")
+    assert "Unable to resolve symbol: undefined-function" in reason.splitlines()[1]
+    assert len(reason.splitlines()) < 40
+
+
+def test_code_that_throws_as_it_is_loaded_is_named(rule_runner: RuleRunner) -> None:
+    _write(rule_runner, "(ns myapp.core (:gen-class))\n\n(def half (/ 1 0))\n\n(defn -main [& args] half)\n")
+
+    message = _error(rule_runner)
+
+    assert "Divide by zero" in message
+    assert "While loading core.clj:3\n" in message
+
+
+def test_all_that_an_exception_has_to_say_is_told(rule_runner: RuleRunner) -> None:
+    cause = '(ex-info "no such file" {:tried (range 100000)})'
+    _write(rule_runner, f'(ns myapp.core (:gen-class))\n\n(throw (ex-info "cannot read the configuration" {{}} {cause}))\n')
+
+    message = _error(rule_runner)
+
+    assert "cannot read the configuration" in message
+    assert "no such file" in message
+    assert len(message) < 10_000
+
+
+@pytest.mark.parametrize("function", ["clojure.pprint/pprint", "clojure.stacktrace/print-stack-trace"])
+def test_namespace_that_only_the_build_script_requires(rule_runner: RuleRunner, function: str) -> None:
+    """If it were there as the code is compiled, the jar would be built, and fail when it is started."""
+    _write(rule_runner, f"(ns myapp.core (:gen-class))\n\n(defn -main [& args] ({function} 1))\n")
+
+    assert f"ClassNotFoundException: {function.split('/')[0]}" in _error(rule_runner)
+
+
+def test_old_clojure(rule_runner: RuleRunner) -> None:
+    def write(core: str) -> None:
+        _write(rule_runner, core)
+        for path in ("locks/jvm/java17.lock.jsonc", "3rdparty/jvm/BUILD"):
+            content = (Path(rule_runner.build_root) / path).read_text()
+            for new, old in CLOJURE_1_8.items():
+                content = content.replace(new, old)
+            rule_runner.write_files({path: content})
+
+    write("(ns myapp.core (:gen-class))\n\n(defn -main [& args] (println (clojure-version)))\n")
+    assert run_built_jar(rule_runner, package_deploy_jar(rule_runner, _JAR), "myapp.core").stdout == b"1.8.0\n"
+
+    write("(ns myapp.core (:gen-class))\n\n(defn -main [& args] (undefined-function))\n")
+    assert "Unable to resolve symbol: undefined-function in this context, compiling:(myapp/core.clj:3:" in _error(rule_runner)
 
 
 _LOOKS_AT_ITS_JVM = dedent(

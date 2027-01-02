@@ -9,6 +9,7 @@ from pants.engine.fs import MergeDigests
 from pants.engine.intrinsics import merge_digests
 from pants.engine.rules import collect_rules, implicitly, rule
 from pants.engine.unions import UnionRule
+from pants.jvm.classpath import Classpath
 from pants.jvm.compile import (
     ClasspathDependenciesRequest,
     ClasspathEntry,
@@ -19,6 +20,7 @@ from pants.jvm.compile import (
 )
 from pants.util.logging import LogLevel
 
+from pants_backend_clojure.config import CLOJURE_SOURCE_EXTENSIONS
 from pants_backend_clojure.git_dependencies import ClojureGitDepFieldSet
 from pants_backend_clojure.target_types import (
     ClojureFieldSet,
@@ -34,6 +36,11 @@ class CompileClojureSourceRequest(ClasspathEntryRequest):
         ClojureGeneratorFieldSet,
         ClojureGitDepFieldSet,
     )
+
+
+def without_sources(classpath: Classpath, *, prefix: str = "") -> list[str]:
+    """The entries of `classpath` without the Clojure source files, which are no use to a JVM."""
+    return [name for name in classpath.args(prefix=prefix) if not name.endswith(CLOJURE_SOURCE_EXTENSIONS)]
 
 
 @rule(desc="Compile Clojure sources (runtime compilation)", level=LogLevel.DEBUG)
@@ -80,10 +87,15 @@ async def compile_clojure_source(
     )
 
     # By their source roots, where Clojure looks for a namespace: example/core_test.clj, and not
-    # projects/example/test/example/core_test.clj. They are in the digest alone: a classpath holds JARs, and whoever
-    # takes this into a sandbox puts the directory of the sources on the classpath.
+    # projects/example/test/example/core_test.clj. Whoever takes this into a sandbox puts the directory of the sources
+    # on the classpath, and not the files (see `without_sources`). They are named for Pants' own `deploy_jar`, which cannot
+    # package Clojure code: it stops at a file that is no JAR, and would otherwise write a jar without the code.
     stripped_sources = await strip_source_roots(source_files)
-    classpath_entry = ClasspathEntry(stripped_sources.snapshot.digest, dependencies=direct_dependency_classpath_entries)
+    classpath_entry = ClasspathEntry(
+        stripped_sources.snapshot.digest,
+        filenames=stripped_sources.snapshot.files,
+        dependencies=direct_dependency_classpath_entries,
+    )
 
     return FallibleClasspathEntry(
         description=str(request.component),

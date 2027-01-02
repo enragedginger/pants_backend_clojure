@@ -143,7 +143,8 @@ No field or target was renamed or removed. What can change without a change of y
   file used to compile those it loads. Test files start faster, and each is still cached by
   itself. A library that cannot be compiled ahead is loaded from source as before, and a warning
   names it. `[clojure-test-runner].precompile_exclude` leaves out the libraries you name, and
-  `precompile_libraries = false` turns this off. See "Precompiled libraries" in the README.
+  `precompile_libraries = false` turns this off. With Java 8, or a Clojure before 1.10, nothing is
+  compiled ahead. See "Precompiled libraries" in the README.
 - Dependency inference has clj-kondo analyse first-party files about 32 at a time, where it
   used to start it once for each file. Inference is much faster in a large repository when
   nothing is cached.

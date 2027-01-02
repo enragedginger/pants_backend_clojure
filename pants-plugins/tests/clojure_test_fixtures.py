@@ -98,6 +98,14 @@ _TARGET_TYPES: tuple[type[Target], ...] = (
 )
 
 
+# What the lockfile above says of Clojure -> what it would say of 1.8.
+CLOJURE_1_8 = {
+    "1.12.3": "1.8.0",
+    "cb2a1a3db1c2cd76ef4fa4a545d5a65f10b1b48b7f7672f0a109f5476f057166": "061a7f1fe4f1a6c68852a1e2f407966e9058feb0d77c870f0725e7606fd360a8",
+    "4230055": "3622815",
+}
+
+
 def clojure_rule_runner(
     *rules: Any,
     extra_target_types: Iterable[type[Target]] = (),

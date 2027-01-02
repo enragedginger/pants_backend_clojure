@@ -45,6 +45,7 @@ from __future__ import annotations
 import json
 import logging
 import os.path
+import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from pathlib import PurePath
@@ -63,7 +64,7 @@ from pants.engine.process import FallibleProcessResult
 from pants.engine.rules import collect_rules, concurrently, implicitly, rule
 from pants.engine.target import AllTargets
 from pants.jvm.compile import ClasspathEntry
-from pants.jvm.jdk_rules import JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
+from pants.jvm.jdk_rules import JdkEnvironment, JdkRequest, JvmProcess, jvm_process, prepare_jdk_environment
 from pants.jvm.resolve.coordinate import Coordinate
 from pants.jvm.resolve.coursier_fetch import CoursierLockfileEntry, coursier_fetch_one_coord, get_coursier_lockfile_for_resolve
 from pants.jvm.resolve.key import CoursierResolveKey
@@ -88,6 +89,10 @@ logger = logging.getLogger(__name__)
 
 # Clojure itself, whose JARs hold its classes. A resolve with nothing else has nothing to compile.
 _CLOJURE_ITSELF = {("org.clojure", "clojure"), ("org.clojure", "spec.alpha"), ("org.clojure", "core.specs.alpha")}
+
+# The scripts use `StackWalker`, and parts of the compiler that Clojure 1.9 does not have.
+_OLDEST_JAVA = 9
+_OLDEST_CLOJURE = (1, 10)
 
 # Compiling the libraries of a large application takes half a minute. A library that waits for
 # something as it loads would wait for ever.
@@ -195,6 +200,13 @@ def names_to_leave_as_source(exclude: Iterable[str], first_party: Iterable[str],
     return tuple(sorted({*exclude, *(namespace for namespace in first_party if munge_namespace(namespace) in in_jars)}))
 
 
+def _has_older_clojure(entries: Iterable[CoursierLockfileEntry]) -> bool:
+    """Whether the resolve's Clojure is older than `_OLDEST_CLOJURE`. A fork under another name is taken to be new enough."""
+    versions = [entry.coord.version for entry in entries if (entry.coord.group, entry.coord.artifact) == ("org.clojure", "clojure")]
+    numbers = [re.match(r"(\d+)\.(\d+)", version) for version in versions]
+    return any((int(number[1]), int(number[2])) < _OLDEST_CLOJURE for number in numbers if number)
+
+
 def _lines(names: Iterable[str]) -> bytes:
     return "".join(f"{name}\n" for name in sorted(set(names))).encode()
 
@@ -256,11 +268,10 @@ async def _output_of(process: JvmProcess, resolve: str, what: str) -> Digest:
 
 
 async def _compile_and_check(
-    request: PrecompiledLibrariesRequest, requested: CreateDigest, library_entries: tuple[ClasspathEntry, ...]
+    request: PrecompiledLibrariesRequest, jdk: JdkEnvironment, requested: CreateDigest, library_entries: tuple[ClasspathEntry, ...]
 ) -> Digest:
     """What the last of the three steps wrote, in `checked`."""
-    jdk, scripts, requested_digest = await concurrently(
-        prepare_jdk_environment(**implicitly({request.jdk: JdkRequest})),
+    scripts, requested_digest = await concurrently(
         create_digest(script_namespaces("precompile")),
         create_digest(requested),
     )
@@ -336,6 +347,13 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest, local: Chos
     wanted -= first_party.mapping.keys()
     if not wanted:
         return _NOTHING_PRECOMPILED
+    jdk = await prepare_jdk_environment(**implicitly({request.jdk: JdkRequest}))
+    if jdk.jre_major_version < _OLDEST_JAVA or _has_older_clojure(lockfile.entries):
+        logger.debug(
+            f"The Clojure libraries of the resolve `{resolve}` are loaded from source: to precompile them takes Java {_OLDEST_JAVA} "
+            f"and Clojure {'.'.join(map(str, _OLDEST_CLOJURE))}, or newer."
+        )
+        return _NOTHING_PRECOMPILED
 
     # Clojure first: a library can come with an old copy of a namespace of Clojure's own, and the
     # first on the classpath is the one that is loaded.
@@ -358,7 +376,7 @@ async def precompile_libraries(request: PrecompiledLibrariesRequest, local: Chos
         ]
     )
     try:
-        checked = await _compile_and_check(request, requested, library_entries)
+        checked = await _compile_and_check(request, jdk, requested, library_entries)
     except _StepFailed as e:
         logger.warning(str(e))
         return _NOTHING_PRECOMPILED

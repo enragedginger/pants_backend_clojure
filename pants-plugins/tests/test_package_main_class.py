@@ -514,6 +514,17 @@ def test_gen_class_inside_another_form_is_not_mistaken_for_none(rule_runner: Rul
     assert _java_jar(rule_runner, built) == "started by a nested gen-class"
 
 
+def test_implementing_namespace_that_cannot_be_loaded(rule_runner: RuleRunner) -> None:
+    message = _error(rule_runner, "(ns myapp.core (:gen-class :impl-ns myapp.absent))\n")
+    assert "`:gen-class` names `myapp.absent` as its `:impl-ns`, and that namespace cannot be loaded" in message
+    assert "Could not locate myapp/absent" in message
+
+    broken = {"src/myapp/broken.clj": "(ns myapp.broken)\n\n(undefined-function)\n"}
+    message = _error(rule_runner, "(ns myapp.core (:gen-class :impl-ns myapp.broken))\n", more=broken)
+    assert "that namespace cannot be loaded" in message
+    assert "(myapp/broken.clj:3:" in message
+
+
 def test_main_function_that_is_only_declared_does_not_count(rule_runner: RuleRunner) -> None:
     assert "does not define `-main`" in _error(rule_runner, "(ns myapp.core (:gen-class))\n\n(declare -main)\n(def handlers [#'-main])\n")
 

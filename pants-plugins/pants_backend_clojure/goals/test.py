@@ -41,6 +41,7 @@ from pants.option.subsystem import Subsystem
 from pants.util.logging import LogLevel
 from pants.util.strutil import softwrap
 
+from pants_backend_clojure.compile_clj import without_sources
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
 from pants_backend_clojure.precompiled_libraries import PrecompiledLibrariesRequest, precompile_libraries
 from pants_backend_clojure.precompiled_libraries import rules as precompiled_libraries_rules
@@ -266,7 +267,7 @@ async def setup_clojure_test_for_target(
             ),
             **implicitly(),
         )
-        precompiled = libraries.for_classpath(classpath.args())
+        precompiled = libraries.for_classpath(without_sources(classpath))
 
     # Merge classpath JARs with all source files and file targets
     input_digest = await merge_digests(
@@ -304,7 +305,7 @@ async def setup_clojure_test_for_target(
 
     process = JvmProcess(
         jdk=jdk,
-        classpath_entries=[".", *(f"{_PRECOMPILED}/{jar}/{jar}" for jar in precompiled), *classpath.args()],
+        classpath_entries=[".", *(f"{_PRECOMPILED}/{jar}/{jar}" for jar in precompiled), *without_sources(classpath)],
         extra_immutable_input_digests={f"{_PRECOMPILED}/{jar}": digest for jar, digest in precompiled.items()},
         argv=[
             *extra_jvm_args,

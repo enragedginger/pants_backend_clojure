@@ -15,6 +15,7 @@ from pants.util.frozendict import FrozenDict
 from pants_backend_clojure import precompiled_libraries
 from pants_backend_clojure.jar_entries import JarEntries
 from pants_backend_clojure.precompiled_libraries import PrecompiledLibraries, PrecompiledLibrary, names_to_leave_as_source
+from tests.clojure_test_fixtures import CLOJURE_1_8
 from tests.precompiled_libraries_fixtures import (
     LOADED_FROM,
     LOCKFILE,
@@ -238,15 +239,27 @@ _OLDER_CLOJURE = {
 }
 
 
-def test_oldest_clojure(rule_runner: RuleRunner, caplog) -> None:
-    write_libraries(rule_runner, SHAPES, {"shapes_test.clj": _shapes_test("[:classes :classes]")})
+@pytest.mark.parametrize(
+    "clojure, loaded_from",
+    [pytest.param(_OLDER_CLOJURE, "[:classes :classes]", id="1.10"), pytest.param(CLOJURE_1_8, "[:source :source]", id="1.8")],
+)
+def test_older_clojure(rule_runner: RuleRunner, caplog, clojure: dict[str, str], loaded_from: str) -> None:
+    write_libraries(rule_runner, SHAPES, {"shapes_test.clj": _shapes_test(loaded_from)})
     for path in (LOCKFILE, "3rdparty/jvm/BUILD"):
         with open(f"{rule_runner.build_root}/{path}") as file:
             content = file.read()
-        for new, old in _OLDER_CLOJURE.items():
+        for new, old in clojure.items():
             content = content.replace(new, old)
         rule_runner.write_files({path: content})
     run_test_file(rule_runner, "shapes_test")
+    assert not warnings_in(caplog)
+
+
+def test_java_8_loads_libraries_from_source(rule_runner: RuleRunner, caplog) -> None:
+    """Without a warning, for there is nothing that the user can do about it."""
+    java_version = '(deftest java-8 (is (= "1.8" (System/getProperty "java.specification.version"))))\n'
+    write_libraries(rule_runner, SHAPES, {"shapes_test.clj": _shapes_test("[:source :source]") + java_version})
+    run_test_file(rule_runner, "shapes_test", "--jvm-jdk=zulu:8")
     assert not warnings_in(caplog)
 
 

@@ -23,6 +23,7 @@ from pants.jvm.target_types import JvmJdkField, JvmResolveField
 from pants.util.logging import LogLevel
 
 from pants_backend_clojure import first_party_namespaces
+from pants_backend_clojure.compile_clj import without_sources
 from pants_backend_clojure.first_party_namespaces import NamespacesOfFilesRequest, find_namespaces_of_files
 from pants_backend_clojure.scripts import read_script
 from pants_backend_clojure.subsystems.clojure_check import ClojureCheckSubsystem
@@ -127,7 +128,7 @@ async def check_clojure_field_set(
     # Note: Clojure must be present in the user's classpath for check to work
     classpath_entries = [
         ".",
-        *clspath.args(),
+        *without_sources(clspath),
     ]
 
     # Create JVM process to run the check.
