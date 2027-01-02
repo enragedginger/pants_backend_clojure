@@ -334,7 +334,7 @@ def _warn_about_fields_without_effect(field_set: ClojureDeployJarFieldSet) -> No
 
 @dataclass(frozen=True)
 class _DeployJarClasspaths:
-    compile: Classpath  # Every target of the deploy jar, provided or not. The runtime one again when nothing is compiled.
+    build: Classpath  # What the JVM that builds the jar needs: every target, provided or not, or only the runtime ones.
     runtime: Classpath  # The targets the jar keeps. What they depend on is on it too, provided or not.
     third_party_jars: frozenset[str]
     clojure_jars: frozenset[str]
@@ -352,17 +352,19 @@ async def _deploy_jar_classpaths(
 ) -> _DeployJarClasspaths:
     """The classpaths of a deploy jar, and what is known about the JARs on them.
 
-    The compile classpath, of every target, is only asked for when something is compiled: a
-    source-only jar has no use for targets that only provided ones lead to.
+    The classpath of every target is only asked for when something is compiled, or when nothing that the
+    jar keeps leads to Clojure, which also writes a source-only jar. Such a jar has no other use for targets
+    that only provided ones lead to.
     """
     kept = [address for address in all_addresses if address not in provided.addresses]
     runtime_classpath, runtime_roots = await _classpath_of(kept, targets_in_order)
-    compile_classpath = (await _classpath_of(all_addresses, targets_in_order))[0] if aot else runtime_classpath
-
     (third_party_jars, clojure_jars), entries = await concurrently(
         _third_party_jars(runtime_classpath),
         _classpath_entries(runtime_roots, runtime_classpath, factory),
     )
+    needs_every_target = aot or clojure_jars.isdisjoint(runtime_classpath.args())
+    build_classpath = (await _classpath_of(all_addresses, targets_in_order))[0] if needs_every_target else runtime_classpath
+
     left_out_jars, compiled_together = _left_out_jars(entries, provided, third_party_jars)
     for unit in compiled_together:
         logger.warning(
@@ -372,7 +374,7 @@ async def _deploy_jar_classpaths(
             "stays in the jar. To leave it out, make every target of the unit `provided`, or break the dependency cycle."
         )
     return _DeployJarClasspaths(
-        compile=compile_classpath,
+        build=build_classpath,
         runtime=runtime_classpath,
         third_party_jars=third_party_jars,
         clojure_jars=clojure_jars,
@@ -445,7 +447,7 @@ async def package_clojure_deploy_jar(
         aot=compiles,
     )
     # The resolve of the code, which need not be the deploy jar's own.
-    code_resolve = classpaths.compile.resolve.name
+    code_resolve = classpaths.build.resolve.name
     # What is provided is compiled against, but not packaged.
     kept_sources, provided_sources = await concurrently(
         _sources_of((tgt for tgt in clojure_targets if tgt.address not in provided.addresses), code_resolve),
@@ -476,7 +478,7 @@ async def package_clojure_deploy_jar(
             main_namespace=main_namespace,
             aot=compiles,
             aot_namespaces=aot_namespaces,
-            compile_classpath=classpaths.compile,
+            build_classpath=classpaths.build,
             runtime_classpath=classpaths.runtime,
             source_digest=kept_sources.digest,
             provided_source_digest=provided_sources.digest,

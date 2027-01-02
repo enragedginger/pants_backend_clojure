@@ -28,6 +28,7 @@ No field or target was renamed or removed. What can change without a change of y
     of the test or a file of yours, as it sees those of when it was compiled: `ENABLE_ANSI_COLORS`, set
     for the tests, has no effect on `io.aviso/pretty`. (Whether another library is there it sees as in
     your test, but for rare cases that the README names);
+  - if a library reads `*file*` as it is loaded, outside of a macro;
   - if a test defines a macro of a library anew before it loads another library that uses the macro;
   - if your own code turns assertions off, as a precompiled library that is loaded after it keeps
     its own.
@@ -133,6 +134,8 @@ No field or target was renamed or removed. What can change without a change of y
   - The classes of `provided` namespaces are left out in two cases where they used to stay: where a `gen-class` or
     `gen-interface` is inside another form or a macro, and where a provided JAR has the source of such a class.
   - The build stops if `-main` is only mentioned or declared, and not defined. Such a jar did not start.
+  - The build stops if code that is loaded to be compiled ends the JVM with `(System/exit 0)`. The jar used
+    to be written with what was compiled until then.
 - `pants test`, `check` and `package` no longer start clj-kondo again for each test file, checked file or
   jar to find out its namespaces. They use what dependency inference has found out.
 - The plugin is tested against the release of Pants 2.34, where it was tested against a release

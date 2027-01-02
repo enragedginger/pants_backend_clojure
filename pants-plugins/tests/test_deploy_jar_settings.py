@@ -25,7 +25,7 @@ from pants_backend_clojure.deploy_jar import (
 from pants_backend_clojure.scripts import script_namespaces
 
 
-def _request(compile_jars: Iterable[str] = (), runtime_jars: Iterable[str] = (), **fields: Any) -> ClojureJarRequest:
+def _request(build_jars: Iterable[str] = (), runtime_jars: Iterable[str] = (), **fields: Any) -> ClojureJarRequest:
     def classpath(jars: Iterable[str]) -> Classpath:
         return Classpath((ClasspathEntry(EMPTY_DIGEST, jars),), CoursierResolveKey("jvm-default", "default.lock", EMPTY_DIGEST))
 
@@ -37,7 +37,7 @@ def _request(compile_jars: Iterable[str] = (), runtime_jars: Iterable[str] = (),
         "jar_name": "server.jar",
     }
     return ClojureJarRequest(
-        compile_classpath=classpath(compile_jars),
+        build_classpath=classpath(build_jars),
         runtime_classpath=classpath(runtime_jars),
         source_digest=EMPTY_DIGEST,
         provided_source_digest=EMPTY_DIGEST,
@@ -103,13 +103,13 @@ def test_build_settings_are_data_and_not_code() -> None:
 
 
 def test_build_script_is_told_the_jars_and_their_order() -> None:
-    """It does not list a directory to find them. Those to package are in the order of the compile classpath.
+    """It does not list a directory to find them. Those to package are in the order of the build's classpath.
 
     A JAR that is only on that classpath is left out if it is first-party. A library, `unlinked` here, is not: kept code
     can need it by a link that the lockfile lacks, and what was compiled from it is then all that the jar has of it.
     """
     settings = _settings(
-        compile_jars=["lib-z.jar", "unlinked.jar", "left-out.jar", "own.jar", "a.clj", "lib-a.jar", "own-provided.jar"],
+        build_jars=["lib-z.jar", "unlinked.jar", "left-out.jar", "own.jar", "a.clj", "lib-a.jar", "own-provided.jar"],
         runtime_jars=["lib-a.jar", "own.jar", "a.clj", "left-out.jar", "lib-z.jar"],
         third_party_jars=frozenset({"lib-z.jar", "lib-a.jar", "unlinked.jar", "left-out.jar"}),
         left_out_jars=frozenset({"left-out.jar"}),
@@ -149,7 +149,7 @@ def test_source_only_jar_is_written_with_clojure_alone_on_the_classpath() -> Non
     """With everything if the resolve has a fork of Clojure, whose name says nothing."""
 
     def classpath(clojure_jars: set[str]) -> tuple[str, ...]:
-        return _classpath_of_the_build(_request((), ["lib.jar", "clojure.jar"], aot=False, clojure_jars=frozenset(clojure_jars)))
+        return _classpath_of_the_build(_request(["lib.jar", "clojure.jar"], aot=False, clojure_jars=frozenset(clojure_jars)))
 
     assert classpath({"clojure.jar"}) == ("__scripts", "__jars/clojure.jar")
     assert classpath(set()) == ("__scripts", "__jars/lib.jar", "__jars/clojure.jar")

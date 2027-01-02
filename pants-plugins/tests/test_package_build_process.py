@@ -11,6 +11,7 @@ from pants.engine.internals.scheduler import ExecutionError
 from pants.testutil.rule_runner import RuleRunner
 from tests.clojure_test_fixtures import (
     CLOJURE_1_8,
+    built_jar_entries,
     deploy_jar_libraries,
     deploy_jar_rule_runner,
     open_built_jar,
@@ -219,6 +220,31 @@ def test_source_only_jar_without_clojure(rule_runner: RuleRunner) -> None:
     )
 
     assert "would have no Clojure" in _error(rule_runner)
+
+
+@pytest.mark.parametrize("dependencies", [[":text"], []], ids=["only_resources", "nothing"])
+def test_source_only_jar_whose_clojure_is_provided(rule_runner: RuleRunner, dependencies: list[str]) -> None:
+    """What the jar keeps does not lead to Clojure. It is there to write the jar with, and stays out of it."""
+    clojure = "3rdparty/jvm:org.clojure_clojure"
+    rule_runner.write_files(
+        {
+            **deploy_jar_libraries(),
+            "src/myapp/BUILD": dedent(
+                f"""\
+                resource(name="text", source="text.txt")
+                clojure_deploy_jar(
+                    name="jar", main="clojure.main", dependencies={[*dependencies, clojure]!r}, provided=[{clojure!r}]
+                )
+                """
+            ),
+            "src/myapp/text.txt": "text\n",
+        }
+    )
+
+    entries = built_jar_entries(rule_runner, package_deploy_jar(rule_runner, _JAR))
+
+    files = {entry for entry in entries if not entry.endswith("/")}
+    assert files == {"META-INF/MANIFEST.MF", *(["myapp/text.txt"] if dependencies else [])}
 
 
 def test_code_that_ends_the_jvm_is_named_as_a_reason_for_a_missing_jar(rule_runner: RuleRunner) -> None:
